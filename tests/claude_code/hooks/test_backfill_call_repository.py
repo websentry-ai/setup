@@ -217,3 +217,20 @@ class WholeFileSliceTestCase(unittest.TestCase):
                 self.assertEqual(len(piece["entries"]), 2)
                 self.assertNotIn("unbound_project", json.dumps(piece))
                 self.assertLessEqual(len(json.dumps(piece)), cap)
+
+    def test_an_exchange_keeps_its_subagent_usage_before_its_marks(self):
+        # Subagent records carry billed tokens the uploader sent before marks existed; marks give way first.
+        entries = [{"type": "user", "sessionId": "s", "timestamp": _at(0), "message": {"role": "user", "content": "ask"}},
+                   _call(0, "/w", "Bash", {"command": "git push"}, pad=3000)]
+        subagents = [{"type": "assistant", "timestamp": _at(0), "isSidechain": True,
+                      "message": {"id": "agent_0", "usage": {"output_tokens": 7}}}]
+        # The slicer counts one separator per subagent record, 2 bytes over the exact length.
+        cap = len(json.dumps({"session_id": "s", "record_index_base": 0, "entries": entries, "subagents": subagents})) + 2
+        entries[1]["message"]["content"][1]["unbound_project"] = "acme/web"
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__):
+                session = json.loads(json.dumps({"session_id": "s", "entries": entries, "subagents": subagents}))
+                with redirect_stdout(io.StringIO()):
+                    [piece] = list(up._backfill_slice_session(session, cap))
+                self.assertEqual(piece.get("subagents"), subagents)
+                self.assertNotIn("unbound_project", json.dumps(piece))
