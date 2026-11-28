@@ -189,3 +189,29 @@ class TestCodexStartsEachCommandAfresh:
     def test_a_file_operation_on_a_path_outside_any_repository_resolves_nothing(self, repo, outside, tmp_path):
         patch_text = "*** Begin Patch\n*** Add File: %s\n+x\n*** End Patch\n" % outside
         assert _codex_calls(tmp_path, repo, [("apply_patch", {"input": patch_text})]) == [None]
+
+
+def test_a_codex_git_dash_c_after_an_earlier_cd_resolves_from_where_the_call_ran(repo, tmp_path):
+    other = _clone(tmp_path / "other", "acme/other")
+    (repo / "app").mkdir()
+    (other / "app").mkdir()
+    projects = _codex_calls(tmp_path, repo, [
+        ("exec_command", {"cmd": "cd %s" % other}),
+        ("exec_command", {"cmd": "git -C app push"}),
+    ])
+    assert projects[1] == "acme/web"
+
+
+def test_a_cursor_cd_out_of_the_workspace_is_followed(repo, outside):
+    hook = tool_module("cursor")
+    base = {"conversation_id": "c", "generation_id": "g", "model": "auto", "workspace_roots": [str(repo)]}
+    events = [
+        {"timestamp": "2026-08-20T10:00:00Z", "event": dict(base, hook_event_name="beforeSubmitPrompt", prompt="push")},
+        {"timestamp": "2026-08-20T10:00:05Z", "event": dict(base, hook_event_name="afterShellExecution",
+                                                             command="cd %s && git push > %s" % (outside.parent, outside),
+                                                             output="")},
+        {"timestamp": "2026-08-20T10:00:08Z", "event": dict(base, hook_event_name="afterAgentResponse", text="done")},
+        {"timestamp": "2026-08-20T10:00:10Z", "event": dict(base, hook_event_name="stop")},
+    ]
+    [tu] = _tool_uses(hook.build_llm_exchange(events))
+    assert tu.get("project") is None

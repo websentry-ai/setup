@@ -8004,21 +8004,20 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                     command = ' '.join(str(c) for c in command)
                 tool_input = {'command': command}
                 # Attribute the call to the repo it ran in: explicit workdir
-                # first, then absolute paths in the command, then the tracked
-                # shell dir.
+                # first, then absolute paths in the command, then the folder it ran in.
                 candidates = []
                 workdir = args.get('workdir')
                 if isinstance(workdir, str) and workdir:
                     candidates.append(workdir)
+                # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
+                start = os.path.join(session_cwd or '', workdir) if isinstance(workdir, str) and workdir else session_cwd
+                start = start if start and os.path.isabs(start) else None
                 if isinstance(command, str):
                     candidates.extend(
                         p for p in _ABS_PATH_RE.findall(command) if not _is_system_checkout_path(p)
                     )
-                    candidates.extend(_git_path_opt_targets(command, shell_dir))
+                    candidates.extend(_git_path_opt_targets(command, start))
                     shell_dir = _next_shell_dir(command, shell_dir)
-                # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
-                start = os.path.join(session_cwd or '', workdir) if isinstance(workdir, str) and workdir else session_cwd
-                start = start if start and os.path.isabs(start) else None
                 # Where this command ran, after its own cd: tried last, so a named path in no repository does not hide it.
                 ran_in = _next_shell_dir(command, start) if isinstance(command, str) else start
                 if ran_in:
