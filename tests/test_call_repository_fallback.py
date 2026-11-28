@@ -159,3 +159,33 @@ class TestAFolderTheCallNamesIsNotReplaced:
         ]
         [tu] = _tool_uses(hook.build_llm_exchange(events))
         assert tu.get("project") is None
+
+
+def _codex_calls(tmp_path, session_cwd, calls):
+    """Codex tool calls as its transcript records them, each answered."""
+    hook = tool_module("codex/hooks")
+    transcript = tmp_path / "rollout.jsonl"
+    lines = []
+    for n, (name, arguments) in enumerate(calls):
+        lines += [
+            {"type": "response_item", "timestamp": "2026-08-20T10:00:%02dZ" % (2 * n),
+             "payload": {"type": "function_call", "call_id": "c%d" % n, "name": name, "arguments": json.dumps(arguments)}},
+            {"type": "response_item", "timestamp": "2026-08-20T10:00:%02dZ" % (2 * n + 1),
+             "payload": {"type": "function_call_output", "call_id": "c%d" % n, "output": "ok"}},
+        ]
+    transcript.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    return [tu.get("project") for tu in hook.parse_codex_transcript_for_tools(str(transcript), session_cwd=str(session_cwd))]
+
+
+class TestCodexStartsEachCommandAfresh:
+    def test_a_cd_in_an_earlier_command_does_not_move_a_later_one(self, repo, outside, tmp_path):
+        other = _clone(tmp_path / "other", "acme/other")
+        projects = _codex_calls(tmp_path, repo, [
+            ("exec_command", {"cmd": "cd %s" % other}),
+            ("exec_command", {"cmd": "git push > %s" % outside}),
+        ])
+        assert projects[1] == "acme/web"
+
+    def test_a_file_operation_on_a_path_outside_any_repository_resolves_nothing(self, repo, outside, tmp_path):
+        patch_text = "*** Begin Patch\n*** Add File: %s\n+x\n*** End Patch\n" % outside
+        assert _codex_calls(tmp_path, repo, [("apply_patch", {"input": patch_text})]) == [None]
