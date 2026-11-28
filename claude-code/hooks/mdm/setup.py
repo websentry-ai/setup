@@ -2397,6 +2397,9 @@ def _backfill_read_slice(session: Dict, resume: Optional[Dict], max_bytes: int):
                            'latest': latest.isoformat() if latest else None}
                     break
                 if fits:
+                    if used + exchange['bytes'] + mine_bytes > room and _backfill_unmark(entries):
+                        # Its subagent usage fits only without the marks: they give way, as that usage went before them.
+                        exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in entries)
                     piece['entries'] += entries
                     used += exchange['bytes']
                     # An exchange that fits only without its subagent records still goes, so its turns are kept.

@@ -205,6 +205,35 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
                     (hooks / "unbound.py").unlink()
 
 
+    def test_a_streamed_exchange_keeps_its_subagent_usage_before_its_marks(self):
+        path = self.home / "stream.jsonl"
+        lines = [{"type": "user", "sessionId": "st", "timestamp": _at(0), "cwd": str(self.web),
+                  "message": {"role": "user", "content": "ask"}},
+                 {**_call(0, self.web, "Bash", {"command": "git push"}, pad=3000), "sessionId": "st"}]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        head = {"session_id": "st", "transcript_path": str(path),
+                "subagents": [{"type": "assistant", "timestamp": _at(0), "isSidechain": True,
+                               "message": {"id": "agent_0", "usage": {"output_tokens": 7}}}]}
+        self._install_hook()
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__):
+                def read(cap, hook):
+                    with patch.object(up, "_BACKFILL_HOOK", None, create=True), \
+                            patch.object(up, "_BACKFILL_HOOK_PATH", hook, create=True), \
+                            patch.object(up, "_BACKFILL_ROOTS", {}, create=True), redirect_stdout(io.StringIO()):
+                        piece, _ = up._backfill_read_slice(json.loads(json.dumps(head)), None, cap)
+                    return piece
+                # The smallest cap that carries the subagent usage unmarked: the marks no longer fit beside it.
+                low, high = 2000, 8000
+                while low < high:
+                    mid = (low + high) // 2
+                    low, high = (low, mid) if (read(mid, None) or {}).get("subagents") else (mid + 1, high)
+                piece = read(low, self.home / ".claude" / "hooks" / "unbound.py")
+                self.assertEqual(piece.get("subagents"), head["subagents"])
+                self.assertNotIn("unbound_project", json.dumps(piece))
+                # With room to spare, both go.
+                self.assertIn("unbound_project", json.dumps(read(low + 200, self.home / ".claude" / "hooks" / "unbound.py")))
+
 class WholeFileSliceTestCase(unittest.TestCase):
     """A session read whole and cut into slices keeps an exchange that fits only without its marks."""
 
