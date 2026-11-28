@@ -8016,7 +8016,8 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                     )
                     candidates.extend(_git_path_opt_targets(command, shell_dir))
                     shell_dir = _next_shell_dir(command, shell_dir)
-                if not candidates and shell_dir:
+                if shell_dir:
+                    # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
                     candidates.append(shell_dir)
                 project, branch = _repo_for_paths(candidates, root_projects)
                 # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
@@ -8049,8 +8050,9 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 ] + [
                     p for p in _ABS_PATH_RE.findall(json.dumps(tool_input)) if not _is_system_checkout_path(p)
                 ]
-                if not candidates and shell_dir:
-                    candidates = [shell_dir]
+                if shell_dir:
+                    # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
+                    candidates.append(shell_dir)
                 project, branch = _repo_for_paths(candidates, root_projects)
 
             tool_use = _with_call_ts({

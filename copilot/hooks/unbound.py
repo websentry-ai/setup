@@ -9584,7 +9584,8 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
             candidates.extend(p for p in _ABS_PATH_RE.findall(command) if not _is_system_checkout_path(p))
             candidates.extend(_git_path_opt_targets(command, shell_state.get('dir')))
             shell_state['dir'] = _next_shell_dir(script, shell_state.get('dir'))
-        if not candidates and shell_state.get('dir'):
+        if shell_state.get('dir'):
+            # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
             candidates.append(shell_state['dir'])
         project, branch = _repo_for_paths(candidates, root_projects)
         # The cloud runner's Stop shares a shorter budget with the gateway post, as its git lookups do.
