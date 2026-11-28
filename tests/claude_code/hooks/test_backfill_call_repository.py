@@ -177,3 +177,43 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
                 sessions, _ = self._run(up)
                 self.assertEqual(self._marks(sessions, "small"), [None, None, None])
                 self.assertEqual(self._marks(sessions, "big"), [None] * 6)
+
+    def _prompts_sent(self, sessions, sid):
+        return [e["message"]["content"] for s in sessions if s["session_id"] == sid for e in s["entries"]
+                if e.get("type") == "user"]
+
+    def test_an_exchange_that_fits_only_without_its_marks_is_still_sent(self):
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__):
+                # The smallest cap that still carries every exchange unmarked: marks push the biggest one over it.
+                low, high = 2000, 8000
+                while low < high:
+                    mid = (low + high) // 2
+                    sessions, _ = self._run(up, chunk=mid)
+                    low, high = (low, mid) if len(self._prompts_sent(sessions, "big")) == 6 else (mid + 1, high)
+                self._install_hook()
+                sessions, _ = self._run(up, chunk=low)
+                self.assertEqual(self._prompts_sent(sessions, "big"), [f"ask {n}" for n in range(6)])
+                self.assertIn(None, self._marks(sessions, "big"))
+                big = [s for s in sessions if s["session_id"] == "big"]
+                self.assertTrue(all(len(json.dumps(s)) <= low for s in big))
+                for hooks in (self.home / ".claude" / "hooks", self.managed / "hooks"):
+                    (hooks / "unbound.py").unlink()
+
+
+class WholeFileSliceTestCase(unittest.TestCase):
+    """A session read whole and cut into slices keeps an exchange that fits only without its marks."""
+
+    def test_an_exchange_over_the_cap_only_with_its_marks_is_sent_unmarked(self):
+        entries = [{"type": "user", "sessionId": "s", "timestamp": _at(0), "message": {"role": "user", "content": "ask"}},
+                   _call(0, "/w", "Bash", {"command": "git push"}, pad=3000)]
+        cap = len(json.dumps({"session_id": "s", "record_index_base": 0, "entries": entries}))
+        entries[1]["message"]["content"][1]["unbound_project"] = "acme/web"
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__):
+                session = json.loads(json.dumps({"session_id": "s", "entries": entries}))
+                with redirect_stdout(io.StringIO()):
+                    [piece] = list(up._backfill_slice_session(session, cap))
+                self.assertEqual(len(piece["entries"]), 2)
+                self.assertNotIn("unbound_project", json.dumps(piece))
+                self.assertLessEqual(len(json.dumps(piece)), cap)

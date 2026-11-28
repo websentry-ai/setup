@@ -1861,6 +1861,18 @@ def _backfill_mark_repositories(entry) -> None:
             block['unbound_project'] = project
 
 
+def _backfill_unmark(entries) -> bool:
+    """Drop the repository marks from these lines; whether any were there."""
+    dropped = False
+    for entry in entries:
+        message = entry.get('message') if isinstance(entry, dict) else None
+        content = message.get('content') if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.pop('unbound_project', None) is not None:
+                dropped = True
+    return dropped
+
+
 def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
     """Read a transcript and return {session_id, entries} for server-side parsing.
     The client only JSON-decodes lines and pulls a session id — all semantic
@@ -2232,6 +2244,13 @@ def _backfill_slice_session(session: Dict, max_chunk_bytes: int):
             last_fit_end = end_idx
             last_fit_base_count = sum(1 for b in boundaries if start_idx <= b < end_idx)
 
+        if last_fit_end is None and _backfill_unmark(entries[start_idx:ends[0]]):
+            # Over only with its marks: sized again unmarked, as it was before marks existed.
+            for i in range(start_idx, ends[0]):
+                unmarked = len(json.dumps(entries[i]).encode('utf-8')) + 2
+                entry_sizes[i] -= bare_sizes[i] - unmarked
+                bare_sizes[i] = unmarked
+            continue
         # An exchange that fits only without its subagent records still goes, without them, so its turns are kept.
         bare = last_fit_end is None and len(json.dumps({
             'session_id': session_id, 'record_index_base': record_index_base, 'entries': [], **identity,
@@ -2310,6 +2329,9 @@ def _backfill_exchanges(f, offset: int, max_bytes: int):
         if exchange['entries'] is not None:
             exchange['entries'].append(entry)
             exchange['bytes'] += len(json.dumps(entry).encode('utf-8')) + 2
+            if exchange['bytes'] > max_bytes and _backfill_unmark(exchange['entries']):
+                # Over only with its marks: sent unmarked, as it was before marks existed.
+                exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in exchange['entries'])
             if exchange['bytes'] > max_bytes:
                 exchange['entries'] = None
         if isinstance(entry, dict) and entry.get('type') in ('user', 'assistant', 'progress'):
