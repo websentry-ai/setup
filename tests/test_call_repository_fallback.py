@@ -129,3 +129,33 @@ class TestShellCallRepository:
 
     def test_a_folder_outside_any_repository_still_resolves_nothing(self, tool, outside, tmp_path):
         assert HOOKS[tool]("git push > %s" % outside, outside.parent, tmp_path) is None
+
+
+class TestAFolderTheCallNamesIsNotReplaced:
+    """When a call says where it ran, a folder outside any repository there is not swapped for the session's."""
+
+    def test_a_codex_workdir_outside_any_repository_resolves_nothing(self, repo, outside, tmp_path):
+        hook = tool_module("codex/hooks")
+        transcript = tmp_path / "rollout.jsonl"
+        transcript.write_text("\n".join(json.dumps(line) for line in [
+            {"type": "response_item", "timestamp": "2026-08-20T10:00:05Z",
+             "payload": {"type": "function_call", "call_id": "c1", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "git push", "workdir": str(outside.parent)})}},
+            {"type": "response_item", "timestamp": "2026-08-20T10:00:06Z",
+             "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}},
+        ]) + "\n")
+        [tu] = hook.parse_codex_transcript_for_tools(str(transcript), session_cwd=str(repo))
+        assert tu.get("project") is None
+
+    def test_a_cursor_shell_cwd_outside_any_repository_resolves_nothing(self, repo, outside):
+        hook = tool_module("cursor")
+        base = {"conversation_id": "c", "generation_id": "g", "model": "auto", "workspace_roots": [str(repo)]}
+        events = [
+            {"timestamp": "2026-08-20T10:00:00Z", "event": dict(base, hook_event_name="beforeSubmitPrompt", prompt="push")},
+            {"timestamp": "2026-08-20T10:00:05Z", "event": dict(base, hook_event_name="afterShellExecution",
+                                                                 command="git push", cwd=str(outside.parent), output="")},
+            {"timestamp": "2026-08-20T10:00:08Z", "event": dict(base, hook_event_name="afterAgentResponse", text="done")},
+            {"timestamp": "2026-08-20T10:00:10Z", "event": dict(base, hook_event_name="stop")},
+        ]
+        [tu] = _tool_uses(hook.build_llm_exchange(events))
+        assert tu.get("project") is None

@@ -7937,8 +7937,9 @@ def build_llm_exchange(events, api_key=None):
                 candidates.extend(
                     _git_path_opt_targets(command, event.get('cwd') or workspace_cwd)
                 )
-            if workspace_cwd:
-                # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
+            if workspace_cwd and not isinstance(event.get('cwd'), str):
+                # The workspace stands in for an event that names no cwd: tried last, so a named path that is in no
+                # repository does not hide it.
                 candidates.append(workspace_cwd)
             project, branch = _repo_for_paths(candidates, root_projects)
             shell_entry = _with_call_ts({

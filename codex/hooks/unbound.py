@@ -8016,8 +8016,9 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                     )
                     candidates.extend(_git_path_opt_targets(command, shell_dir))
                     shell_dir = _next_shell_dir(command, shell_dir)
-                if shell_dir:
-                    # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
+                if shell_dir and not (isinstance(workdir, str) and workdir):
+                    # The folder the command ran in, when no workdir names it: tried last, so a named path that is in no
+                    # repository does not hide it.
                     candidates.append(shell_dir)
                 project, branch = _repo_for_paths(candidates, root_projects)
                 # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
