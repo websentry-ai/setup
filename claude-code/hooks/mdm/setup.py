@@ -12,6 +12,7 @@ import signal
 import threading
 import hashlib
 import bisect
+import importlib.util
 import json
 from datetime import datetime, timezone
 import shlex
@@ -1814,6 +1815,41 @@ def _backfill_subagent_owners(entries: List[Dict], boundaries: List[int], record
     return owners
 
 
+_BACKFILL_HOOK = None
+_BACKFILL_ROOTS: Dict[str, tuple] = {}
+
+
+def _backfill_load_hook(path: Path) -> None:
+    """Load the installed hook, whose lookup finds a call's repository as the live hook does; left None if it can't."""
+    global _BACKFILL_HOOK
+    try:
+        spec = importlib.util.spec_from_file_location('unbound_backfill_hook', str(path))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _BACKFILL_HOOK = module if callable(getattr(module, '_repo_for_tool_use', None)) else None
+    except Exception as e:
+        debug_print(f"backfill could not load the hook for repository lookups: {e!r}")
+        _BACKFILL_HOOK = None
+
+
+def _backfill_mark_repositories(entry) -> None:
+    """Mark each tool call on a transcript line with the repository it worked in, found from the line's folder."""
+    if _BACKFILL_HOOK is None or not isinstance(entry, dict) or entry.get('type') != 'assistant':
+        return
+    message = entry.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    cwd = entry.get('cwd') if isinstance(entry.get('cwd'), str) else None
+    for block in content if isinstance(content, list) else []:
+        if not (isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('input'), dict)):
+            continue
+        try:
+            project = _BACKFILL_HOOK._repo_for_tool_use(block.get('name'), block['input'], cwd, _BACKFILL_ROOTS)[0]
+        except Exception:
+            project = None
+        if project:
+            block['unbound_project'] = project
+
+
 def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
     """Read a transcript and return {session_id, entries} for server-side parsing.
     The client only JSON-decodes lines and pulls a session id — all semantic
@@ -1833,6 +1869,7 @@ def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
                     entry = json.loads(line)
                 except (json.JSONDecodeError, RecursionError):
                     continue
+                _backfill_mark_repositories(entry)
                 entries.append(entry)
                 if not session_id:
                     sid = entry.get('sessionId') or entry.get('session_id')
@@ -2250,6 +2287,8 @@ def _backfill_exchanges(f, offset: int, max_bytes: int):
             entry = json.loads(raw)
         except (ValueError, RecursionError):  # blank, undecodable, unparseable or nested too deep: skipped
             continue
+        # Before its size is counted, so a slice still fits with the marks it carries.
+        _backfill_mark_repositories(entry)
         starts = _backfill_is_exchange_start(entry)
         if starts and exchange is not None:
             exchange['end'] = at
@@ -3112,6 +3151,8 @@ def run_backfill(api_key: str, backend_url: str, user_homes: List[Tuple[str, Pat
         if not user_homes:
             debug_print("no user homes found — skipping backfill")
             return
+        # Loaded once before privileges drop; the lookups run as each user, where git trusts their repos.
+        _backfill_load_hook(get_managed_settings_dir() / 'hooks' / 'unbound.py')
         device_serial = get_device_identifier()
         # Watermark first: a force request filed after this instant must stay pending.
         completed_watermark = time.time()
