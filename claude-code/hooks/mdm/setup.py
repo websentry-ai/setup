@@ -1828,7 +1828,8 @@ def _backfill_use_hook(path: Optional[Path]) -> None:
 def _backfill_hook():
     """The installed hook, whose lookup finds a call's repository as the live hook does; loaded once, never as root."""
     global _BACKFILL_HOOK, _BACKFILL_HOOK_PATH
-    if _BACKFILL_HOOK is None and _BACKFILL_HOOK_PATH is not None and not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+    # Neither the real nor the effective user may be root, so nothing git starts here can regain it.
+    if _BACKFILL_HOOK is None and _BACKFILL_HOOK_PATH is not None and not (hasattr(os, 'getuid') and 0 in (os.getuid(), os.geteuid())):
         path, _BACKFILL_HOOK_PATH = _BACKFILL_HOOK_PATH, None
         try:
             spec = importlib.util.spec_from_file_location('unbound_backfill_hook', str(path))

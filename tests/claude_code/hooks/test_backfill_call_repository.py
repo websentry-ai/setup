@@ -158,11 +158,15 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
     def test_the_hook_is_never_loaded_as_root(self):
         self._install_hook()
         for up in (setup, mdm):
-            with self.subTest(uploader=up.__name__), patch.object(up.os, "geteuid", return_value=0, create=True), \
-                    patch.object(up.importlib.util, "spec_from_file_location", wraps=up.importlib.util.spec_from_file_location) as load:
-                sessions, _ = self._run(up)
-                self.assertEqual(self._marks(sessions, "small"), [None, None, None])
-                load.assert_not_called()
+            for real, effective in ((0, 0), (1000, 0), (0, 1000)):
+                with self.subTest(uploader=up.__name__, real=real, effective=effective), \
+                        patch.object(up.os, "getuid", return_value=real, create=True), \
+                        patch.object(up.os, "geteuid", return_value=effective, create=True), \
+                        patch.object(up.importlib.util, "spec_from_file_location",
+                                     wraps=up.importlib.util.spec_from_file_location) as load:
+                    sessions, _ = self._run(up)
+                    self.assertEqual(self._marks(sessions, "small"), [None, None, None])
+                    load.assert_not_called()
 
     def test_windows_mdm_runs_no_lookups(self):
         # It runs as SYSTEM, and git refuses a repository that account does not own.
