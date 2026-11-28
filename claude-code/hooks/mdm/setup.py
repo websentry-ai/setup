@@ -1815,35 +1815,46 @@ def _backfill_subagent_owners(entries: List[Dict], boundaries: List[int], record
     return owners
 
 
+_BACKFILL_HOOK_PATH: Optional[Path] = None
 _BACKFILL_HOOK = None
 _BACKFILL_ROOTS: Dict[str, tuple] = {}
 
 
-def _backfill_load_hook(path: Path) -> None:
-    """Load the installed hook, whose lookup finds a call's repository as the live hook does; left None if it can't."""
-    global _BACKFILL_HOOK
-    try:
-        spec = importlib.util.spec_from_file_location('unbound_backfill_hook', str(path))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _BACKFILL_HOOK = module if callable(getattr(module, '_repo_for_tool_use', None)) else None
-    except Exception as e:
-        debug_print(f"backfill could not load the hook for repository lookups: {e!r}")
-        _BACKFILL_HOOK = None
+def _backfill_use_hook(path: Optional[Path]) -> None:
+    global _BACKFILL_HOOK_PATH, _BACKFILL_HOOK
+    _BACKFILL_HOOK_PATH, _BACKFILL_HOOK = path, None
+
+
+def _backfill_hook():
+    """The installed hook, whose lookup finds a call's repository as the live hook does; loaded once, never as root."""
+    global _BACKFILL_HOOK, _BACKFILL_HOOK_PATH
+    if _BACKFILL_HOOK is None and _BACKFILL_HOOK_PATH is not None and not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+        path, _BACKFILL_HOOK_PATH = _BACKFILL_HOOK_PATH, None
+        try:
+            spec = importlib.util.spec_from_file_location('unbound_backfill_hook', str(path))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _BACKFILL_HOOK = module if callable(getattr(module, '_repo_for_tool_use', None)) else None
+        except Exception as e:
+            debug_print(f"backfill could not load the hook for repository lookups: {e!r}")
+    return _BACKFILL_HOOK
 
 
 def _backfill_mark_repositories(entry) -> None:
-    """Mark each tool call on a transcript line with the repository it worked in, found from the line's folder."""
-    if _BACKFILL_HOOK is None or not isinstance(entry, dict) or entry.get('type') != 'assistant':
+    """Mark each tool call on a transcript line with the repository it worked in, following its cds from the line's folder."""
+    if not isinstance(entry, dict) or entry.get('type') != 'assistant':
         return
     message = entry.get('message')
     content = message.get('content') if isinstance(message, dict) else None
-    cwd = entry.get('cwd') if isinstance(entry.get('cwd'), str) else None
-    for block in content if isinstance(content, list) else []:
+    hook = _backfill_hook() if isinstance(content, list) else None
+    if hook is None:
+        return
+    shell_dir = entry.get('cwd') if isinstance(entry.get('cwd'), str) else None
+    for block in content:
         if not (isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('input'), dict)):
             continue
         try:
-            project = _BACKFILL_HOOK._repo_for_tool_use(block.get('name'), block['input'], cwd, _BACKFILL_ROOTS)[0]
+            project, _, shell_dir = hook._repo_for_tool_use(block.get('name'), block['input'], shell_dir, _BACKFILL_ROOTS)
         except Exception:
             project = None
         if project:
@@ -3151,8 +3162,10 @@ def run_backfill(api_key: str, backend_url: str, user_homes: List[Tuple[str, Pat
         if not user_homes:
             debug_print("no user homes found — skipping backfill")
             return
-        # Loaded once before privileges drop; the lookups run as each user, where git trusts their repos.
-        _backfill_load_hook(get_managed_settings_dir() / 'hooks' / 'unbound.py')
+        # Loaded inside each user's process, where git trusts their repos. Windows MDM runs as SYSTEM, which git
+        # refuses in a user's repo, so that history goes unmarked.
+        _backfill_use_hook(None if platform.system().lower() == 'windows'
+                           else get_managed_settings_dir() / 'hooks' / 'unbound.py')
         device_serial = get_device_identifier()
         # Watermark first: a force request filed after this instant must stay pending.
         completed_watermark = time.time()

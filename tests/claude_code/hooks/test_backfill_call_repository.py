@@ -84,6 +84,11 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
         # Over one chunk, so it is read and sent a slice at a time.
         _transcript(projects / "big.jsonl", "big", [_call(n, self.web, "Bash", {"command": "git push"}, pad=2500)
                                                      for n in range(6)])
+        # One line holding two calls: the cd in the first moves the second, as in the live hook.
+        two = _call(0, self.web, "Bash", {"command": f"cd {self.other}"})
+        two["message"]["content"].append({"type": "tool_use", "id": "toolu_push", "name": "Bash",
+                                          "input": {"command": "git push"}})
+        _transcript(projects / "multi.jsonl", "multi", [two])
         self.managed = self.home / "managed"
 
     def _install_hook(self):
@@ -103,6 +108,7 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
                         patch.object(up, "get_device_identifier", return_value="SERIAL"),
                         patch.object(up, "BACKFILL_CHUNK_BYTES", chunk),
                         patch.object(up, "_BACKFILL_HOOK", None, create=True),
+                        patch.object(up, "_BACKFILL_HOOK_PATH", None, create=True),
                         patch.object(up, "_BACKFILL_ROOTS", {}, create=True),
                         redirect_stdout(io.StringIO())):
                 stack.enter_context(ctx)
@@ -141,6 +147,29 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
                 big = [s for s in sessions if s["session_id"] == "big"]
                 self.assertEqual(self._marks(sessions, "big"), ["acme/web"] * 6)
                 self.assertTrue(all(len(json.dumps(s)) <= tight for s in big), [len(json.dumps(s)) for s in big])
+
+    def test_a_cd_carries_to_the_next_call_on_the_same_line(self):
+        self._install_hook()
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__):
+                sessions, _ = self._run(up)
+                self.assertEqual(self._marks(sessions, "multi"), ["acme/other", "acme/other"])
+
+    def test_the_hook_is_never_loaded_as_root(self):
+        self._install_hook()
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__), patch.object(up.os, "geteuid", return_value=0, create=True), \
+                    patch.object(up.importlib.util, "spec_from_file_location", wraps=up.importlib.util.spec_from_file_location) as load:
+                sessions, _ = self._run(up)
+                self.assertEqual(self._marks(sessions, "small"), [None, None, None])
+                load.assert_not_called()
+
+    def test_windows_mdm_runs_no_lookups(self):
+        # It runs as SYSTEM, and git refuses a repository that account does not own.
+        self._install_hook()
+        with patch.object(mdm.platform, "system", return_value="Windows"):
+            sessions, _ = self._run(mdm)
+        self.assertEqual(self._marks(sessions, "small"), [None, None, None])
 
     def test_without_an_installed_hook_the_history_still_goes_unmarked(self):
         for up in (setup, mdm):
