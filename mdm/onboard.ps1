@@ -49,21 +49,25 @@
 .PARAMETER Clear
     Remove MDM configuration for all four tools (no discovery scan, no backfill)
 
+.PARAMETER SetCron
+    Deprecated and ignored. The console's Windows command briefly carried it; schedule
+    runs with your MDM instead. Still accepted so existing MDM policies keep working.
+
 .EXAMPLE
     # Standard onboarding
-    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/onboard.ps1" -OutFile onboard.ps1; .\onboard.ps1 -ApiKey YOUR_ADMIN_KEY
+    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/windows/onboard" -OutFile onboard.ps1; .\onboard.ps1 -ApiKey YOUR_ADMIN_KEY
 
 .EXAMPLE
     # With backfill of historical transcripts (opt-in)
-    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/onboard.ps1" -OutFile onboard.ps1; .\onboard.ps1 -ApiKey YOUR_ADMIN_KEY -Backfill
+    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/windows/onboard" -OutFile onboard.ps1; .\onboard.ps1 -ApiKey YOUR_ADMIN_KEY -Backfill
 
 .EXAMPLE
     # Tenant deployment with custom URLs
-    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/onboard.ps1" -OutFile onboard.ps1; .\onboard.ps1 -ApiKey YOUR_ADMIN_KEY -BackendUrl "https://backend.example.com" -GatewayUrl "https://api.example.com"
+    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/windows/onboard" -OutFile onboard.ps1; .\onboard.ps1 -ApiKey YOUR_ADMIN_KEY -BackendUrl "https://backend.example.com" -GatewayUrl "https://api.example.com"
 
 .EXAMPLE
     # Clear MDM setup
-    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/onboard.ps1" -OutFile onboard.ps1; .\onboard.ps1 -Clear
+    Invoke-WebRequest -Uri "https://getunbound.ai/setup/mdm/windows/onboard" -OutFile onboard.ps1; .\onboard.ps1 -Clear
 
 .NOTES
     Requires: Python 3, Administrator privileges
@@ -81,7 +85,8 @@ param(
     [string]$FrontendUrl,
     [switch]$Backfill,
     [switch]$SkipManagedSettings,
-    [switch]$Clear
+    [switch]$Clear,
+    [switch]$SetCron
 )
 
 $ErrorActionPreference = "Stop"
@@ -145,12 +150,16 @@ function Main {
     # Validate parameters (unless -Clear is specified)
     if (-not $Clear) {
         if ([string]::IsNullOrWhiteSpace($ApiKey)) {
-            Exit-WithError "-ApiKey is required. Usage: & ([scriptblock]::Create((iwr 'https://getunbound.ai/setup/mdm/onboard.ps1' -UseBasicParsing).Content)) -ApiKey YOUR_KEY"
+            Exit-WithError "-ApiKey is required. Usage: & ([scriptblock]::Create((iwr 'https://getunbound.ai/setup/mdm/windows/onboard' -UseBasicParsing).Content)) -ApiKey YOUR_KEY"
         }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($DiscoveryKey)) {
         Write-Warning "-DiscoveryKey is deprecated and ignored - the scan uses the device owner's key, resolved from the hardware serial."
+    }
+
+    if ($SetCron) {
+        Write-Warning "-SetCron is deprecated and ignored - schedule the run with your MDM instead."
     }
 
     # Find Python
