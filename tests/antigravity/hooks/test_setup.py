@@ -1,8 +1,14 @@
 import json
+import os
 import shutil
+import stat
 import sys
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -109,6 +115,43 @@ class MdmConflictTests(AntigravitySetupTestCase):
                 self.assertRaises(SystemExit) as raised:
             setup.main()
         self.assertEqual(raised.exception.code, 3)
+
+
+class CallbackStateTests(unittest.TestCase):
+    def test_only_the_redirect_carrying_this_runs_state_is_accepted(self):
+        codes = []
+
+        def hit(url):
+            try:
+                with urllib.request.urlopen(url, timeout=30) as resp:
+                    codes.append(resp.getcode())
+            except urllib.error.HTTPError as e:
+                codes.append(e.code)
+
+        def fake_browser_open(target):
+            callback_url = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(target).query))["callback_url"]
+            base = callback_url.split("?")[0]
+            time.sleep(0.05)
+            hit(f"{base}?api_key=planted")
+            hit(f"{base}?state=wrong&api_key=planted")
+            hit(callback_url.replace("/callback", "/other") + "&api_key=planted")
+            hit(f"{callback_url}&api_key=real")
+
+        with patch("webbrowser.open", side_effect=fake_browser_open):
+            result = setup.run_callback_server("https://example.com")
+        self.assertEqual(codes, [400, 400, 400, 200])
+        self.assertEqual(result["query"]["api_key"], "real")
+
+
+class ConfigPermissionTests(AntigravitySetupTestCase):
+    @unittest.skipUnless(hasattr(os, "fchmod"), "POSIX file modes")
+    def test_an_existing_world_readable_config_is_tightened(self):
+        config = self.home / ".unbound" / "config.json"
+        config.parent.mkdir()
+        config.write_text("{}")
+        os.chmod(config, 0o644)
+        self.assertTrue(setup.write_unbound_config("k"))
+        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
 
 
 class MainTests(AntigravitySetupTestCase):

@@ -15,7 +15,9 @@ import threading
 import http.server
 import socketserver
 import hashlib
+import hmac
 import json
+import secrets
 import tempfile
 
 
@@ -109,6 +111,7 @@ def normalize_url(domain: str) -> str:
 def run_callback_server(frontend_url: str) -> Optional[Dict[str, any]]:
     result: Dict[str, any] = {"method": None, "path": None, "query": None, "headers": None, "body": None}
     done_evt = threading.Event()
+    state = secrets.token_urlsafe(32)
 
     class CallbackHandler(http.server.BaseHTTPRequestHandler):
         def _finish(self, code: int = 200, message: bytes = b"Logged in successfully! You can close this tab.") -> None:
@@ -123,12 +126,16 @@ def run_callback_server(frontend_url: str) -> Optional[Dict[str, any]]:
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            query = dict(urllib.parse.parse_qsl(parsed.query))
+            # Only the redirect carrying this run's state counts, so a local page or process can't plant its own key.
+            if parsed.path != "/callback" or not hmac.compare_digest(query.get("state", ""), state):
+                self._finish(code=400, message=b"Invalid callback.")
+                return
             result["method"] = "GET"
             result["path"] = self.path
-            result["query"] = dict(urllib.parse.parse_qsl(parsed.query))
+            result["query"] = query
             result["headers"] = {k: v for k, v in self.headers.items()}
             result["body"] = None
-            query = result["query"]
             if "error" in query:
                 self._finish(code=400, message=f"Setup failed: {query['error'][:200]}\nPlease try again or contact support.".encode())
             else:
@@ -144,7 +151,8 @@ def run_callback_server(frontend_url: str) -> Optional[Dict[str, any]]:
     try:
         httpd = _CallbackServer(("127.0.0.1", 0), CallbackHandler)
         port = httpd.server_address[1]
-        callback_url = f"http://127.0.0.1:{port}/callback"
+        # The frontend keeps callback_url's own query, so state comes back beside api_key.
+        callback_url = f"http://127.0.0.1:{port}/callback?state={state}"
 
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
@@ -196,6 +204,9 @@ def write_unbound_config(api_key: str, urls: dict = None) -> bool:
         if urls:
             config.update({k: v for k, v in urls.items() if v})
         fd = os.open(str(config_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # os.open's mode applies only on create; tighten a config.json left 0644 by an older writer.
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(json.dumps(config, indent=2))
         return True
