@@ -3,10 +3,10 @@ as on the turn log, and nothing else changes.
 
 Each test runs the hook file as a subprocess, with a sandboxed $HOME holding fake AWS, kubeconfig, Azure, gh and git
 configuration, the real `git`, `gh` and `kubectl`, and every proxy pointed at a closed port. The comparisons against
-the hook as it was before account resolution load that version from `origin/staging`.
+the hook as it was before account resolution load that version from the last staging commit without it.
 
 Set UNBOUND_ACCOUNT_E2E_OUT to a folder to keep each turn-log body there as <test>_<tool>.json, and
-UNBOUND_ACCOUNT_E2E_STAGING to an extracted origin/staging tree where this checkout has no git history.
+UNBOUND_ACCOUNT_E2E_STAGING to an extracted tree of that commit where this checkout has no git history.
 """
 
 import base64
@@ -221,17 +221,20 @@ def env_for(sandbox, gateway):
             'PATH': os.pathsep.join([str(sandbox['bin']), _system_path()])}
 
 
+# The last staging commit before account resolution; origin/staging resolves accounts once this has merged.
+BEFORE_ACCOUNTS = 'b5fefecc46d744a50ce5df41eebacf69bcc15e99'
+
 def staging_hook(tool, tmp_root):
-    """The hook file as it is on origin/staging, before account resolution, written outside the repository."""
+    """The hook file as it was before account resolution, written outside the repository."""
     relative = HOOKS[tool].relative_to(REPO)
     if tool not in STAGING_HOOKS:
         staging_tree = os.environ.get('UNBOUND_ACCOUNT_E2E_STAGING')
         try:
-            text = (Path(staging_tree) / relative).read_text(encoding='utf-8') if staging_tree else subprocess.run(['git', 'show', 'origin/staging:%s' % relative.as_posix()], cwd=str(REPO),
+            text = (Path(staging_tree) / relative).read_text(encoding='utf-8') if staging_tree else subprocess.run(['git', 'show', '%s:%s' % (BEFORE_ACCOUNTS, relative.as_posix())], cwd=str(REPO),
                                   check=True, capture_output=True, text=True).stdout
         except (OSError, subprocess.CalledProcessError):
-            pytest.skip('origin/staging is not available to compare against')
-        assert 'KEEP IN SYNC: account resolution' not in text, 'origin/staging already resolves accounts'
+            pytest.skip('the commit before account resolution is not available to compare against')
+        assert 'KEEP IN SYNC: account resolution' not in text, 'the comparison commit already resolves accounts'
         STAGING_HOOKS[tool] = text
     path = tmp_root / 'staging-hooks' / relative
     path.parent.mkdir(parents=True, exist_ok=True)
