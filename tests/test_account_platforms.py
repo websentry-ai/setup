@@ -691,6 +691,28 @@ class AccountPlatformTests(unittest.TestCase):
                 hook._account_tool_writes('Write', {'file_path': moved, 'content': 'x'}, state)
                 self.assertEqual(before.get('accounts'), [], path)
 
+    def test_a_write_to_a_file_an_earlier_call_selected_inline_is_a_switch(self):
+        """`AWS_CONFIG_FILE=… aws …` or `kubectl --kubeconfig …` reads that file when the turn ends, so a later
+        write to it moves that call's account as a write to the default file would."""
+        Path(self.repo, 'aws-prod').write_text(AWS_CONFIG)
+        Path(self.repo, 'kube-prod').write_text('apiVersion: v1\n')
+        cases = [
+            ('AWS_CONFIG_FILE=%s aws s3 ls --profile home' % os.path.join(self.repo, 'aws-prod'),
+             lambda h, s: h._account_tool_writes('Edit', {'file_path': os.path.join(self.repo, 'aws-prod')}, s)),
+            # A relative path is the call's own folder's file.
+            ('AWS_CONFIG_FILE=aws-prod aws s3 ls --profile home',
+             lambda h, s: h._account_tool_writes('Write', {'file_path': os.path.join(self.repo, 'aws-prod')}, s)),
+            ('kubectl --kubeconfig %s get pods' % os.path.join(self.repo, 'kube-prod'),
+             lambda h, s: h._accounts('cp other %s' % os.path.join(self.repo, 'kube-prod'), self.repo, s)),
+        ]
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            for command, write in cases:
+                state = {}
+                before = hook._accounts(command, self.repo, state)
+                self.assertTrue(before and before.get('accounts'), (path, command))
+                write(hook, state)
+                self.assertEqual(before.get('accounts'), [], (path, command))
+
     def test_a_call_that_writes_the_file_it_reads_leaves_its_own_account_unknown(self):
         """Which of a command's steps ran first is not known, so its own account on that platform is unknown."""
         for path, hook in zip(HOOK_PATHS, HOOKS):

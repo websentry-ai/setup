@@ -9257,8 +9257,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             return None
         # A call that writes an account config file switches that platform; which of its own steps ran first is not
         # known, so its own accounts on that platform are left unknown too.
-        edited = _account_shell_writes(command)
         if not _ACCOUNT_TRIGGERS.search(command):
+            edited = _account_shell_writes(command, state)
             if edited:
                 _account_switch_all(edited, state)
             return None
@@ -9276,6 +9276,7 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
         # switched one if a later call switched it. Those earlier accounts are dropped then, in place.
         taken = state.setdefault('account_active', [])
         for program, args, env, call_cwd, other_user, _layers, unsure in shell['calls']:
+            _account_note_paths(program, args, env, call_cwd, state)
             switched = _account_switches(program, args)
             # Run as another user, a switch changes that user's configuration, not ours; only a git write to this
             # repository's config, which both read, still moves our committer or our pushes.
@@ -9352,6 +9353,7 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             for push in reached or []:
                 if push not in pushes:
                     pushes.append(push)
+        edited = _account_shell_writes(command, state)
         if edited:
             _account_switch_all(edited, state)
             if 'git' in edited:
@@ -9424,26 +9426,43 @@ _ACCOUNT_REDIRECT = re.compile(r'>{1,2}\s*("[^"]*"|\'[^\']*\'|[^\s|;&<>]+)')
 _ACCOUNT_READ_TOOL = re.compile(r'read|view|grep|glob|search|find|list|^ls$|fetch', re.IGNORECASE)
 
 
-def _account_config_writes(text: str) -> set:
-    """The switches a text naming account config files makes: each file's platform, by name or by the variable
-    that moved it."""
+def _account_config_writes(text: str, state: Optional[Dict] = None) -> set:
+    """The switches a text naming account config files makes: each file's platform, by name, by the variable that
+    moved it, or as a file an earlier call in the turn selected."""
     keys = {key for key, pattern in _ACCOUNT_CONFIG_FILES if pattern.search(text)}
-    for name, key in _ACCOUNT_CONFIG_ENV:
-        for path in (os.environ.get(name) or '').split(os.pathsep):
-            if len(path.strip()) > 3 and path.strip() in text:
-                keys.add(key)
+    paths = [(path, key) for name, key in _ACCOUNT_CONFIG_ENV for path in (os.environ.get(name) or '').split(os.pathsep)]
+    paths += list(((state or {}).get('account_config_paths') or {}).items())
+    for path, key in paths:
+        if len(path.strip()) > 3 and path.strip() in text:
+            keys.add(key)
     return keys
 
 
-def _account_shell_writes(command: str) -> set:
+def _account_note_paths(program: str, args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> None:
+    """Remember the config files a call selected with a variable or `--kubeconfig`, so a later write to one is a
+    switch."""
+    noted = state.setdefault('account_config_paths', {})
+    chosen = [(path, key) for name, key in _ACCOUNT_CONFIG_ENV for path in str(env.get(name) or '').split(os.pathsep)]
+    if program in ('kubectl', 'helm'):
+        flag = _account_option(args, ('--kubeconfig',), skip=_ACCOUNT_KUBE_TEXT_OPTIONS)[0]
+        chosen += [(flag, 'kubeconfig')] if isinstance(flag, str) else []
+    for path, key in chosen:
+        path = path.strip()
+        if len(path) > 3 and _TRANSFER_SUBSTITUTED not in path and len(noted) < _ACCOUNT_TOOL_PATHS_MAX:
+            noted[path] = key
+            if cwd and not os.path.isabs(os.path.expanduser(path)):
+                noted[os.path.join(cwd, path)] = key
+
+
+def _account_shell_writes(command: str, state: Optional[Dict] = None) -> set:
     """The switches a shell call that writes an account config file makes: one naming the file and a writer, or
     redirecting into it."""
-    keys = _account_config_writes(command)
+    keys = _account_config_writes(command, state)
     if not keys or _ACCOUNT_FILE_WRITERS.search(command):
         return keys
     redirected = set()
     for target in _ACCOUNT_REDIRECT.findall(command):
-        redirected |= _account_config_writes(target)
+        redirected |= _account_config_writes(target, state)
     return redirected
 
 
@@ -9499,7 +9518,7 @@ def _account_tool_writes(tool_name: Optional[str], tool_input, state: Optional[D
         for path in _account_tool_paths(tool_input)[:_ACCOUNT_TOOL_PATHS_MAX]:
             for part in (path if isinstance(path, tuple) else (path,)):
                 if part:
-                    keys |= _account_config_writes(part)
+                    keys |= _account_config_writes(part, state)
         if keys:
             _account_switch_all(keys, state)
     except Exception:
