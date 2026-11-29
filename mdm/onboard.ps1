@@ -70,6 +70,9 @@
     URL: https://raw.githubusercontent.com/websentry-ai/setup/main/mdm/onboard.py
 #>
 
+# Named parameters only: a leftover placeholder or a misspelled switch must fail the
+# run, not bind to another parameter and onboard with the default URLs.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$ApiKey,
     [string]$DiscoveryKey,
