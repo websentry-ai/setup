@@ -729,6 +729,23 @@ class AccountPlatformTests(unittest.TestCase):
             hook._account_tool_writes('Edit', {'file_path': os.path.join(self.repo, 'cfg')}, state)
             self.assertEqual(before.get('accounts'), [], path)
 
+    def test_a_write_inside_a_selected_azure_folder_is_a_switch(self):
+        """AZURE_CONFIG_DIR names a folder, so a write to any file in it moves the subscription; a sibling's does not."""
+        folder = Path(self.repo, 'az-prod')
+        folder.mkdir()
+        Path(folder, 'azureProfile.json').write_text(json.dumps(AZURE_PROFILE))
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            for inline in (True, False):
+                for edited, switches in ((Path(folder, 'azureProfile.json'), True),
+                                         (Path(self.repo, 'az-prod2', 'azureProfile.json'), False)):
+                    state = {}
+                    with patch.dict(os.environ, {} if inline else {'AZURE_CONFIG_DIR': str(folder)}):
+                        before = hook._accounts(('AZURE_CONFIG_DIR=%s az vm list' % folder) if inline else 'az vm list',
+                                                self.repo, state)
+                        self.assertTrue(before and before.get('accounts'), (path, inline))
+                        hook._account_tool_writes('Edit', {'file_path': str(edited)}, state)
+                    self.assertEqual(not before.get('accounts'), switches, (path, inline, str(edited)))
+
     def test_a_call_that_writes_the_file_it_reads_leaves_its_own_account_unknown(self):
         """Which of a command's steps ran first is not known, so its own account on that platform is unknown."""
         for path, hook in zip(HOOK_PATHS, HOOKS):

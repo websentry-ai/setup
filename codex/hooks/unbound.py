@@ -9415,6 +9415,8 @@ _ACCOUNT_CONFIG_FILES = (
 _ACCOUNT_CONFIG_ENV = (('AWS_CONFIG_FILE', 'aws'), ('AWS_SHARED_CREDENTIALS_FILE', 'aws'),
                        ('AZURE_CONFIG_DIR', 'azure-cloud'), ('KUBECONFIG', 'kubeconfig'),
                        ('GH_CONFIG_DIR', 'github'), ('GIT_CONFIG_GLOBAL', 'git'))
+# The variables among those that name a folder, so a write to any file inside it counts.
+_ACCOUNT_CONFIG_DIRS = frozenset({'AZURE_CONFIG_DIR', 'GH_CONFIG_DIR'})
 # A shell call that names one of those files changes it only through one of these, or a redirection into it; a
 # reader such as `cat` or `grep` does not. A false match only leaves the platform's earlier accounts unknown.
 _ACCOUNT_FILE_WRITERS = re.compile(
@@ -9430,11 +9432,15 @@ def _account_config_writes(text: str, state: Optional[Dict] = None) -> set:
     """The switches a text naming account config files makes: each file's platform, by name, by the variable that
     moved it, or as a file an earlier call in the turn selected."""
     keys = {key for key, pattern in _ACCOUNT_CONFIG_FILES if pattern.search(text)}
-    paths = [(path, key) for name, key in _ACCOUNT_CONFIG_ENV for path in (os.environ.get(name) or '').split(os.pathsep)]
+    paths = [(path, (key, name in _ACCOUNT_CONFIG_DIRS)) for name, key in _ACCOUNT_CONFIG_ENV
+             for path in (os.environ.get(name) or '').split(os.pathsep)]
     paths += list(((state or {}).get('account_config_paths') or {}).items())
-    for path, key in paths:
-        # Matched as a whole path, so a short name such as `cfg` is not found inside `mycfg.yaml`.
-        if path.strip() and re.search(r'(?<![\w./\\~-])(?:\.[/\\])?%s(?![\w./\\-])' % re.escape(path.strip()), text):
+    for path, (key, folder) in paths:
+        # Matched as a whole path, so a short name such as `cfg` is not found inside `mycfg.yaml`; a folder also
+        # matches any file inside it.
+        tail = r'(?:[/\\]|(?![\w./\\-]))' if folder else r'(?![\w./\\-])'
+        if path.strip() and re.search(r'(?<![\w./\\~-])(?:\.[/\\])?%s%s' % (re.escape(path.strip().rstrip('/\\')), tail),
+                                      text):
             keys.add(key)
     return keys
 
@@ -9443,17 +9449,18 @@ def _account_note_paths(program: str, args: List[str], env: Dict, cwd: Optional[
     """Remember the config files a call selected with a variable or `--kubeconfig`, so a later write to one is a
     switch."""
     noted = state.setdefault('account_config_paths', {})
-    chosen = [(path, key) for name, key in _ACCOUNT_CONFIG_ENV for path in str(env.get(name) or '').split(os.pathsep)]
+    chosen = [(path, key, name) for name, key in _ACCOUNT_CONFIG_ENV
+              for path in str(env.get(name) or '').split(os.pathsep)]
     if program in ('kubectl', 'helm'):
         flag = _account_option(args, ('--kubeconfig',), skip=_ACCOUNT_KUBE_TEXT_OPTIONS)[0]
-        chosen += [(flag, 'kubeconfig')] if isinstance(flag, str) else []
-    for path, key in chosen:
+        chosen += [(flag, 'kubeconfig', '--kubeconfig')] if isinstance(flag, str) else []
+    for path, key, name in chosen:
         path = path.strip()
         if path and _TRANSFER_SUBSTITUTED not in path and len(noted) < _ACCOUNT_TOOL_PATHS_MAX:
-            path = os.path.normpath(path)
-            noted[path] = key
+            path, entry = os.path.normpath(path), (key, name in _ACCOUNT_CONFIG_DIRS)
+            noted[path] = entry
             if cwd and not os.path.isabs(os.path.expanduser(path)):
-                noted[os.path.join(cwd, path)] = key
+                noted[os.path.join(cwd, path)] = entry
 
 
 def _account_shell_writes(command: str, state: Optional[Dict] = None) -> set:
