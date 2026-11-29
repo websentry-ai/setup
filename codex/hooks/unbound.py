@@ -9433,7 +9433,8 @@ def _account_config_writes(text: str, state: Optional[Dict] = None) -> set:
     paths = [(path, key) for name, key in _ACCOUNT_CONFIG_ENV for path in (os.environ.get(name) or '').split(os.pathsep)]
     paths += list(((state or {}).get('account_config_paths') or {}).items())
     for path, key in paths:
-        if len(path.strip()) > 3 and path.strip() in text:
+        # Matched as a whole path, so a short name such as `cfg` is not found inside `mycfg.yaml`.
+        if path.strip() and re.search(r'(?<![\w./\\~-])(?:\.[/\\])?%s(?![\w./\\-])' % re.escape(path.strip()), text):
             keys.add(key)
     return keys
 
@@ -9448,7 +9449,8 @@ def _account_note_paths(program: str, args: List[str], env: Dict, cwd: Optional[
         chosen += [(flag, 'kubeconfig')] if isinstance(flag, str) else []
     for path, key in chosen:
         path = path.strip()
-        if len(path) > 3 and _TRANSFER_SUBSTITUTED not in path and len(noted) < _ACCOUNT_TOOL_PATHS_MAX:
+        if path and _TRANSFER_SUBSTITUTED not in path and len(noted) < _ACCOUNT_TOOL_PATHS_MAX:
+            path = os.path.normpath(path)
             noted[path] = key
             if cwd and not os.path.isabs(os.path.expanduser(path)):
                 noted[os.path.join(cwd, path)] = key

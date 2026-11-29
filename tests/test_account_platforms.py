@@ -713,6 +713,22 @@ class AccountPlatformTests(unittest.TestCase):
                 write(hook, state)
                 self.assertEqual(before.get('accounts'), [], (path, command))
 
+    def test_a_short_relative_config_path_is_tracked_as_a_whole_path(self):
+        """`AWS_CONFIG_FILE=cfg` reads the call's folder's `cfg`; a write to it is a switch, one to `mycfg.yaml` is not."""
+        Path(self.repo, 'cfg').write_text(AWS_CONFIG)
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            for write, switches in (("sed -i 's/a/b/' ./cfg", True), ("sed -i 's/a/b/' cfg", True),
+                                    ("sed -i 's/a/b/' mycfg.yaml", False), ("sed -i 's/a/b/' cfg.bak", False)):
+                state = {}
+                before = hook._accounts('AWS_CONFIG_FILE=cfg aws s3 ls --profile home', self.repo, state)
+                self.assertTrue(before and before.get('accounts'), path)
+                hook._accounts(write, self.repo, state)
+                self.assertEqual(not before.get('accounts'), switches, (path, write))
+            state = {}
+            before = hook._accounts('AWS_CONFIG_FILE=cfg aws s3 ls --profile home', self.repo, state)
+            hook._account_tool_writes('Edit', {'file_path': os.path.join(self.repo, 'cfg')}, state)
+            self.assertEqual(before.get('accounts'), [], path)
+
     def test_a_call_that_writes_the_file_it_reads_leaves_its_own_account_unknown(self):
         """Which of a command's steps ran first is not known, so its own account on that platform is unknown."""
         for path, hook in zip(HOOK_PATHS, HOOKS):
