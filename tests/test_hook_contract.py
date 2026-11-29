@@ -140,8 +140,7 @@ assert set(MODULES) == set(HOOKS), "MODULES and HOOKS disagree on the tool list"
 # augment installs _hook(15000) milliseconds. cursor sets seconds and gives its gated
 # events 15000, but leaves beforeSubmitPrompt on an undocumented default, so it takes the
 # conservative 60 the other installers write rather than a number nobody has verified.
-# antigravity takes its documented 30s default until its installer writes a timeout.
-HOOK_CAP_SECONDS = {"augment": 15, "antigravity": 30}
+HOOK_CAP_SECONDS = {"augment": 15}
 DEFAULT_HOOK_CAP_SECONDS = 60
 
 # Nothing above models interpreter start, the stdin read or the fail-open write, and the
