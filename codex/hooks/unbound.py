@@ -4200,6 +4200,9 @@ def _shell_detect(agent, tool_name, cwd):
         return (_shell_windows_powershell() if windows else _shell_env()), 'agent_rule'
     if agent == 'augment':
         return _shell_augment(), 'agent_rule'
+    if agent == 'antigravity':
+        # Antigravity runs Windows PowerShell on Windows, whatever the IDE's default, and $SHELL elsewhere.
+        return ('powershell' if windows else _shell_env()), 'agent_rule'
     return None, None
 
 

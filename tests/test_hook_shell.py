@@ -18,6 +18,7 @@ HOOK_PATHS = [
     'codex/hooks/unbound.py',
     'copilot/hooks/unbound.py',
     'augment/hooks/unbound.py',
+    'antigravity/hooks/unbound.py',
     'cursor/unbound.py',
 ]
 HOOKS = [load_module(p) for p in HOOK_PATHS]
@@ -98,6 +99,11 @@ class WindowsRuleTests(ShellTestCase):
         Path(self.home, '.augment').mkdir()
         Path(self.home, '.augment', 'settings.json').write_text(json.dumps({'shellPath': 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'}))
         self.assert_shell('augment', 'launch-process', _shell('pwsh', 'agent_rule'), windows=True)
+
+    def test_antigravity_runs_windows_powershell_even_with_pwsh_and_the_users_shell_elsewhere(self):
+        self.add_pwsh()
+        self.assert_shell('antigravity', 'run_command', _shell('powershell', 'agent_rule'), windows=True)
+        self.assert_shell('antigravity', 'run_command', _shell('zsh', 'agent_rule'))
 
 
 class CodexTests(ShellTestCase):
