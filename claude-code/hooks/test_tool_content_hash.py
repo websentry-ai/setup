@@ -333,6 +333,7 @@ class TestCrossHookSectionConsistency(unittest.TestCase):
         'codex/hooks/unbound.py',
         'copilot/hooks/unbound.py',
         'augment/hooks/unbound.py',
+        'antigravity/hooks/unbound.py',
         'cursor/unbound.py',
     )
 

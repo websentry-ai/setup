@@ -23,6 +23,7 @@ HOOKS = {
     "copilot": REPO / "copilot" / "hooks" / "unbound.py",
     "codex": REPO / "codex" / "hooks" / "unbound.py",
     "augment": REPO / "augment" / "hooks" / "unbound.py",
+    "antigravity": REPO / "antigravity" / "hooks" / "unbound.py",
 }
 
 # A port nothing listens on: a hook that reaches the network must still fail open.
@@ -128,6 +129,7 @@ MODULES = {
     "copilot": "copilot/hooks",
     "codex": "codex/hooks",
     "augment": "augment/hooks",
+    "antigravity": "antigravity/hooks",
 }
 
 # A tool added to HOOKS but not here would keep the fail-open checks and silently lose

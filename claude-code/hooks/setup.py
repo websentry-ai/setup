@@ -40,6 +40,12 @@ BACKFILL_MAX_ENTRIES_PER_SLICE = 10000
 BACKFILL_MAX_SESSIONS_PER_RUN = 5000
 BACKFILL_MAX_AGE_DAYS = 30
 BACKFILL_STATE_FILE = '.unbound_last_backfill'
+# An S3 PUT is given up on only after this long below this speed, then re-sent on a fresh link.
+BACKFILL_PUT_STALL_SECONDS = 60
+BACKFILL_PUT_STALL_BYTES_PER_SECOND = 1024
+BACKFILL_PUT_ATTEMPTS = 3
+BACKFILL_PUT_MAX_SECONDS = 300  # one chunk's PUT attempts share this, so retries cannot stack past a watchdog
+BACKFILL_PUT_MIN_SECONDS = 45  # with less than this left of it, no further attempt starts
 
 DEBUG = False
 
@@ -904,6 +910,17 @@ def clear_setup(config_dir: Path = None) -> bool:
     return not any_failed
 
 
+_PLACEHOLDER_SERIALS = {
+    '', '0', '00000000', '000000000', '0000000000', '000000000000', 'none',
+    'na', 'n/a', 'unknown', 'default', 'default string',
+    'to be filled by o.e.m.', 'to be filled by oem', 'serialnumber',
+    'system serial number', 'serial number', 'chassis serial number',
+    'system manufacturer', 'not applicable', 'not specified',
+    'not available', 'oem', 'o.e.m.', 'invalid', '123456789', 'xxxxxxxx',
+    'xxxxxxxxxxxxxx',
+}
+
+
 def get_device_identifier() -> Optional[str]:
     system = platform.system().lower()
     try:
@@ -911,7 +928,7 @@ def get_device_identifier() -> Optional[str]:
             # ioreg's IOPlatformSerialNumber key is locale-stable; system_profiler's
             # "Serial Number" label is localized and fails on non-English macOS.
             result = subprocess.run(
-                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
                 capture_output=True,
                 text=True,
                 timeout=10
@@ -972,32 +989,14 @@ def get_device_identifier() -> Optional[str]:
                 result = subprocess.run(
                     ["powershell", "-NoProfile", "-Command",
                      "(Get-CimInstance -ClassName Win32_BIOS).SerialNumber"],
-                    capture_output=True,
-                    text=True,
-                    timeout=10
+                    capture_output=True, text=True, timeout=10,
                 )
-                if result.returncode == 0:
-                    serial = result.stdout.strip()
-                    if serial:
-                        return serial
+                serial = result.stdout.strip() if result.returncode == 0 else ""
+                if serial and serial.lower() not in _PLACEHOLDER_SERIALS:
+                    return serial
             except Exception:
-                debug_print("PowerShell BIOS query failed, trying registry MachineGuid")
-
-            try:
-                import winreg
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                                    r"SOFTWARE\Microsoft\Cryptography") as key:
-                    value, _ = winreg.QueryValueEx(key, "MachineGuid")
-                    if value:
-                        return str(value).strip()
-            except Exception:
-                debug_print("MachineGuid registry read failed, falling back to hostname")
-
-            try:
-                import socket
-                return socket.gethostname()
-            except Exception:
-                return None
+                pass
+            return None
 
     except Exception as e:
         debug_print(f"Failed to get device identifier: {e}")
@@ -1332,18 +1331,31 @@ def _backfill_http_request(url: str, method: str, headers: Dict[str, str], body:
     # --retry rides out transient backend errors (5xx/429/timeout/conn-refused)
     # so a flaky gateway during onboard doesn't drop a chunk; --max-time caps
     # each attempt and the subprocess budget below outlasts all the retries.
-    cmd = ["curl", "-sS", "-X", method, "-w", "\n%{http_code}",
-           "--max-time", str(timeout), "--retry", "3", "--retry-delay", "2", "--retry-connrefused"]
+    cmd = ["curl", "-sS", "-X", method, "-w", "\n%{http_code}", "--max-time", str(timeout)]
+    if method == 'PUT':
+        # A slow upload runs to the total cap, a stalled one is cut; the caller re-sends, on a fresh link.
+        cmd += ["--speed-limit", str(BACKFILL_PUT_STALL_BYTES_PER_SECOND),
+                "--speed-time", str(BACKFILL_PUT_STALL_SECONDS), "--retry", "0"]
+        process_timeout = timeout + 20
+    else:
+        cmd += ["--retry", "3", "--retry-delay", "2", "--retry-connrefused"]
+        process_timeout = timeout * 4 + 20
     for header_name, header_value in headers.items():
         cmd += ["-H", f"{header_name}: {header_value}"]
     if body is not None:
         cmd += ["--data-binary", "@-"]
     cmd += ["--", url]  # -- stops option parsing so a '-'-leading URL can't be read as a flag
     try:
-        result = subprocess.run(cmd, input=body, capture_output=True, timeout=timeout * 4 + 20)
-    except (subprocess.TimeoutExpired, OSError) as e:
+        result = subprocess.run(cmd, input=body, capture_output=True, timeout=process_timeout)
+    except subprocess.TimeoutExpired as e:
+        # Not str(e): it carries the whole curl command, auth header and upload link included.
+        debug_print(f"{method} request timed out after {e.timeout}s")
+        return -28, b''  # curl's own timeout exit, negated
+    except OSError as e:
         debug_print(f"HTTP request failed: {e}")
         return 0, b''
+    # A transport failure reads as curl's exit code negated, so it can be told from an HTTP status.
+    transport_failure = -abs(result.returncode)
     if result.returncode != 0:
         # curl transport error (DNS/TLS/refused); -sS keeps the message on stderr.
         debug_print(f"curl exit {result.returncode}: {(result.stderr or b'').decode('utf-8', 'replace').strip()}")
@@ -1352,12 +1364,15 @@ def _backfill_http_request(url: str, method: str, headers: Dict[str, str], body:
     sep = out.rfind(b'\n')
     if sep == -1:
         debug_print(f"HTTP request failed: curl exit {result.returncode}")
-        return 0, b''
+        return transport_failure, b''
     try:
         code = int(out[sep + 1:].strip() or b'0')
     except ValueError:
         debug_print(f"HTTP request failed: curl exit {result.returncode}")
-        return 0, b''
+        return transport_failure, b''
+    # An interim status such as 100 from a transfer that then died is the transport failure, not an answer.
+    if result.returncode != 0 and code < 200:
+        return transport_failure, b''
     return code, out[:sep]
 
 
@@ -1411,38 +1426,60 @@ def _backfill_upload_chunk(api_key: str, backend_url: str, sessions: List[Dict],
         'Content-Type': 'application/json',
     })
 
-    code, body = _backfill_http_request(
-        f"{backend_url.rstrip('/')}/api/v1/coding-tools/backfill/upload-url/",
-        method='POST',
-        headers=auth_headers,
-        body=json.dumps({'tool_type': BACKFILL_TOOL_TYPE}).encode('utf-8'),
-        timeout=30,
-    )
-    if code < 200 or code >= 300:
-        debug_print(f"upload-url request failed: HTTP {code}")
-        return False
-    try:
-        url_resp = json.loads(body.decode('utf-8'))
-    except (ValueError, UnicodeDecodeError):
-        debug_print("upload-url response was not JSON")
-        return False
+    chunk_started = time.time()
 
-    upload_url = url_resp.get('upload_url')
-    object_key = url_resp.get('object_key')
-    if not upload_url or not object_key:
-        debug_print("upload-url response missing fields")
-        return False
+    def put_seconds_left() -> int:
+        return int(BACKFILL_PUT_MAX_SECONDS - (time.time() - chunk_started))
 
-    put_started = time.time()
-    code, _ = _backfill_http_request(
-        upload_url,
-        method='PUT',
-        headers=_backfill_edr_headers({'Content-Type': 'application/json'}),
-        body=payload_bytes,
-        timeout=30,
-    )
-    if code < 200 or code >= 300:
+    for _ in range(BACKFILL_PUT_ATTEMPTS):
+        if put_seconds_left() < BACKFILL_PUT_MIN_SECONDS:
+            debug_print("S3 PUT not retried: the chunk's time is used up")
+            return False
+        code, body = _backfill_http_request(
+            f"{backend_url.rstrip('/')}/api/v1/coding-tools/backfill/upload-url/",
+            method='POST',
+            headers=auth_headers,
+            body=json.dumps({'tool_type': BACKFILL_TOOL_TYPE}).encode('utf-8'),
+            timeout=30,
+        )
+        if code < 200 or code >= 300:
+            debug_print(f"upload-url request failed: HTTP {code}")
+            return False
+        try:
+            url_resp = json.loads(body.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            debug_print("upload-url response was not JSON")
+            return False
+
+        upload_url = url_resp.get('upload_url')
+        object_key = url_resp.get('object_key')
+        if not upload_url or not object_key:
+            debug_print("upload-url response missing fields")
+            return False
+
+        # Measured after the link request, which comes out of the same budget.
+        put_cap = put_seconds_left()
+        if put_cap < BACKFILL_PUT_MIN_SECONDS:
+            debug_print("S3 PUT not started: the link request used the chunk's time")
+            return False
+        put_started = time.time()
+        code, put_answer = _backfill_http_request(
+            upload_url,
+            method='PUT',
+            headers=_backfill_edr_headers({'Content-Type': 'application/json'}),
+            body=payload_bytes,
+            timeout=put_cap,
+        )
+        if 200 <= code < 300:
+            break
         debug_print(f"S3 PUT failed: HTTP {code}")
+        timed_out_at_s3 = code == 408 or (code == 400 and b'RequestTimeout' in put_answer)
+        if (0 <= code < 500 and not timed_out_at_s3) or (code < 0 and time.time() - put_started >= put_cap - 1):
+            # Refused, or still moving when the cap cut it: another attempt would end the same way.
+            return False
+        # A stall (S3 calls it out itself after ~20s of silence), another transport failure or a 5xx:
+        # the next attempt asks for a fresh link.
+    else:
         return False
 
     code, _ = _backfill_http_request(
@@ -2144,8 +2181,125 @@ def run_backfill(api_key: str, backend_url: str, config_dir: Path = None) -> Non
         print(f"[backfill] Skipped due to error: {e}", file=sys.stderr)
 
 
+def _wsl_distros():
+    """This Windows user's WSL distros, from the registry: wsl.exe blocks on an install prompt when WSL is absent."""
+    import winreg
+    names = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, i)) as sub:
+                        names.append(winreg.QueryValueEx(sub, "DistributionName")[0])
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    # WSL itself rejects any other distro name (E_INVALIDARG), so this drops only corrupt entries.
+    return [n for n in names if isinstance(n, str) and n and all(c.isalnum() or c in "._-" for c in n)
+            and not n.lower().startswith(("docker-desktop", "rancher-desktop", "podman-"))]
+
+
+# The name mdm/onboard.py stages this installer under for its WSL logon task.
+MDM_WSL_NAME = "claude-code-hooks-setup.py"
+
+
+def setup_wsl(argv) -> bool:
+    """Windows and its WSL distros are one machine: run this same setup on the other side too.
+    False when the other side failed, so the MDM logon task retries a clear."""
+    key = next((a.split("=", 1)[1] for a in argv if a.startswith("--api-key=")), None) or (
+        argv[argv.index("--api-key") + 1] if "--api-key" in argv[:-1] else None)
+    in_wsl = platform.system() == "Linux" and "microsoft" in platform.release().lower()
+    if not (platform.system() == "Windows" or in_wsl):
+        return True
+    # --config-dir is a path on this side only; the key goes in on stdin so ps on the other side can't read it.
+    drop = ("--config-dir", "--api-key")
+    args = [a for i, a in enumerate(argv) if a.split("=")[0] not in drop and (i == 0 or argv[i - 1] not in drop)]
+    # The run forwarded from the other side carries this flag and never fans back out.
+    if globals().get("_UNBOUND_FORWARDED"):
+        return True
+    if in_wsl:
+        # Drives mount under /mnt unless wsl.conf moves them; wslpath reports where C: actually landed.
+        try:
+            c = subprocess.check_output(["/usr/bin/wslpath", "-u", "C:\\"], timeout=10).decode().strip().rstrip("/")
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            c = ""
+        mnt = os.path.dirname(c or "/mnt/c")
+    # MDM's logon task sets this tool up in WSL with the device key; a user-level run must not swap in its own.
+    # The task itself runs the staged file, so that one still fans out. ProgramW6432 first: a 32-bit Python's
+    # ProgramFiles is the (x86) folder, and onboard always stages under the 64-bit one.
+    pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")
+    if in_wsl:
+        # Windows' own ProgramW6432, since Program Files can sit on another drive or path.
+        try:
+            pf = subprocess.check_output([os.path.join(mnt, "c", "Windows", "System32", "cmd.exe"), "/d", "/c",
+                                          "echo %ProgramW6432%"], cwd=os.path.join(mnt, "c"), timeout=10).decode().strip()
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            pass
+        pf = pf if len(pf) > 3 and pf[1:3] == ":\\" else r"C:\Program Files"
+        pf = os.path.join(mnt, pf[0].lower(), *pf[3:].split("\\"))
+    staged = os.path.join(pf, "Unbound WSL", MDM_WSL_NAME)
+    here = globals().get("__file__", "<stdin>")
+    same = os.path.normcase(os.path.realpath(here)) == os.path.normcase(os.path.realpath(staged))
+    # Best effort, like any user-level check: the user owns these files, and the next logon restores MDM's setup.
+    if os.path.isfile(staged) and not same:
+        if in_wsl:
+            print("Skipped: MDM manages this tool on Windows and in WSL")
+            raise SystemExit(3)
+        print("WSL: managed by MDM")
+        return True
+    # --domain alone is a direct run: the CLI always logs in first and passes --api-key.
+    if not (key or "--clear" in argv):
+        return True
+    # A run fed on stdin has no file to forward, even with a file named <stdin> in cwd.
+    if here == "<stdin>":
+        return True
+    # A pipe or <(curl ...) is read to its end before this runs, so there is no script left to forward.
+    if not os.path.isfile(here):
+        print(f"{'Windows' if in_wsl else 'WSL'}: skipped, run the installer from a saved file to set this side up too")
+        return True
+    try:
+        source = b"_UNBOUND_FORWARDED = True\n" + Path(here).read_bytes()
+        if key:
+            source = f"import sys; sys.argv[1:1] = {['--api-key', key]!r}\n".encode() + source
+    except OSError:
+        return False
+    if in_wsl:
+        # Interop runs it as this distro's Windows user; -X utf8 keeps status lines printable on a pipe.
+        # -I on both sides: a script read from stdin would otherwise import modules from the caller's cwd.
+        # The all-users launcher, else PATH folders that resolve onto a Windows drive, so /mnt/c/../home can't reach Linux ones.
+        # A Windows-drive folder the user put on PATH (direnv, a venv) already runs code as them, so it is trusted like PATH.
+        dirs = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p.startswith("/")]
+        win_path = os.pathsep.join(p for p in dirs if len(os.path.relpath(p, mnt).split("/")[0]) == 1 and p != mnt)
+        py = next((p for p in (os.path.join(mnt, "c", "Windows", "py.exe"),) if os.path.isfile(p)), None) or shutil.which("py.exe", path=win_path)
+        if not py:
+            print("Windows: skipped, py.exe not found")
+        targets = [("Windows", [py, "-3", "-I", "-X", "utf8", "-", *args])] if py else []
+    else:
+        # Absolute path: a bare name lets CreateProcess pick up a wsl.exe from the current directory.
+        root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        wsl = next((p for p in (root / "Sysnative" / "wsl.exe", root / "System32" / "wsl.exe") if p.is_file()), None)
+        targets = [(f"WSL {d}", [str(wsl), "-d", d, "--exec", "python3", "-I", "-", *args]) for d in (_wsl_distros() if wsl else [])]
+    ok = True
+    for name, cmd in targets:
+        try:
+            r = subprocess.run(cmd, input=source,
+                               capture_output=True, timeout=900, env={**os.environ, "WSL_UTF8": "1"},
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = (r.stdout + r.stderr).decode("utf-8", "replace")
+            status = {0: "done", 3: "managed by MDM"}.get(r.returncode) or (
+                "skipped, python3 not installed" if "execvpe(python3)" in out
+                else f"failed (exit {r.returncode}): {(out.strip().splitlines() or [''])[-1]}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            status = f"failed ({type(e).__name__})"
+        ok = ok and not status.startswith("failed")
+        print(f"{name}: {status}")
+    return ok
+
+
 def main():
     global DEBUG
+    setup_wsl(sys.argv[1:])
 
     # Parse arguments
     clear_mode = "--clear" in sys.argv
