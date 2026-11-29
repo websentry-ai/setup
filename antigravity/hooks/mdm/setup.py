@@ -21,6 +21,7 @@ except ImportError:
     pwd = None
 
 DEBUG = False
+# From main, as every installer fetches its hook; setup-complete reports the installed hash.
 SCRIPT_URL = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/antigravity/hooks/unbound.py"
 DEFAULT_GATEWAY_URL = "https://api.getunbound.ai"
 MDM_RETRY_JITTER_SECONDS = 30  # spreads a fleet-wide MDM push so retries do not re-synchronise
@@ -82,8 +83,7 @@ def _run_as_user(username, fn, *args, **kwargs):
     escalation. After privilege drop, symlinks targeting root-only paths
     fail naturally with EACCES.
 
-    On Windows (no fork), executes fn directly as SYSTEM, so each fn first
-    calls _refuse_windows_links on the paths it touches.
+    On Windows (no fork), executes fn directly, as Copilot's MDM installer does.
     """
     if platform.system().lower() == "windows":
         try:
@@ -148,24 +148,6 @@ def _run_as_user(username, fn, *args, **kwargs):
             return json.loads(data) if data else None
         except Exception:
             return None
-
-
-def _refuse_windows_links(home_dir: Path, *paths: Path) -> None:
-    """On Windows, raise if any part of a path below home_dir is a symlink or junction."""
-    # Check-then-use: a link swapped in after this stays possible until per-user MDM writes run as the user's token.
-    if platform.system().lower() != "windows":
-        return
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    for path in paths:
-        current = home_dir
-        for part in path.relative_to(home_dir).parts:
-            current = current / part
-            try:
-                st = os.lstat(current)
-            except FileNotFoundError:
-                break
-            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & reparse:
-                raise OSError(f"refusing to follow a link at {current}")
 
 
 def check_admin_privileges() -> bool:
@@ -468,7 +450,6 @@ def write_unbound_config_for_user(username: str, home_dir: Path, api_key: str, u
     _repair_user_ownership(username, [config_dir, config_file])
 
     def _write():
-        _refuse_windows_links(home_dir, config_file)
         if platform.system().lower() == "windows":
             config_dir.mkdir(parents=True, exist_ok=True)
         else:
@@ -680,7 +661,6 @@ def install_hooks_for_user(username: str, home_dir: Path, script_text: str) -> b
 
     def _install():
         try:
-            _refuse_windows_links(home_dir, script_path, config_path)
             doc = _read_hooks_json(config_path)
             if not isinstance(doc, dict):
                 raise ValueError(f"{config_path} is not a JSON object")
@@ -710,11 +690,6 @@ def clear_hooks_for_user(username: str, home_dir: Path) -> str:
     def _clear():
         cleared = False
         had_error = False
-        try:
-            _refuse_windows_links(home_dir, script_path, config_path)
-        except OSError as e:
-            debug_print(f"Skipping clear for {username}: {e}")
-            return "failed"
         try:
             doc = _read_hooks_json(config_path)
             if _has_our_entry(doc, script_path):

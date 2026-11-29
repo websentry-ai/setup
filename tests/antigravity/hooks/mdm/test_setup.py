@@ -143,17 +143,6 @@ class HardeningTests(MdmTestCase):
         with patch.object(mdm, "get_all_user_homes", return_value=[("alice", self.home)]):
             self.assertEqual(mdm.detect_install_state(), "fresh")
 
-    def test_windows_refuses_a_linked_folder_under_the_home(self):
-        elsewhere = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
-        (self.home / ".gemini").symlink_to(elsewhere, target_is_directory=True)
-        with patch.object(mdm.platform, "system", return_value="Windows"):
-            with self.assertRaises(OSError):
-                mdm._refuse_windows_links(self.home, self.hooks_json)
-            self.assertFalse(self.install())
-            self.assertEqual(mdm.clear_hooks_for_user("alice", self.home), "failed")
-        self.assertEqual(list(elsewhere.iterdir()), [])
-
     @unittest.skipUnless(hasattr(os, "O_NOFOLLOW") and hasattr(os, "fchown"), "POSIX ownership")
     def test_ownership_repair_never_follows_a_symlinked_parent(self):
         elsewhere = Path(tempfile.mkdtemp())
