@@ -303,7 +303,9 @@ def _entry_commands(entry) -> List[str]:
 
 
 def _is_our_user_entry(entry) -> bool:
-    return any(str(hook_script_path()) in cmd for cmd in _entry_commands(entry))
+    # The raw path or its shell-quoted form, since an apostrophe in the home path changes the quoted spelling.
+    forms = (str(hook_script_path()), shlex.quote(str(hook_script_path())))
+    return any(form in cmd for cmd in _entry_commands(entry) for form in forms)
 
 
 def _read_hooks_json():

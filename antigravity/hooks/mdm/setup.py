@@ -626,7 +626,9 @@ def _entry_commands(entry) -> List[str]:
 
 def _has_our_entry(doc, script_path: Path) -> bool:
     entry = doc.get(HOOK_NAME) if isinstance(doc, dict) else None
-    return any(str(script_path) in cmd for cmd in _entry_commands(entry))
+    # The raw path or its shell-quoted form, since an apostrophe in the home path changes the quoted spelling.
+    forms = (str(script_path), shlex.quote(str(script_path)))
+    return any(form in cmd for cmd in _entry_commands(entry) for form in forms)
 
 
 def _read_hooks_json(path: Path):

@@ -173,6 +173,13 @@ class HardeningTests(MdmTestCase):
         self.assertEqual(command, "'/Users/Jane Doe/.gemini/antigravity-hooks/unbound.py'")
         self.assertTrue(mdm._has_our_entry({"unbound": mdm.build_hook_entry(command)}, script))
 
+    def test_a_home_path_with_an_apostrophe_is_still_recognised_as_ours(self):
+        script = Path("/Users/O'Neil/.gemini/antigravity-hooks/unbound.py")
+        with patch.object(mdm.platform, "system", return_value="Darwin"):
+            command = mdm.hook_command(script)
+        self.assertNotIn(str(script), command)
+        self.assertTrue(mdm._has_our_entry({"unbound": mdm.build_hook_entry(command)}, script))
+
     def test_a_symlinked_config_json_is_replaced_and_its_target_never_written(self):
         target = self.home / "elsewhere.json"
         target.write_text("{}")
