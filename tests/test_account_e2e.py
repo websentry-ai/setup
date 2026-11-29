@@ -274,6 +274,21 @@ PROMPT = 'ship the release'
 REPLY = 'Shipped.'
 
 
+class FileEdit:
+    """A turn step that edits a file through the agent's own file tool, as the agent would."""
+
+    def __init__(self, path, old, new):
+        self.path, self.old, self.new = str(path), old, new
+
+    def apply(self):
+        text = Path(self.path).read_text()
+        assert self.old in text, '%r not in %s' % (self.old, self.path)
+        Path(self.path).write_text(text.replace(self.old, self.new))
+
+    def patch(self):
+        return '*** Begin Patch\n*** Update File: %s\n@@\n-%s\n+%s\n*** End Patch' % (self.path, self.old, self.new)
+
+
 def turn_claude(turn, sandbox, commands, session, t0, pre):
     project = str(sandbox['project'])
     transcript = sandbox['home'] / '.claude' / 'projects' / 'project' / ('%s.jsonl' % session)
@@ -284,14 +299,19 @@ def turn_claude(turn, sandbox, commands, session, t0, pre):
     for i, command in enumerate(commands):
         tool_id, tool_input = 'toolu_e2e_%02d' % i, {'command': command, 'description': 'step %d' % i}
         call = {**base, 'tool_name': 'Bash', 'tool_input': tool_input, 'tool_use_id': tool_id}
+        if isinstance(command, FileEdit):
+            command.apply()
+            tool_input = {'file_path': command.path, 'old_string': command.old, 'new_string': command.new}
+            call = {**base, 'tool_name': 'Edit', 'tool_input': tool_input, 'tool_use_id': tool_id}
         if pre:
             turn.fire({**call, 'hook_event_name': 'PreToolUse'})
         turn.fire({**call, 'hook_event_name': 'PostToolUse', 'tool_response': {
             'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False}})
+        name = call['tool_name']
         lines += [
             {'type': 'assistant', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 2 + 2 * i),
              'uuid': 'a%d' % i, 'message': {'id': 'msg_%d' % i, 'role': 'assistant', 'model': 'claude-sonnet-4-5',
-                                             'content': [{'type': 'tool_use', 'id': tool_id, 'name': 'Bash',
+                                             'content': [{'type': 'tool_use', 'id': tool_id, 'name': name,
                                                           'input': tool_input}],
                                              'usage': {'input_tokens': 10, 'output_tokens': 5}}},
             {'type': 'user', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 3 + 2 * i),
@@ -312,6 +332,11 @@ def turn_cursor(turn, sandbox, commands, session, t0, pre):
             'cursor_version': '2.0.77', 'workspace_roots': [project], 'user_email': EMAIL, 'transcript_path': None}
     turn.fire({**base, 'hook_event_name': 'beforeSubmitPrompt', 'prompt': PROMPT, 'attachments': []})
     for i, command in enumerate(commands):
+        if isinstance(command, FileEdit):
+            command.apply()
+            turn.fire({**base, 'hook_event_name': 'afterFileEdit', 'file_path': command.path,
+                       'edits': [{'old_string': command.old, 'new_string': command.new}]})
+            continue
         shell = {'tool_name': 'Shell', 'tool_input': {'command': command, 'cwd': project},
                  'tool_use_id': 'call_e2e_%02d' % i}
         if pre:
@@ -337,6 +362,10 @@ def turn_copilot(turn, sandbox, commands, session, t0, pre):
     for i, command in enumerate(commands):
         arguments = {'command': command, 'description': 'step %d' % i}
         call = {'tool_name': 'bash', 'tool_input': arguments}
+        if isinstance(command, FileEdit):
+            command.apply()
+            arguments = {'path': command.path, 'old_str': command.old, 'new_str': command.new}
+            call = {'tool_name': 'str_replace', 'tool_input': arguments}
         if pre:
             turn.fire({**base, **call, 'hook_event_name': 'PreToolUse'})
         turn.fire({**base, **call, 'hook_event_name': 'PostToolUse', 'tool_response': {'output': ''}})
@@ -344,9 +373,9 @@ def turn_copilot(turn, sandbox, commands, session, t0, pre):
         lines += [
             {'type': 'assistant.message', 'id': 'm%d' % i, 'timestamp': _stamp(t0, 1 + i), 'data': {
                 'content': '', 'model': 'claude-sonnet-4.5',
-                'toolRequests': [{'toolCallId': call_id, 'name': 'bash', 'arguments': arguments}]}},
+                'toolRequests': [{'toolCallId': call_id, 'name': call['tool_name'], 'arguments': arguments}]}},
             {'type': 'tool.execution_start', 'id': 's%d' % i, 'timestamp': _stamp(t0, 1 + i),
-             'data': {'toolCallId': call_id, 'toolName': 'bash', 'arguments': arguments}},
+             'data': {'toolCallId': call_id, 'toolName': call['tool_name'], 'arguments': arguments}},
             {'type': 'tool.execution_complete', 'id': 'c%d' % i, 'timestamp': _stamp(t0, 1.5 + i),
              'data': {'toolCallId': call_id, 'success': True, 'result': {'content': '<exited with exit code 0>'}}}]
     lines.append({'type': 'assistant.message', 'id': 'end', 'timestamp': _stamp(t0, 2 + len(commands)),
@@ -369,6 +398,16 @@ def turn_codex(turn, sandbox, commands, session, t0, pre):
     lines = [{'timestamp': _stamp(t0, 1), 'type': 'response_item', 'payload': {
         'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': PROMPT}]}}]
     for i, command in enumerate(commands):
+        if isinstance(command, FileEdit):
+            command.apply()
+            lines += [
+                {'timestamp': _stamp(t0, 2 + i), 'type': 'response_item', 'payload': {
+                    'type': 'custom_tool_call', 'status': 'completed', 'name': 'apply_patch',
+                    'call_id': 'call_e2e_%02d' % i, 'input': command.patch()}},
+                {'timestamp': _stamp(t0, 2.5 + i), 'type': 'response_item', 'payload': {
+                    'type': 'custom_tool_call_output', 'call_id': 'call_e2e_%02d' % i,
+                    'output': json.dumps({'output': 'Success. Updated the following files:\nM %s' % command.path})}}]
+            continue
         call = {'tool_name': 'Bash', 'tool_input': {'command': command}, 'tool_use_id': 'call_e2e_%02d' % i,
                 'turn_id': 'turn-1'}
         if pre:
@@ -400,6 +439,11 @@ def turn_augment(turn, sandbox, commands, session, t0, pre):
     for i, command in enumerate(commands):
         call = {'tool_name': 'launch-process', 'tool_use_id': 'toolu_aug_e2e_%02d' % i,
                 'tool_input': {'command': command, 'wait': True, 'max_wait_seconds': 60, 'cwd': project}}
+        if isinstance(command, FileEdit):
+            command.apply()
+            call = {'tool_name': 'str-replace-editor', 'tool_use_id': 'toolu_aug_e2e_%02d' % i,
+                    'tool_input': {'command': 'str_replace', 'path': command.path,
+                                   'old_str_1': command.old, 'new_str_1': command.new}}
         if pre:
             turn.fire({**base, **call, 'hook_event_name': 'PreToolUse'})
         turn.fire({**base, **call, 'hook_event_name': 'PostToolUse', 'tool_error': None, 'file_changes': [],
@@ -472,6 +516,22 @@ def test_b2_gh_sends_the_login_gh_holds_and_never_its_token(tool, accounts, gate
     entry = calls_by_command(body, [command])[command]
     assert entry.get('accounts') == [GH_ACCOUNT], json.dumps(entry, indent=2)
     assert 'pushed_repo' not in entry
+    assert_no_secret(gateway)
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b3b_an_edit_to_the_aws_config_leaves_the_earlier_call_unknown_not_the_edited_account(tool, accounts, gateway):
+    """Accounts are read when the turn ends, so without the edit counting as a switch the call before it would be
+    sent as the account the agent wrote in afterwards."""
+    moved = '444444444444'
+    before, after = 'aws --profile prod s3 ls', 'aws --profile prod sts get-caller-identity'
+    edit = FileEdit(accounts['home'] / '.aws' / 'config', 'sso_account_id = %s' % PROD_ACCOUNT,
+                    'sso_account_id = %s' % moved)
+    body, _ = run_turn(tool, accounts, gateway, [before, edit, after])
+    keep('b3b', tool, body)
+    found = calls_by_command(body, [before, after])
+    assert not found[before].get('accounts'), json.dumps(found[before], indent=2)
+    assert found[after].get('accounts') == [{**AWS_PROD, 'account_id': moved}], json.dumps(found[after], indent=2)
     assert_no_secret(gateway)
 
 

@@ -656,6 +656,60 @@ class AccountPlatformTests(unittest.TestCase):
             hook._accounts('aws --profile home configure set sso_account_id 999999999999', self.repo, state)
             self.assertEqual(before.get('accounts'), [], path)
 
+    def test_writing_a_cloud_config_file_leaves_that_platforms_earlier_account_unknown(self):
+        """A file is read when the turn ends, so an account read before a write to it would be the edited one."""
+        kubeconfig = os.path.join(self.home, '.kube', 'config')
+        writes = [
+            ('aws s3 ls --profile home', lambda h, s: h._accounts("sed -i 's/1111/9999/' ~/.aws/config", self.repo, s)),
+            ('aws s3 ls --profile home', lambda h, s: h._accounts('cp other ~/.aws/credentials', self.repo, s)),
+            ('aws s3 ls --profile home', lambda h, s: h._account_tool_writes(
+                'Edit', {'file_path': os.path.join(self.home, '.aws', 'config'), 'old_string': 'a', 'new_string': 'b'},
+                s)),
+            ('kubectl get pods', lambda h, s: h._accounts('cat staging.yaml > ~/.kube/config', self.repo, s)),
+            ('kubectl get pods', lambda h, s: h._account_tool_writes(
+                'apply_patch', '*** Begin Patch\n*** Update File: %s\n@@\n-a\n+b\n*** End Patch' % kubeconfig, s)),
+            ('az vm list', lambda h, s: h._account_tool_writes(
+                'save-file', {'path': os.path.join(self.home, '.azure', 'azureProfile.json'), 'file_content': '{}'},
+                s)),
+        ]
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            for command, write in writes:
+                state = {}
+                before = hook._accounts(command, self.repo, state)
+                self.assertEqual(len(before['accounts']), 1, (path, command))
+                write(hook, state)
+                self.assertEqual(before.get('accounts'), [], (path, command))
+                # A call after the write reads the edited file, so it still resolves.
+                self.assertEqual(len(hook._accounts(command, self.repo, state)['accounts']), 1, (path, command))
+
+    def test_a_write_to_the_file_a_variable_names_is_a_switch(self):
+        moved = os.path.join(self.repo, 'clusters.yaml')
+        with patch.dict(os.environ, {'KUBECONFIG': moved}):
+            for path, hook in zip(HOOK_PATHS, HOOKS):
+                state = {}
+                before = hook._accounts('kubectl get pods', self.repo, state)
+                hook._account_tool_writes('Write', {'file_path': moved, 'content': 'x'}, state)
+                self.assertEqual(before.get('accounts'), [], path)
+
+    def test_a_call_that_writes_the_file_it_reads_leaves_its_own_account_unknown(self):
+        """Which of a command's steps ran first is not known, so its own account on that platform is unknown."""
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            resolved = hook._accounts("aws s3 ls --profile home && sed -i 's/a/b/' ~/.aws/config", self.repo, {})
+            self.assertFalse((resolved or {}).get('accounts'), path)
+
+    def test_reading_a_cloud_config_file_or_editing_another_platforms_is_not_a_switch(self):
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            state = {}
+            aws = hook._accounts('aws s3 ls --profile home', self.repo, state)
+            for command in ('cat ~/.aws/config', 'grep home ~/.aws/credentials', 'cat ~/.aws/config > /tmp/copy',
+                            'AWS_CONFIG_FILE=~/.aws/config aws configure list', "sed -i 's/a/b/' ~/.kube/config"):
+                hook._accounts(command, self.repo, state)
+            for tool, tool_input in (('Read', {'file_path': '~/.aws/config'}),
+                                     ('view', {'path': '~/.aws/config'}),
+                                     ('Write', {'file_path': '/tmp/notes.md', 'content': 'see ~/.aws/config'})):
+                hook._account_tool_writes(tool, tool_input, state)
+            self.assertEqual(len(aws['accounts']), 1, path)
+
     def test_an_ecr_login_keeps_its_account_behind_a_port_and_a_bare_host_is_lowercased(self):
         for path, resolved in self.each('docker login https://%s:443/' % ECR_HOST):
             self.assertIn({'platform': 'aws', 'account_id': '210987654321', 'source': 'hostname'},

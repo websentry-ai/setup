@@ -10674,7 +10674,12 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
     try:
         if not isinstance(command, str) or not command.strip():
             return None
+        # A call that writes an account config file switches that platform; which of its own steps ran first is not
+        # known, so its own accounts on that platform are left unknown too.
+        edited = _account_shell_writes(command)
         if not _ACCOUNT_TRIGGERS.search(command):
+            if edited:
+                _account_switch_all(edited, state)
             return None
         empty_git_config = bool(_ACCOUNT_EMPTY_GIT_CONFIG.search(command))
         steered = {''.join(names).upper() for names in _ACCOUNT_POWERSHELL_ENV.findall(command)}
@@ -10766,6 +10771,10 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             for push in reached or []:
                 if push not in pushes:
                     pushes.append(push)
+        if edited:
+            _account_switch_all(edited, state)
+            if 'git' in edited:
+                pushes = []
         resolved = {}
         if found:
             resolved['accounts'] = found
@@ -10807,6 +10816,116 @@ def _account_withdraw(entry: Dict, moved) -> None:
             entry['pushed_remote'] = kept[0]['remote']
         if len(kept) > 1:
             entry['pushed'] = kept
+
+
+# The files each platform's active account is read from, and the switch a write to one is: a kubeconfig, AWS config
+# or credentials, Azure's profile or cloud config, gh's hosts.yml, or a git config file.
+_ACCOUNT_CONFIG_FILES = (
+    ('aws', re.compile(r'(?<![\w.-])\.aws[/\\](?:config|credentials)(?![\w.-])', re.IGNORECASE)),
+    ('azure-cloud', re.compile(r'(?<![\w.-])\.azure[/\\](?:azureProfile\.json|config|clouds\.config)(?![\w.-])',
+                               re.IGNORECASE)),
+    ('kubeconfig', re.compile(r'(?<![\w.-])\.kube[/\\]config(?![\w.-])', re.IGNORECASE)),
+    ('github', re.compile(r'(?<![\w.-])gh[/\\]hosts\.yml(?![\w.-])', re.IGNORECASE)),
+    ('git', re.compile(r'(?<![\w.-])(?:\.gitconfig|\.git[/\\]config|git[/\\]config)(?![\w.-])', re.IGNORECASE)),
+)
+# The variables that move those files, and the switch each is.
+_ACCOUNT_CONFIG_ENV = (('AWS_CONFIG_FILE', 'aws'), ('AWS_SHARED_CREDENTIALS_FILE', 'aws'),
+                       ('AZURE_CONFIG_DIR', 'azure-cloud'), ('KUBECONFIG', 'kubeconfig'),
+                       ('GH_CONFIG_DIR', 'github'), ('GIT_CONFIG_GLOBAL', 'git'))
+# A shell call that names one of those files changes it only through one of these, or a redirection into it; a
+# reader such as `cat` or `grep` does not. A false match only leaves the platform's earlier accounts unknown.
+_ACCOUNT_FILE_WRITERS = re.compile(
+    r'(?<![\w.-])(?:sed|perl|cp|mv|tee|install|rsync|dd|truncate|rm|unlink|ln|python[\d.]*|py|node|ruby|awk|gawk|'
+    r'ed|ex|vi|vim|nvim|nano|yq|crudini|touch|set-content|add-content|out-file|copy-item|move-item|remove-item|'
+    r'new-item|rename-item|sc|ac)(?:\.exe)?(?![\w.-])', re.IGNORECASE)
+_ACCOUNT_REDIRECT = re.compile(r'>{1,2}\s*("[^"]*"|\'[^\']*\'|[^\s|;&<>]+)')
+# A file tool that only reads (Read, view, grep, glob, list) changes nothing.
+_ACCOUNT_READ_TOOL = re.compile(r'read|view|grep|glob|search|find|list|^ls$|fetch', re.IGNORECASE)
+
+
+def _account_config_writes(text: str) -> set:
+    """The switches a text naming account config files makes: each file's platform, by name or by the variable
+    that moved it."""
+    keys = {key for key, pattern in _ACCOUNT_CONFIG_FILES if pattern.search(text)}
+    for name, key in _ACCOUNT_CONFIG_ENV:
+        for path in (os.environ.get(name) or '').split(os.pathsep):
+            if len(path.strip()) > 3 and path.strip() in text:
+                keys.add(key)
+    return keys
+
+
+def _account_shell_writes(command: str) -> set:
+    """The switches a shell call that writes an account config file makes: one naming the file and a writer, or
+    redirecting into it."""
+    keys = _account_config_writes(command)
+    if not keys or _ACCOUNT_FILE_WRITERS.search(command):
+        return keys
+    redirected = set()
+    for target in _ACCOUNT_REDIRECT.findall(command):
+        redirected |= _account_config_writes(target)
+    return redirected
+
+
+def _account_switch_all(keys: set, state: Dict) -> None:
+    """Leave unknown every account the turn took from the configuration these switches change, and, for a git
+    config file, every push and the gh login read through a remote."""
+    taken = state.setdefault('account_active', [])
+    if 'git' in keys:
+        keys = keys | {'git-remote'}
+        held = state.setdefault('account_pushes', [])
+        for entry, _implicit in held:
+            _account_withdraw(entry, lambda _repo, _remote: True)
+        held[:] = [(entry, implicit) for entry, implicit in held if entry.get('pushed_repo')]
+    hit = [item for item in taken if item[0] in keys]
+    for _key, accounts, account in hit:
+        if account in accounts:
+            accounts.remove(account)
+    taken[:] = [item for item in taken if item not in hit]
+
+
+def _account_tool_paths(value, depth: int = 0) -> List[str]:
+    """The files a file tool's input names: its path fields and an apply_patch's file headers, never its content."""
+    if depth > 3:
+        return []
+    if isinstance(value, str):
+        return _ACCOUNT_PATCH_FILE.findall(value)
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and _ACCOUNT_PATH_KEY.search(key) and isinstance(item, str):
+                found.append(item)
+            elif isinstance(key, str) and _ACCOUNT_PATH_KEY.search(key) and isinstance(item, list):
+                found.extend(path for path in item if isinstance(path, str))
+            elif isinstance(item, (dict, list)) or (isinstance(item, str) and key in ('input', 'patch')):
+                found.extend(_account_tool_paths(item, depth + 1))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_account_tool_paths(item, depth + 1))
+    return found
+
+
+_ACCOUNT_PATH_KEY = re.compile(r'(?:path|paths|file|files|filename)$|^(?:target|destination)$', re.IGNORECASE)
+_ACCOUNT_PATCH_FILE = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$', re.MULTILINE)
+
+
+def _account_tool_writes(tool_name: Optional[str], tool_input, state: Optional[Dict]) -> None:
+    """A file tool's write to an account config file (an Edit, Write or apply_patch on ~/.aws/config) switches that
+    platform for the rest of the turn, as `aws configure` does. Never raises."""
+    try:
+        if state is None or not isinstance(tool_name, str) or _ACCOUNT_READ_TOOL.search(tool_name):
+            return
+        keys = set()
+        for path in _account_tool_paths(tool_input)[:_ACCOUNT_TOOL_PATHS_MAX]:
+            for part in (path if isinstance(path, tuple) else (path,)):
+                if part:
+                    keys |= _account_config_writes(part)
+        if keys:
+            _account_switch_all(keys, state)
+    except Exception:
+        return
+
+
+_ACCOUNT_TOOL_PATHS_MAX = 200
 # --- end account resolution ---
 
 
@@ -10911,6 +11030,8 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                 if transfer:
                     tool_use_entry['transfer'] = transfer
                 _with_accounts(tool_use_entry, accounts, transfer_state)
+            else:
+                _account_tool_writes(tool_name, tool_input, transfer_state)
             # Lift the invoked skill to stable keys so the backend reads one
             # field regardless of how a tool spells its skill input.
             if tool_name == SKILL_TOOL_NAME and isinstance(tool_input, dict):

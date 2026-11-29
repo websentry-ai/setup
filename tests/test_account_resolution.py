@@ -24,7 +24,7 @@ START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '39745c2cc945fab585d82e9147f5909329c2ddaaa7ec445136e1c271681f5046'
+BLOCK_SHA256 = '8b66faefa56c7f3db8e4cfe83218f9647c2f28d4ad9594d8fb225dbdb26536d6'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -928,6 +928,39 @@ class AccountResolutionTests(unittest.TestCase):
             before = hook._accounts('git commit -m one', self.repo, state)
             hook._accounts('git config user.email work@acme.com', self.repo, state)
             self.assertEqual(before.get('accounts'), [], path)
+
+    def test_editing_a_git_config_file_leaves_the_earlier_commit_and_push_unknown(self):
+        """A shell or file-tool write to a git config file can change the committer and every push, as a
+        `git config` write does."""
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            for edit in (lambda state: hook._accounts("sed -i 's/jdoe/work/' ~/.gitconfig", self.repo, state),
+                         lambda state: hook._account_tool_writes(
+                             'Edit', {'file_path': os.path.join(self.repo, '.git', 'config')}, state)):
+                state = {}
+                commit = hook._accounts('git commit -m one', self.repo, state)
+                push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
+                self.assertTrue(commit['accounts'] and push.get('pushed_repo'), path)
+                edit(state)
+                self.assertEqual(commit.get('accounts'), [], path)
+                self.assertNotIn('pushed_repo', push, path)
+
+    def test_editing_gh_hosts_leaves_the_earlier_login_unknown(self):
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            state = {}
+            login = hook._accounts('gh pr list', self.repo, state)
+            self.assertEqual(login['accounts'][0]['login'], 'jdoe', path)
+            hook._account_tool_writes('Write', {'file_path': '/home/j/.config/gh/hosts.yml', 'content': 'x'}, state)
+            self.assertEqual(login.get('accounts'), [], path)
+
+    def test_reading_a_git_config_file_is_not_a_switch(self):
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            state = {}
+            commit = hook._accounts('git commit -m one', self.repo, state)
+            hook._accounts('cat ~/.gitconfig', self.repo, state)
+            hook._account_tool_writes('Read', {'file_path': '/home/j/.gitconfig'}, state)
+            # Content that only mentions the file, as a README might, changes nothing.
+            hook._account_tool_writes('Write', {'file_path': '/tmp/README.md', 'content': 'edit ~/.gitconfig'}, state)
+            self.assertEqual(commit['accounts'][0]['email'], 'jdoe@gmail.com', path)
 
     def test_a_turn_with_no_switch_keeps_every_account(self):
         """Reading the committer setting is not a switch."""
