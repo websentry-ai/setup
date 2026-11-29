@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 import shutil
 import sys
 import platform
@@ -279,12 +280,12 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
 
 
 def hook_command() -> str:
-    """The bare script on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
+    """The script, shell-quoted on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
     script_path = hook_script_path()
     if platform.system().lower() == "windows":
         launcher = "py -3" if shutil.which("py") else "python"
         return f'{launcher} "{script_path}"'
-    return str(script_path)
+    return shlex.quote(str(script_path))
 
 
 def _entry_commands(entry) -> List[str]:

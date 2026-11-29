@@ -74,6 +74,13 @@ class ConfigureTests(AntigravitySetupTestCase):
                 self.assertFalse(setup.configure_antigravity_hooks())
                 self.assertEqual(self.hooks_json.read_text(), raw)
 
+    def test_a_home_path_with_a_space_is_shell_quoted_and_still_ours(self):
+        with patch("pathlib.Path.home", return_value=Path("/Users/Jane Doe")), \
+                patch.object(setup.platform, "system", return_value="Darwin"):
+            command = setup.hook_command()
+            self.assertEqual(command, "'/Users/Jane Doe/.gemini/antigravity-hooks/unbound.py'")
+            self.assertTrue(setup._is_our_user_entry(setup.build_hook_entry(command)))
+
     def test_windows_runs_the_hook_through_the_py_launcher_with_the_path_quoted(self):
         with patch.object(setup.platform, "system", return_value="Windows"), \
                 patch.object(setup.shutil, "which", return_value="C:\\Windows\\py.exe"):

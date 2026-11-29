@@ -2,6 +2,7 @@
 
 import os
 import random
+import shlex
 import stat
 import shutil
 import sys
@@ -488,10 +489,8 @@ def write_unbound_config_for_user(username: str, home_dir: Path, api_key: str, u
         config['api_key'] = api_key  # read by older CLIs and hooks
         if urls:
             config.update({k: v for k, v in urls.items() if v})
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
-        fd = os.open(str(config_file), flags, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(json.dumps(config, indent=2))
+        # Swapped in, never truncated in place: a link or hard link at config.json can't redirect the SYSTEM write.
+        _write_file(config_file, json.dumps(config, indent=2), 0o600)
         return True
 
     if _run_as_user(username, _write) is None:
@@ -608,11 +607,11 @@ def hooks_json_path(home_dir: Path) -> Path:
 
 
 def hook_command(script_path: Path) -> str:
-    """The bare script on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
+    """The script, shell-quoted on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
     if platform.system().lower() == "windows":
         launcher = "py -3" if shutil.which("py") else "python"
         return f'{launcher} "{script_path}"'
-    return str(script_path)
+    return shlex.quote(str(script_path))
 
 
 def build_hook_entry(hook_command: str) -> Dict:
@@ -685,6 +684,8 @@ def install_hooks_for_user(username: str, home_dir: Path, script_text: str) -> b
             doc = _read_hooks_json(config_path)
             if not isinstance(doc, dict):
                 raise ValueError(f"{config_path} is not a JSON object")
+            if _entry_commands(doc.get(HOOK_NAME)) and not _has_our_entry(doc, script_path):
+                raise ValueError(f"{config_path} has an '{HOOK_NAME}' entry that runs another script")
             script_path.parent.mkdir(parents=True, exist_ok=True)
             _write_file(script_path, script_text, script_mode)
             doc[HOOK_NAME] = build_hook_entry(command)
@@ -749,19 +750,27 @@ def clear_hooks_for_user(username: str, home_dir: Path) -> str:
     return "failed"
 
 
+def _install_pair(home_dir: Path) -> List[bool]:
+    """[our hooks.json entry exists, unbound.py exists] for one user; run as that user."""
+    script_path = hook_script_path(home_dir)
+    try:
+        entry_exists = _has_our_entry(_read_hooks_json(hooks_json_path(home_dir)), script_path)
+    except Exception:
+        entry_exists = False
+    return [entry_exists, script_path.exists()]
+
+
 def detect_install_state() -> Optional[str]:
     """Read each user's install BEFORE it gets overwritten. Per user, the pair is our
     hooks.json entry and unbound.py: 'fresh' (no user has either), 'persisted' (some
     user has both), 'tampered' (any user has one without the other), None on error."""
     try:
         any_complete = False
-        for _username, home_dir in get_all_user_homes():
-            script_path = hook_script_path(home_dir)
-            try:
-                entry_exists = _has_our_entry(_read_hooks_json(hooks_json_path(home_dir)), script_path)
-            except Exception:
-                entry_exists = False
-            script_exists = script_path.exists()
+        for username, home_dir in get_all_user_homes():
+            pair = _run_as_user(username, _install_pair, home_dir)
+            if not pair:
+                return None
+            entry_exists, script_exists = pair
             if not entry_exists and not script_exists:
                 continue
             if entry_exists and script_exists:
