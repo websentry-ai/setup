@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.conftest import tool_module
@@ -161,6 +162,22 @@ class CallbackStateTests(unittest.TestCase):
             result = setup.run_callback_server("https://example.com")
         self.assertEqual(codes, [400, 400, 400, 200])
         self.assertEqual(result["query"]["api_key"], "real")
+
+
+class LinuxSerialTests(unittest.TestCase):
+    def serial_for(self, dmidecode_out):
+        def fake_run(cmd, **kwargs):
+            self.assertNotIn("stderr", kwargs)
+            return SimpleNamespace(returncode=0, stdout="host1\n" if cmd == ["hostname"] else dmidecode_out)
+
+        with patch.object(setup.platform, "system", return_value="Linux"), \
+                patch.object(setup.subprocess, "run", side_effect=fake_run), \
+                patch.object(setup, "open", side_effect=OSError, create=True):
+            return setup.get_device_identifier()
+
+    def test_dmidecode_runs_and_a_placeholder_serial_falls_back_like_the_hook(self):
+        self.assertEqual(self.serial_for("SERIAL1\n"), "SERIAL1")
+        self.assertEqual(self.serial_for("Default string\n"), "host1")
 
 
 class ConfigPermissionTests(AntigravitySetupTestCase):

@@ -428,11 +428,10 @@ def get_device_identifier() -> Optional[str]:
                     capture_output=True,
                     text=True,
                     timeout=10,
-                    stderr=subprocess.DEVNULL
                 )
                 if result.returncode == 0:
                     device_id = result.stdout.strip()
-                    if device_id:
+                    if device_id and device_id.lower() not in _PLACEHOLDER_SERIALS:
                         return device_id
             except Exception:
                 debug_print("dmidecode failed, trying machine-id")

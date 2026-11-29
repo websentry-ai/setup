@@ -197,6 +197,15 @@ class HardeningTests(MdmTestCase):
             self.assertEqual(mdm.get_device_identifier(), "SERIAL1")
         self.assertNotIn("stderr", run.call_args.kwargs)
 
+    def test_a_placeholder_linux_serial_falls_back_like_the_hook(self):
+        def fake_run(cmd, **_kwargs):
+            return SimpleNamespace(returncode=0, stdout="host1\n" if cmd == ["hostname"] else "Default string\n")
+
+        with patch.object(mdm.platform, "system", return_value="Linux"), \
+                patch.object(mdm.subprocess, "run", side_effect=fake_run), \
+                patch.object(mdm, "open", side_effect=OSError, create=True):
+            self.assertEqual(mdm.get_device_identifier(), "host1")
+
 
 class KeyFetchTests(unittest.TestCase):
     def test_the_mdm_key_request_names_antigravity(self):
