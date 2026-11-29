@@ -934,6 +934,8 @@ def main():
         print(f"Installed Antigravity hooks for {installed_count} user(s)")
     else:
         print(f"Installed Antigravity hooks for {installed_count} of {len(user_homes)} user(s); {len(user_homes) - installed_count} failed")
+    if user_homes and not config_ok:
+        print("Could not write ~/.unbound/config.json for every user")
 
     print("\n" + "=" * 60)
     print("Setup Complete!" if success else "Setup Failed")

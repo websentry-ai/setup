@@ -216,14 +216,14 @@ class KeyFetchTests(unittest.TestCase):
 
 
 class MainTests(MdmTestCase):
-    def run_main(self):
+    def run_main(self, config_ok=True):
         with patch.object(sys, "argv", ["setup.py", "--api-key", "admin"]), \
                 patch.object(mdm, "check_admin_privileges", return_value=True), \
                 patch.object(mdm, "get_device_identifier", return_value="SERIAL"), \
                 patch.object(mdm, "fetch_api_key_from_mdm", return_value="k"), \
                 patch.object(mdm, "_fetch_hook_script", return_value=SCRIPT), \
                 patch.object(mdm, "get_all_user_homes", return_value=[("alice", self.home)]), \
-                patch.object(mdm, "write_unbound_config_for_user", return_value=True), \
+                patch.object(mdm, "write_unbound_config_for_user", return_value=config_ok), \
                 patch.object(mdm, "notify_setup_complete") as notify:
             return mdm.main(), notify
 
@@ -241,6 +241,14 @@ class MainTests(MdmTestCase):
         ok, notify = self.run_main()
         self.assertFalse(ok)
         notify.assert_not_called()
+
+    def test_main_says_why_it_failed_when_only_the_config_write_fails(self):
+        with patch("builtins.print") as printed:
+            ok, notify = self.run_main(config_ok=False)
+        self.assertFalse(ok)
+        notify.assert_not_called()
+        self.assertIn(("Could not write ~/.unbound/config.json for every user",),
+                      [c.args for c in printed.call_args_list])
 
 
 if __name__ == "__main__":
