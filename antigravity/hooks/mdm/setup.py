@@ -151,6 +151,7 @@ def _run_as_user(username, fn, *args, **kwargs):
 
 def _refuse_windows_links(home_dir: Path, *paths: Path) -> None:
     """On Windows, raise if any part of a path below home_dir is a symlink or junction."""
+    # Check-then-use: a link swapped in after this stays possible until per-user MDM writes run as the user's token.
     if platform.system().lower() != "windows":
         return
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
