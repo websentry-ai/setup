@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import shutil
 import stat
 import sys
@@ -131,6 +132,49 @@ class InstallStateTests(MdmTestCase):
         self.write_hooks(FOREIGN)
         self.script.write_text(SCRIPT)
         self.assertEqual(self.state(), "tampered")
+
+
+class HardeningTests(MdmTestCase):
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFOs")
+    def test_a_hooks_file_that_is_a_fifo_fails_fast_instead_of_hanging(self):
+        self.hooks_json.parent.mkdir(parents=True)
+        os.mkfifo(self.hooks_json)
+        self.assertFalse(self.install())
+        with patch.object(mdm, "get_all_user_homes", return_value=[("alice", self.home)]):
+            self.assertEqual(mdm.detect_install_state(), "fresh")
+
+    def test_windows_refuses_a_linked_folder_under_the_home(self):
+        elsewhere = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        (self.home / ".gemini").symlink_to(elsewhere, target_is_directory=True)
+        with patch.object(mdm.platform, "system", return_value="Windows"):
+            with self.assertRaises(OSError):
+                mdm._refuse_windows_links(self.home, self.hooks_json)
+            self.assertFalse(self.install())
+            self.assertEqual(mdm.clear_hooks_for_user("alice", self.home), "failed")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW") and hasattr(os, "fchown"), "POSIX ownership")
+    def test_ownership_repair_never_follows_a_symlinked_parent(self):
+        elsewhere = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        (elsewhere / "config.json").write_text("{}")
+        user = SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid())
+        with patch.object(mdm.pwd, "getpwnam", return_value=user), patch.object(mdm.os, "fchown") as fchown:
+            (self.home / ".unbound").symlink_to(elsewhere, target_is_directory=True)
+            mdm._repair_user_ownership("alice", [self.home / ".unbound", self.home / ".unbound" / "config.json"])
+            fchown.assert_not_called()
+            (self.home / ".unbound").unlink()
+            (self.home / ".unbound").mkdir()
+            (self.home / ".unbound" / "config.json").write_text("{}")
+            mdm._repair_user_ownership("alice", [self.home / ".unbound" / "config.json"])
+            fchown.assert_called_once()
+
+    def test_the_linux_serial_probe_runs_dmidecode(self):
+        with patch.object(mdm.platform, "system", return_value="Linux"), \
+                patch.object(mdm.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="SERIAL1\n")) as run:
+            self.assertEqual(mdm.get_device_identifier(), "SERIAL1")
+        self.assertNotIn("stderr", run.call_args.kwargs)
 
 
 class KeyFetchTests(unittest.TestCase):

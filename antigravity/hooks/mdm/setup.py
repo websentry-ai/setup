@@ -81,8 +81,8 @@ def _run_as_user(username, fn, *args, **kwargs):
     escalation. After privilege drop, symlinks targeting root-only paths
     fail naturally with EACCES.
 
-    On Windows (no fork, single-user MDM context, not vulnerable to this
-    class), executes fn directly.
+    On Windows (no fork), executes fn directly as SYSTEM, so each fn first
+    calls _refuse_windows_links on the paths it touches.
     """
     if platform.system().lower() == "windows":
         try:
@@ -111,8 +111,8 @@ def _run_as_user(username, fn, *args, **kwargs):
             # a future slip and keeps the env consistent with the dropped uid.
             os.environ['HOME'] = info.pw_dir
             result = fn(*args, **kwargs)
-            import pickle
-            os.write(w_fd, pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL))
+            # JSON, not pickle: root parses these bytes from a process running as the user.
+            os.write(w_fd, json.dumps(result).encode("utf-8"))
             os.close(w_fd)
             os._exit(0)
         except Exception:
@@ -124,7 +124,7 @@ def _run_as_user(username, fn, *args, **kwargs):
     else:
         os.close(w_fd)
         # A list, not bytes +=: bytes concatenation copies the whole buffer per chunk,
-        # so a multi-GB pickle made this read quadratic and pinned a core past the timeout.
+        # so a multi-GB result made this read quadratic and pinned a core past the timeout.
         chunks = []
         while True:
             try:
@@ -144,10 +144,26 @@ def _run_as_user(username, fn, *args, **kwargs):
         if os.WEXITSTATUS(status) != 0:
             return None
         try:
-            import pickle
-            return pickle.loads(data) if data else None
+            return json.loads(data) if data else None
         except Exception:
             return None
+
+
+def _refuse_windows_links(home_dir: Path, *paths: Path) -> None:
+    """On Windows, raise if any part of a path below home_dir is a symlink or junction."""
+    if platform.system().lower() != "windows":
+        return
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    for path in paths:
+        current = home_dir
+        for part in path.relative_to(home_dir).parts:
+            current = current / part
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & reparse:
+                raise OSError(f"refusing to follow a link at {current}")
 
 
 def check_admin_privileges() -> bool:
@@ -207,7 +223,6 @@ def get_device_identifier() -> Optional[str]:
                     capture_output=True,
                     text=True,
                     timeout=10,
-                    stderr=subprocess.DEVNULL
                 )
                 if result.returncode == 0:
                     device_id = result.stdout.strip()
@@ -405,16 +420,25 @@ def _repair_user_ownership(username: str, paths: List[Path]) -> None:
     o_directory = getattr(os, "O_DIRECTORY", 0)
     base_flags = os.O_RDONLY | o_nofollow | getattr(os, "O_NONBLOCK", 0)
     for path in paths:
-        # Try the directory open first (O_DIRECTORY succeeds only for real dirs,
-        # symlink-guarded by O_NOFOLLOW). On ENOTDIR fall back to the file open
-        # with the unchanged file-branch flags.
+        # Open the entry through its parent, itself opened O_NOFOLLOW, so a symlinked
+        # parent (~/.unbound -> /root/.unbound) can't route the chown outside the home.
         try:
-            fd = os.open(str(path), base_flags | o_directory)
+            parent_fd = os.open(str(path.parent), base_flags | o_directory)
         except OSError:
+            continue
+        try:
+            # Try the directory open first (O_DIRECTORY succeeds only for real dirs,
+            # symlink-guarded by O_NOFOLLOW). On ENOTDIR fall back to the file open
+            # with the unchanged file-branch flags.
             try:
-                fd = os.open(str(path), base_flags)
+                fd = os.open(path.name, base_flags | o_directory, dir_fd=parent_fd)
             except OSError:
-                continue  # missing, a symlink (O_NOFOLLOW -> ELOOP), or no access
+                try:
+                    fd = os.open(path.name, base_flags, dir_fd=parent_fd)
+                except OSError:
+                    continue  # missing, a symlink (O_NOFOLLOW -> ELOOP), or no access
+        finally:
+            os.close(parent_fd)
         try:
             st = os.fstat(fd)
             if stat.S_ISDIR(st.st_mode):
@@ -442,6 +466,7 @@ def write_unbound_config_for_user(username: str, home_dir: Path, api_key: str, u
     _repair_user_ownership(username, [config_dir, config_file])
 
     def _write():
+        _refuse_windows_links(home_dir, config_file)
         if platform.system().lower() == "windows":
             config_dir.mkdir(parents=True, exist_ok=True)
         else:
@@ -570,6 +595,8 @@ OTHER_TIMEOUT = 60
 # Files the hook keeps beside itself; they exist only because of us, so --clear takes them.
 HOOK_STATE_FILES = ("agent-audit.log", "error.log", ".policy_cache.json", ".last_error_report", ".approval_pending")
 
+MAX_HOOKS_JSON_BYTES = 1 << 20
+
 
 def hook_script_path(home_dir: Path) -> Path:
     return home_dir / ".gemini" / "antigravity-hooks" / "unbound.py"
@@ -623,11 +650,17 @@ def _has_our_entry(doc, script_path: Path) -> bool:
 
 def _read_hooks_json(path: Path):
     """The parsed hooks.json, {} when absent. Raises on unreadable or malformed JSON."""
-    if not path.exists():
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
         return {}
-    # utf-8-sig: Antigravity loads a hooks.json that Windows editors saved with a BOM.
-    with open(path, "r", encoding="utf-8-sig") as f:
-        return json.load(f)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        # Root reads this in detect_install_state, so a FIFO, device or oversized file must not hang it.
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_HOOKS_JSON_BYTES:
+            raise ValueError(f"{path} is not a regular file under {MAX_HOOKS_JSON_BYTES} bytes")
+        # utf-8-sig: Antigravity loads a hooks.json that Windows editors saved with a BOM.
+        return json.loads(f.read().decode("utf-8-sig"))
 
 
 def _write_hooks_json(path: Path, doc: Dict) -> None:
@@ -639,6 +672,7 @@ def _write_hooks_json(path: Path, doc: Dict) -> None:
 def install_hooks_for_user(username: str, home_dir: Path, script_text: str) -> bool:
     """Install unbound.py and our hooks.json entry for one user, writing as that user
     so a symlink in their home cannot redirect a root write. Other entries are kept."""
+    # Same path as the user-level installer, as Copilot's MDM does: Antigravity has no managed hooks location.
     script_path = hook_script_path(home_dir)
     config_path = hooks_json_path(home_dir)
     command = hook_command(script_path)
@@ -646,6 +680,7 @@ def install_hooks_for_user(username: str, home_dir: Path, script_text: str) -> b
 
     def _install():
         try:
+            _refuse_windows_links(home_dir, script_path, config_path)
             doc = _read_hooks_json(config_path)
             if not isinstance(doc, dict):
                 raise ValueError(f"{config_path} is not a JSON object")
@@ -673,6 +708,11 @@ def clear_hooks_for_user(username: str, home_dir: Path) -> str:
     def _clear():
         cleared = False
         had_error = False
+        try:
+            _refuse_windows_links(home_dir, script_path, config_path)
+        except OSError as e:
+            debug_print(f"Skipping clear for {username}: {e}")
+            return "failed"
         try:
             doc = _read_hooks_json(config_path)
             if _has_our_entry(doc, script_path):
@@ -857,6 +897,7 @@ def main():
             app_name = args[i + 1]
             i += 2
         elif args[i] == "--api-key" and i + 1 < len(args):
+            # On argv like every MDM installer, because mdm/onboard.py passes it this way.
             auth_api_key = args[i + 1]
             i += 2
         else:
@@ -914,7 +955,8 @@ def main():
     if success:
         # Every user gets the same script bytes, so the first copy identifies the version.
         notify_setup_complete(api_key, "antigravity", backend_url=base_url, install_state=state, serial_number=device_id,
-                              hook_hash=hook_script_hash(hook_script_path(user_homes[0][1])), install_mode="mdm")
+                              hook_hash=_run_as_user(user_homes[0][0], hook_script_hash, hook_script_path(user_homes[0][1])),
+                              install_mode="mdm")
 
     return success
 
