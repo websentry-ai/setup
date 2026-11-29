@@ -310,7 +310,8 @@ def _read_hooks_json():
     path = hooks_json_path()
     if not path.exists():
         return {}
-    with open(path, "r", encoding="utf-8") as f:
+    # utf-8-sig: Antigravity loads a hooks.json that Windows editors saved with a BOM.
+    with open(path, "r", encoding="utf-8-sig") as f:
         return json.load(f)
 
 

@@ -60,6 +60,12 @@ class ConfigureTests(AntigravitySetupTestCase):
         self.assertEqual(self.hooks_json.read_bytes(), first)
         self.assertEqual(self.read_hooks()["lint"], FOREIGN["lint"])
 
+    def test_a_hooks_file_saved_with_a_bom_keeps_the_users_hooks(self):
+        self.hooks_json.parent.mkdir(parents=True)
+        self.hooks_json.write_bytes(b"\xef\xbb\xbf" + json.dumps(FOREIGN).encode())
+        self.assertTrue(setup.configure_antigravity_hooks())
+        self.assertEqual(self.read_hooks()["lint"], FOREIGN["lint"])
+
     def test_a_malformed_or_non_object_file_is_left_untouched(self):
         for raw in ("{not json", "[]"):
             with self.subTest(raw=raw):
