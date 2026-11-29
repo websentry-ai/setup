@@ -3911,6 +3911,7 @@ function powershellText(command2) {
     }
     if (found) {
       i = PS_ASSIGNMENT.lastIndex;
+      at = i;
       starts = true;
       chain = [...assigned, found[0]];
       continue;
@@ -3938,14 +3939,11 @@ function powershellText(command2) {
       i += escaped === next ? 2 : 3;
       continue;
     }
-    if (quote === void 0 && ch === "{") {
-      PS_REMOTE.lastIndex = at;
-      if (PS_REMOTE.test(text.slice(0, i))) {
-        const end2 = hashtableEnd(text, i + 1);
-        out += "\n" + psStored(text.slice(i, end2)) + "\n";
-        i = end2;
-        continue;
-      }
+    if (quote === void 0 && ch === "{" && psRemote(text, at, i)) {
+      const end2 = hashtableEnd(text, i + 1);
+      out += "\n" + psStored(text.slice(i, end2)) + "\n";
+      i = end2;
+      continue;
     }
     if (quote === void 0 && (ch === "{" || ch === "}")) {
       out += ch === "{" ? "{\n" : "\n}";
@@ -3962,6 +3960,11 @@ function powershellText(command2) {
     i++;
   }
   return out;
+}
+function psRemote(text, start, i) {
+  const after = /^[^;\n|{}]*/.exec(text.slice(hashtableEnd(text, i + 1)))?.[0] ?? "";
+  PS_REMOTE.lastIndex = 0;
+  return PS_REMOTE.test(text.slice(start, i) + " " + after);
 }
 function psStored(block) {
   return `${PS_STORED} '${block.replace(/'/g, "'\\''")}'`;

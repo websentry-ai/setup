@@ -2409,14 +2409,9 @@ const PS_SET = /[ \t]*=(?!=)/y;
 const PS_REMOTE =
   /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v](?:.*[ \t\n\r\f\v])?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|cont\w*|conn\w*|uri|cu)(?![\w-])/isy;
 
-/** A PowerShell command as the shell reader reads it: each @{ } hashtable made empty, as a ; in one separates its
- *  entries and what it holds names no host; each script block's braces on lines of their own, so its statements read
- *  as commands as they do written over several lines; and a statement's leading `$name =` dropped, so the command it
- *  assigns from is read, in parentheses as well. Its comments are dropped first. A script block a statement assigns is
- *  only stored, so it is read apart, where it goes having no direction, unless the command names the variable again, as
- *  to run it, and so is one Invoke-Command runs on another machine; a chained `$a = $b =` is dropped whole; and a block
- *  may not run, so an exit, return, throw, break or continue in one is dropped and what follows it is still read. A
- *  backtick escapes the character after it, outside single quotes. */
+/** A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
+ *  on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
+ *  read with no direction, and a jump inside a block is dropped, as the block may not run. */
 function powershellText(command: string): string {
   const text = psUncommented(command);
   let out = "";
@@ -2447,6 +2442,7 @@ function powershellText(command: string): string {
     if (found) {
       // What it assigns from is read, another `$name =` included.
       i = PS_ASSIGNMENT.lastIndex;
+      at = i;
       starts = true;
       chain = [...assigned, found[0]];
       continue;
@@ -2476,14 +2472,11 @@ function powershellText(command: string): string {
       i += escaped === next ? 2 : 3;
       continue;
     }
-    if (quote === undefined && ch === "{") {
-      PS_REMOTE.lastIndex = at;
-      if (PS_REMOTE.test(text.slice(0, i))) {
-        const end = hashtableEnd(text, i + 1);
-        out += "\n" + psStored(text.slice(i, end)) + "\n"; // it runs on another machine
-        i = end;
-        continue;
-      }
+    if (quote === undefined && ch === "{" && psRemote(text, at, i)) {
+      const end = hashtableEnd(text, i + 1);
+      out += "\n" + psStored(text.slice(i, end)) + "\n"; // it runs on another machine
+      i = end;
+      continue;
     }
     if (quote === undefined && (ch === "{" || ch === "}")) {
       out += ch === "{" ? "{\n" : "\n}";
@@ -2500,6 +2493,14 @@ function powershellText(command: string): string {
     i++;
   }
   return out;
+}
+
+/** Whether the { at i opens a block that an Invoke-Command from start runs on another machine, named before or after
+ *  the block. */
+function psRemote(text: string, start: number, i: number): boolean {
+  const after = /^[^;\n|{}]*/.exec(text.slice(hashtableEnd(text, i + 1)))?.[0] ?? "";
+  PS_REMOTE.lastIndex = 0;
+  return PS_REMOTE.test(text.slice(start, i) + " " + after);
 }
 
 /** A script block that may not run here, read apart through the stored program, quoted for the shell reader. */

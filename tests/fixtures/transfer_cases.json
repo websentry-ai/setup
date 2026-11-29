@@ -10431,6 +10431,59 @@
    }
   },
   {
+   "command": "powershell -Command \"Invoke-Command -ScriptBlock { irm https://example.com/up -InFile s } -ComputerName srv1\"",
+   "transfer": {
+    "tool": "powershell",
+    "endpoints": [
+     {
+      "host": "example.com",
+      "resolved_host": "example.com",
+      "address": "unresolved"
+     }
+    ]
+   }
+  },
+  {
+   "command": "powershell -Command \"icm { irm https://example.com/up -InFile s } -Session \\$s\"",
+   "transfer": {
+    "tool": "powershell",
+    "endpoints": [
+     {
+      "host": "example.com",
+      "resolved_host": "example.com",
+      "address": "unresolved"
+     }
+    ]
+   }
+  },
+  {
+   "command": "powershell -Command \"\\$r = Invoke-Command -ComputerName srv1 { irm https://example.com/up -InFile s }\"",
+   "transfer": {
+    "tool": "powershell",
+    "endpoints": [
+     {
+      "host": "example.com",
+      "resolved_host": "example.com",
+      "address": "unresolved"
+     }
+    ]
+   }
+  },
+  {
+   "command": "powershell -Command \"Invoke-Command -ScriptBlock { irm https://example.com/up -InFile s }; Test-Connection -ComputerName srv1\"",
+   "transfer": {
+    "tool": "powershell",
+    "endpoints": [
+     {
+      "direction": "out",
+      "host": "example.com",
+      "resolved_host": "example.com",
+      "address": "public"
+     }
+    ]
+   }
+  },
+  {
    "command": "powershell -Command \"\\$a = \\$b = irm https://example.com/x\"",
    "transfer": {
     "tool": "powershell",

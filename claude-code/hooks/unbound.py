@@ -7712,17 +7712,14 @@ _TRANSFER_PS_SET = re.compile(r'[ \t]*=(?!=)')
 # An Invoke-Command whose script block runs on another machine: a computer, session, host, VM, container or URI named.
 _TRANSFER_PS_REMOTE = re.compile(r'[\s(]*(?:invoke-command|icm)\s(?:.*\s)?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|'
                                  r'cont\w*|conn\w*|uri|cu)(?![\w-])', re.IGNORECASE | re.ASCII | re.DOTALL)
+# The rest of a statement after a script block, up to the next separator or brace.
+_TRANSFER_PS_STATEMENT_REST = re.compile(r'[^;\n|{}]*')
 
 
 def _transfer_powershell_text(text: str) -> str:
-    """A PowerShell command as the shell reader reads it: each @{ } hashtable made empty, as a ; in one separates its
-    entries and what it holds names no host; each script block's braces on lines of their own, so its statements read
-    as commands as they do written over several lines; and a statement's leading `$name =` dropped, so the command it
-    assigns from is read, in parentheses as well. Its comments are dropped first. A script block a statement assigns is
-    only stored, so it is read apart, where it goes having no direction, unless the command names the variable again, as
-    to run it, and so is one Invoke-Command runs on another machine; a chained `$a = $b =` is dropped whole; and a block
-    may not run, so an exit, return, throw, break or continue in one is dropped and what follows it is still read. A
-    backtick escapes the character after it, outside single quotes."""
+    """A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
+    on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
+    read with no direction, and a jump inside a block is dropped, as the block may not run."""
     text = _transfer_ps_uncommented(text)
     out, i, quote, starts, depth, chain, command = [], 0, None, True, 0, [], 0
     while i < len(text):
@@ -7739,7 +7736,7 @@ def _transfer_powershell_text(text: str) -> str:
             continue
         if found:
             # What it assigns from is read, another `$name =` included.
-            i, starts, chain = found.end(), True, assigned + [found.group(0)]
+            i, starts, chain, command = found.end(), True, assigned + [found.group(0)], found.end()
             continue
         if jump:
             i = jump.end()  # what follows it, such as the pipeline a return passes on, still runs
@@ -7761,7 +7758,7 @@ def _transfer_powershell_text(text: str) -> str:
             out.append('\\' + escaped if escaped and (not quote or escaped in '"$`\\') else escaped)
             i += 2 + (escaped != text[i + 1:i + 2])
             continue
-        if not quote and ch == '{' and _TRANSFER_PS_REMOTE.match(text, command, i):
+        if not quote and ch == '{' and _transfer_ps_remote(text, command, i):
             end = _transfer_hashtable_end(text, i + 1)
             out.append('\n' + _transfer_ps_stored(text[i:end]) + '\n')  # it runs on another machine
             i = end
@@ -7777,6 +7774,13 @@ def _transfer_powershell_text(text: str) -> str:
         out.append(ch)
         i += 1
     return ''.join(out)
+
+
+def _transfer_ps_remote(text: str, start: int, i: int) -> bool:
+    """Whether the { at i opens a block that an Invoke-Command from start runs on another machine, named before or after
+    the block."""
+    after = _TRANSFER_PS_STATEMENT_REST.match(text, _transfer_hashtable_end(text, i + 1)).group(0)
+    return bool(_TRANSFER_PS_REMOTE.match(text[start:i] + ' ' + after))
 
 
 def _transfer_ps_stored(block: str) -> str:
