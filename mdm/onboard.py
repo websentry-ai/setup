@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Unbound MDM onboarding — runs all six steps in one shot:
+Unbound MDM onboarding — runs all seven steps in one shot:
 
   1. Claude Code MDM setup (with --backfill of historical transcripts)
   2. Cursor MDM setup
   3. Codex MDM setup (with --backfill of historical transcripts)
   4. GitHub Copilot MDM setup (with --backfill of historical transcripts)
   5. Augment MDM setup
-  6. Coding-discovery scan
+  6. Antigravity MDM setup
+  7. Coding-discovery scan
 
 Pi Coding Agent MDM setup also runs, after the tool steps and before the
 discovery scan, but only on a device where pi is detected: the `pi` binary on
@@ -26,8 +27,8 @@ Backfill must be explicitly enabled via --backfill flag (typically passed from
 PowerShell's -Backfill parameter). When enabled, it seeds Claude Code, Codex and
 GitHub Copilot historical transcripts into analytics so the dashboard isn't empty
 until live activity accumulates. Backfill is idempotent (Task-row gate +
-deterministic uuid5 per record prevents duplication), so re-runs are safe. Cursor
-and Augment have no historical transcript store to backfill.
+deterministic uuid5 per record prevents duplication), so re-runs are safe. Cursor,
+Augment and Antigravity have no historical transcript store to backfill.
 
 Usage:
 
@@ -97,7 +98,7 @@ DISCOVERY_TIMEOUT_SECONDS = 12000   # 200 min; kept in sync with the discovery -
 DISCOVERY_KILL_GRACE_SECONDS = 120
 
 # (display_name, url, supports_backfill, supports_skip_managed_settings). Only tools
-# whose flag is True get `--backfill` appended. Cursor and Augment have no historical
+# whose flag is True get `--backfill` appended. Cursor, Augment and Antigravity have no historical
 # transcript store. `--skip-managed-settings` is Claude Code's alone.
 TOOLS = [
     ("Claude Code",    f"{_RAW_SETUP}/claude-code/hooks/mdm/setup.py", True,  True),
@@ -105,6 +106,7 @@ TOOLS = [
     ("Codex",          f"{_RAW_SETUP}/codex/hooks/mdm/setup.py",       True,  False),
     ("GitHub Copilot", f"{_RAW_SETUP}/copilot/hooks/mdm/setup.py",     True,  False),
     ("Augment",        f"{_RAW_SETUP}/augment/hooks/mdm/setup.py",     False, False),
+    ("Antigravity",    f"{_RAW_SETUP}/antigravity/hooks/mdm/setup.py", False, False),
 ]
 
 # Pi is deliberately NOT a row in TOOLS: it is the one step that runs only where
@@ -159,7 +161,9 @@ def run(script, args):
         spec = importlib.util.spec_from_file_location(script.stem.replace("-", "_"), script)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        return mod.setup_wsl(args) is not False
+        # An installer without a WSL step (a desktop-only tool) has nothing to do in WSL.
+        setup_wsl = getattr(mod, "setup_wsl", None)
+        return setup_wsl is None or setup_wsl(args) is not False
     except Exception as e:
         print(f"WSL: failed ({e!r})")
         return False

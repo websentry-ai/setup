@@ -29,7 +29,8 @@ SKILL_SYNC_TOOLS = {
     "copilot": "UNBOUND_COPILOT_API_KEY",
     "codex": "UNBOUND_CODEX_API_KEY",
 }
-API_KEY_ENV = {**SKILL_SYNC_TOOLS, "augment": "UNBOUND_AUGMENT_API_KEY"}
+API_KEY_ENV = {**SKILL_SYNC_TOOLS, "augment": "UNBOUND_AUGMENT_API_KEY",
+               "antigravity": "UNBOUND_ANTIGRAVITY_API_KEY"}
 
 
 @pytest.fixture

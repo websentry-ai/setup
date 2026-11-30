@@ -33,6 +33,7 @@ PRETOOL_EVENT = {
     "codex": "PreToolUse",
     "copilot": "PreToolUse",
     "augment": "PreToolUse",
+    "antigravity": "PreToolUse",
     "cursor": "beforeShellExecution",
 }
 
@@ -41,6 +42,7 @@ KEY_ENV = {
     "codex": "UNBOUND_CODEX_API_KEY",
     "copilot": "UNBOUND_COPILOT_API_KEY",
     "augment": "UNBOUND_AUGMENT_API_KEY",
+    "antigravity": "UNBOUND_ANTIGRAVITY_API_KEY",
     "cursor": "UNBOUND_CURSOR_API_KEY",
 }
 
