@@ -2355,6 +2355,14 @@ def _replace_user_file_nt(path: Path, data: bytes) -> None:
     kernel32.SetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
     kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    # kernel32's FileRenameInfo makes the name a full path, which a RootDirectory then rejects (error 87), so the
+    # rename goes to ntdll, which takes the name relative to the folder handle as given.
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtSetInformationFile.argtypes = (wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG,
+                                           ctypes.c_int)
+    ntdll.NtSetInformationFile.restype = wintypes.LONG
+    ntdll.RtlNtStatusToDosError.argtypes = (wintypes.LONG,)
+    ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
     invalid = wintypes.HANDLE(-1).value
 
     def plain(name):
@@ -2369,6 +2377,9 @@ def _replace_user_file_nt(path: Path, data: bytes) -> None:
 
     class _Disposition(ctypes.Structure):
         _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    class _IoStatus(ctypes.Structure):
+        _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
 
     class _Rename(ctypes.Structure):
         _fields_ = [("ReplaceIfExists", wintypes.DWORD), ("RootDirectory", wintypes.HANDLE),
@@ -2395,8 +2406,10 @@ def _replace_user_file_nt(path: Path, data: bytes) -> None:
         while view:
             view = view[os.write(fd, view):]
         rename = _Rename(1, folder_handle, len(path.name) * 2, path.name)
-        if not kernel32.SetFileInformationByHandle(handle, 3, ctypes.byref(rename), ctypes.sizeof(rename)):
-            raise ctypes.WinError(ctypes.get_last_error())  # FileRenameInfo, relative to the folder opened above
+        status = ntdll.NtSetInformationFile(handle, ctypes.byref(_IoStatus()), ctypes.byref(rename),
+                                            ctypes.sizeof(rename), 10)  # FileRenameInformation, relative to the folder
+        if status != 0:
+            raise ctypes.WinError(ntdll.RtlNtStatusToDosError(status))
         renamed = True
     finally:
         if fd is not None:
@@ -2490,9 +2503,10 @@ def _redact_hook_error(message: str, secrets) -> str:
     return _VENDOR_KEY.sub("[REDACTED]", message)
 
 
-def _post_hook_json(url, body, headers):
+def _post_hook_json(url, body, headers, seconds=None):
     """POST a JSON body with curl (the system trust store, as every call here uses). Returns (http status,
-    response bytes); status 0 when nothing came back. Never raises. The headers carry the key, and any local
+    response bytes); status 0 when nothing came back. Never raises. seconds defaults to HOOK_ERROR_TIMEOUT_SECONDS.
+    The headers carry the key, and any local
     user can read a process's argv, so they go to curl in a 0600 file (-H @file) that is removed afterwards."""
     header_file = None
     try:
@@ -2500,10 +2514,11 @@ def _post_hook_json(url, body, headers):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("".join(f"{name}: {value}\n" for name, value in
                             {"Content-Type": "application/json", **headers}.items()))
-        cmd = ["curl", "-sS", "-m", str(HOOK_ERROR_TIMEOUT_SECONDS), "-X", "POST", "-w", "\n%{http_code}",
+        seconds = seconds or HOOK_ERROR_TIMEOUT_SECONDS
+        cmd = ["curl", "-sS", "-m", str(seconds), "-X", "POST", "-w", "\n%{http_code}",
                "-H", f"@{header_file}", "--data-binary", "@-", "--", url]
         result = subprocess.run(cmd, input=json.dumps(body).encode("utf-8"),
-                                capture_output=True, timeout=HOOK_ERROR_TIMEOUT_SECONDS + 3)
+                                capture_output=True, timeout=seconds + 3)
         answer, _, code = (result.stdout or b"").rpartition(b"\n")
         return int(code.strip() or 0), answer
     except Exception:
@@ -2632,16 +2647,8 @@ def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = "http
         for key, value in (("status", status), ("reason", reason), ("written_to", written_to)):
             if value is not None:
                 body[key] = str(value)[:500]  # the backend's limit
-        data = json.dumps(body)
-        subprocess.run(
-            ["curl", "-fsSL", "-X", "POST",
-             "-H", f"X-API-KEY: {api_key}",
-             "-H", "Content-Type: application/json",
-             "--data-binary", "@-", url],
-            input=data.encode(),
-            capture_output=True,
-            timeout=10,
-        )
+        # The key goes to curl in a 0600 header file: any local user can read a process's arguments.
+        _post_hook_json(url, body, {"X-API-KEY": api_key}, seconds=10)
         debug_print("Setup completion notification sent")
     except Exception as e:
         debug_print(f"Could not notify backend: {e}")

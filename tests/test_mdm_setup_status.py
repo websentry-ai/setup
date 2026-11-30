@@ -274,3 +274,27 @@ def test_claude_code_on_windows_reports_managed_settings_when_the_drop_in_cannot
     assert r() is True
     assert Path(r.report["written_to"]) == r.managed / "managed-settings.json"
     assert (r.managed / "managed-settings.json").is_file()
+
+
+@pytest.mark.parametrize("tool", sorted(MODULES))
+def test_the_setup_report_keeps_the_device_key_off_curls_arguments(tool, monkeypatch):
+    """Any local user can read a running process's arguments, so the key goes to curl in a 0600 header file."""
+    m = load_module(MODULES[tool])
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        headers = [Path(arg[1:]).read_text() for arg in cmd if isinstance(arg, str) and arg.startswith("@/")]
+        calls.append((list(cmd), headers))
+
+        class Done:
+            returncode, stdout, stderr = 0, b"{}\n200", b""
+        return Done()
+
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    m.notify_setup_complete("device-key-SECRET", TOOL_TYPES[tool], backend_url="https://backend.test",
+                            serial_number="SERIAL1", status="deferred", reason="r")
+
+    [(cmd, headers)] = calls
+    assert not any("device-key-SECRET" in str(arg) for arg in cmd)
+    assert any("X-API-KEY: device-key-SECRET" in h for h in headers)
+    assert "https://backend.test/api/v1/setup/complete/" in cmd
