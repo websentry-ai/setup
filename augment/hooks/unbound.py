@@ -9246,7 +9246,7 @@ def _account_config_writes(text: str, state: Optional[Dict] = None) -> set:
     # `"$AWS_CONFIG_FILE"`, `${KUBECONFIG}`, `$env:AZURE_CONFIG_DIR` or `%GH_CONFIG_DIR%` name that file too.
     keys |= {key for name, key in _ACCOUNT_CONFIG_ENV if re.search(
         r'\$\{?%s\b|\$env:%s\b|%%%s%%' % (name, name, name), text, re.IGNORECASE)}
-    paths = [(path, (key, name in _ACCOUNT_CONFIG_DIRS)) for name, key in _ACCOUNT_CONFIG_ENV
+    paths = [(os.path.expanduser(path), (key, name in _ACCOUNT_CONFIG_DIRS)) for name, key in _ACCOUNT_CONFIG_ENV
              for path in (os.environ.get(name) or '').split(os.pathsep)]
     paths += list(((state or {}).get('account_config_paths') or {}).items())
     for path, (key, folder) in paths:
@@ -9271,7 +9271,7 @@ def _account_note_paths(program: str, args: List[str], env: Dict, cwd: Optional[
     for path, key, name in chosen:
         path = path.strip()
         if path and _TRANSFER_SUBSTITUTED not in path and len(noted) < _ACCOUNT_TOOL_PATHS_MAX:
-            path, entry = os.path.normpath(path), (key, name in _ACCOUNT_CONFIG_DIRS)
+            path, entry = os.path.normpath(os.path.expanduser(path)), (key, name in _ACCOUNT_CONFIG_DIRS)
             noted[path] = entry
             if cwd and not os.path.isabs(os.path.expanduser(path)):
                 noted[os.path.join(cwd, path)] = entry

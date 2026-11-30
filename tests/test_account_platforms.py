@@ -713,6 +713,20 @@ class AccountPlatformTests(unittest.TestCase):
                 write(hook, state)
                 self.assertEqual(before.get('accounts'), [], (path, command))
 
+    def test_a_config_path_selected_with_a_tilde_matches_its_absolute_edit(self):
+        Path(self.home, 'custom').mkdir()
+        Path(self.home, 'custom', 'aws.ini').write_text(AWS_CONFIG)
+        # Inline, and from the hook's own environment, where a quoted `~` reaches the hook unexpanded.
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            for inline in (True, False):
+                state = {}
+                with patch.dict(os.environ, {} if inline else {'AWS_CONFIG_FILE': '~/custom/aws.ini'}):
+                    before = hook._accounts(('AWS_CONFIG_FILE=~/custom/aws.ini ' if inline else '') +
+                                            'aws s3 ls --profile home', self.repo, state)
+                    self.assertTrue(before and before.get('accounts'), (path, inline))
+                    hook._account_tool_writes('Edit', {'file_path': os.path.join(self.home, 'custom', 'aws.ini')}, state)
+                self.assertEqual(before.get('accounts'), [], (path, inline))
+
     def test_a_short_relative_config_path_is_tracked_as_a_whole_path(self):
         """`AWS_CONFIG_FILE=cfg` reads the call's folder's `cfg`; a write to it is a switch, one to `mycfg.yaml` is not."""
         Path(self.repo, 'cfg').write_text(AWS_CONFIG)
