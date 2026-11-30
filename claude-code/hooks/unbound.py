@@ -2393,6 +2393,7 @@ _CLAUDE_BUILTIN_NAMES = {
     'claude-design': 'claude-design',
     'ccd-session': 'ccd-session',
     'ccd-session-mgmt': 'ccd-session-mgmt',
+    'ccd-turn': 'ccd-turn',
     'ide': 'ide',
 }
 
@@ -4368,7 +4369,9 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     # Null fingerprint: the hook resolved no config for a real MCP server. The
     # gateway can't flag this — a null fingerprint yields no unknown_mcp_server
     # hint — so key off our own resolution result, not the gateway response.
-    if is_mcp and metadata.get('mcp_server') and not metadata.get('mcp_server_config'):
+    # Claude built-ins never have a config: the gateway names them claude-builtin:<name>.
+    if (is_mcp and metadata.get('mcp_server') and not metadata.get('mcp_server_config')
+            and not claude_builtin_identity(metadata.get('mcp_server'))):
         if plugin_dirs is None:
             plugin_dirs, plugin_urls = _claude_plugin_launch_values()
         log_error(
