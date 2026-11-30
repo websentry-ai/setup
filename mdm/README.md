@@ -73,3 +73,4 @@ sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)" --clear
 ```bash
 sudo python3 -c "$(curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/mdm/onboard.py)" --clear
 ```
+
