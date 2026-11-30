@@ -2405,6 +2405,12 @@ const PS_JUMP = /[ \t]*(?:exit|return|throw|break|continue)(?![\w-])/iy;
 const PS_VARIABLE = /\$(\{[^}]*\}|[\w:?]+)/g;
 /** What follows a variable that is set: = but not ==. */
 const PS_SET = /[ \t]*=(?!=)/y;
+/** What runs a stored block written just before its variable: the & or . call operator, or a -ScriptBlock parameter. */
+const PS_CALLER = /(?:(?:^|[\s;(|{"])[&.]|(?:^|\s)-scr\w*)[ \t]*$/i;
+/** What runs it when written just after: .Invoke() or .InvokeReturnAsIs(). */
+const PS_INVOKED = /\.invoke(?:returnasis)?[ \t]*\(/iy;
+/** A statement whose block runs only when an earlier branch doesn't: else, elseif, catch, trap or switch. */
+const PS_BRANCH = /^\s*(?:else|elseif\s*\(.*\)|catch\b[^{]*|trap\b[^{]*|switch\b.*)\s*$/is;
 /** An Invoke-Command whose script block runs on another machine: a computer, session, host, VM, container or URI named. */
 const PS_REMOTE =
   /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v](?:.*[ \t\n\r\f\v])?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|cont\w*|conn\w*|uri|cu)(?![\w-])/isy;
@@ -2483,9 +2489,9 @@ function powershellText(command: string): string {
       i++;
       continue;
     }
-    if (quote === undefined && ch === "{" && !long && psRemote(text, at, i)) {
+    if (quote === undefined && ch === "{" && !long && (PS_BRANCH.test(text.slice(at, i)) || psRemote(text, at, i))) {
       const end = hashtableEnd(text, i + 1);
-      out += "\n" + psStored(text.slice(i, end)) + "\n"; // it runs on another machine
+      out += "\n" + psStored(text.slice(i, end)) + "\n"; // it may not run, or runs on another machine
       i = end;
       continue;
     }
@@ -2550,8 +2556,8 @@ function psUncommented(text: string): string {
   return out;
 }
 
-/** Whether a variable the assignments store a script block in is named again in text from end where PowerShell reads
- *  it, unquoted or in double quotes and not escaped, as when the block is run, before it is set again. */
+/** Whether a variable the assignments store a script block in is called later in text, by & or ., .Invoke() or a
+ *  -ScriptBlock parameter, before it is set again; a single-quoted, escaped or reading mention doesn't run it. */
 function psNamedLater(assignments: string[], text: string, end: number): boolean {
   const names = new Set(assignments.flatMap((a) => [...a.matchAll(PS_VARIABLE)].slice(0, 1).map((m) => psName(m[1] as string))));
   const variable = new RegExp(PS_VARIABLE.source, "y");
@@ -2566,7 +2572,9 @@ function psNamedLater(assignments: string[], text: string, end: number): boolean
     const found = ch === "$" && quote !== "'" ? variable.exec(text) : null;
     if (found && names.has(psName(found[1] as string))) {
       PS_SET.lastIndex = variable.lastIndex;
-      return quote !== undefined || !PS_SET.test(text); // set again, it holds the block no more
+      if (quote === undefined && PS_SET.test(text)) return false; // set again, it holds the block no more
+      PS_INVOKED.lastIndex = variable.lastIndex;
+      if (PS_CALLER.test(text.slice(Math.max(end, i - 40), i)) || PS_INVOKED.test(text)) return true;
     }
     if ((ch === "'" || ch === '"') && (quote === undefined || quote === ch)) quote = quote === undefined ? ch : undefined;
     i = found ? variable.lastIndex : i + 1;

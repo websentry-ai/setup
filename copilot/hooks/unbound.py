@@ -7914,6 +7914,13 @@ _TRANSFER_PS_JUMP = re.compile(r'[ \t]*(?:exit|return|throw|break|continue)(?![\
 _TRANSFER_PS_VARIABLE = re.compile(r'\$(\{[^}]*\}|[\w:?]+)')
 # What follows a variable that is set: = but not ==.
 _TRANSFER_PS_SET = re.compile(r'[ \t]*=(?!=)')
+# What runs a stored block when written just before its variable: the & or . call operator, or a -ScriptBlock parameter.
+_TRANSFER_PS_CALLER = re.compile(r'(?:(?:^|[\s;(|{"])[&.]|(?:^|\s)-scr\w*)[ \t]*$', re.IGNORECASE | re.ASCII)
+# What runs it when written just after: .Invoke() or .InvokeReturnAsIs().
+_TRANSFER_PS_INVOKED = re.compile(r'\.invoke(?:returnasis)?[ \t]*\(', re.IGNORECASE | re.ASCII)
+# A statement whose block runs only when an earlier branch doesn't: else, elseif, catch, trap or switch.
+_TRANSFER_PS_BRANCH = re.compile(r'\s*(?:else|elseif\s*\(.*\)|catch\b[^{]*|trap\b[^{]*|switch\b.*)\s*',
+                                 re.IGNORECASE | re.ASCII | re.DOTALL)
 # An Invoke-Command whose script block runs on another machine: a computer, session, host, VM, container or URI named.
 _TRANSFER_PS_REMOTE = re.compile(r'[\s(]*(?:invoke-command|icm)\s(?:.*\s)?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|'
                                  r'cont\w*|conn\w*|uri|cu)(?![\w-])', re.IGNORECASE | re.ASCII | re.DOTALL)
@@ -7972,9 +7979,10 @@ def _transfer_powershell_text(text: str) -> str:
             out.append('\\\\')  # a backslash is a plain character in PowerShell, not an escape
             i += 1
             continue
-        if not quote and ch == '{' and not long and _transfer_ps_remote(text, command, i):
+        if not quote and ch == '{' and not long and (_TRANSFER_PS_BRANCH.fullmatch(text, command, i) or
+                                                     _transfer_ps_remote(text, command, i)):
             end = _transfer_hashtable_end(text, i + 1)
-            out.append('\n' + _transfer_ps_stored(text[i:end]) + '\n')  # it runs on another machine
+            out.append('\n' + _transfer_ps_stored(text[i:end]) + '\n')  # it may not run, or runs on another machine
             i = end
             continue
         if not quote and ch in '{}':
@@ -8028,8 +8036,8 @@ def _transfer_ps_uncommented(text: str) -> str:
 
 
 def _transfer_ps_named_later(assignments: List[str], text: str, end: int) -> bool:
-    """Whether a variable the assignments store a script block in is named again in text from end where PowerShell
-    reads it, unquoted or in double quotes and not escaped, as when the block is run, before it is set again."""
+    """Whether a variable the assignments store a script block in is called later in text, by & or ., .Invoke() or a
+    -ScriptBlock parameter, before it is set again; a single-quoted, escaped or reading mention doesn't run it."""
     names = {_transfer_ps_name(found.group(1)) for found in map(_TRANSFER_PS_VARIABLE.search, assignments) if found}
     i, quote = end, None
     while i < len(text):
@@ -8039,7 +8047,10 @@ def _transfer_ps_named_later(assignments: List[str], text: str, end: int) -> boo
             continue
         found = _TRANSFER_PS_VARIABLE.match(text, i) if ch == '$' and quote != "'" else None
         if found and _transfer_ps_name(found.group(1)) in names:
-            return bool(quote) or not _TRANSFER_PS_SET.match(text, found.end())  # set again, it holds the block no more
+            if not quote and _TRANSFER_PS_SET.match(text, found.end()):
+                return False  # set again, it holds the block no more
+            if _TRANSFER_PS_CALLER.search(text[max(end, i - 40):i]) or _TRANSFER_PS_INVOKED.match(text, found.end()):
+                return True
         if ch in '\'"' and quote in (None, ch):
             quote = None if quote else ch
         i = found.end() if found else i + 1

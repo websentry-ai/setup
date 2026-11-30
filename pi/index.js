@@ -3881,6 +3881,9 @@ var PS_ASSIGNMENT = /[ \t]*(?:\[(?:[\w., ]|\[[\w., ]*\])*\][ \t]*)*\$(?:\{[^}]*\
 var PS_JUMP = /[ \t]*(?:exit|return|throw|break|continue)(?![\w-])/iy;
 var PS_VARIABLE = /\$(\{[^}]*\}|[\w:?]+)/g;
 var PS_SET = /[ \t]*=(?!=)/y;
+var PS_CALLER = /(?:(?:^|[\s;(|{"])[&.]|(?:^|\s)-scr\w*)[ \t]*$/i;
+var PS_INVOKED = /\.invoke(?:returnasis)?[ \t]*\(/iy;
+var PS_BRANCH = /^\s*(?:else|elseif\s*\(.*\)|catch\b[^{]*|trap\b[^{]*|switch\b.*)\s*$/is;
 var PS_REMOTE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v](?:.*[ \t\n\r\f\v])?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|cont\w*|conn\w*|uri|cu)(?![\w-])/isy;
 var PS_INVOKE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v]/iy;
 var PS_MAX_CHARS = 4e3;
@@ -3947,7 +3950,7 @@ function powershellText(command2) {
       i++;
       continue;
     }
-    if (quote === void 0 && ch === "{" && !long && psRemote(text, at, i)) {
+    if (quote === void 0 && ch === "{" && !long && (PS_BRANCH.test(text.slice(at, i)) || psRemote(text, at, i))) {
       const end2 = hashtableEnd(text, i + 1);
       out += "\n" + psStored(text.slice(i, end2)) + "\n";
       i = end2;
@@ -4019,7 +4022,9 @@ function psNamedLater(assignments, text, end2) {
     const found = ch === "$" && quote !== "'" ? variable2.exec(text) : null;
     if (found && names.has(psName(found[1]))) {
       PS_SET.lastIndex = variable2.lastIndex;
-      return quote !== void 0 || !PS_SET.test(text);
+      if (quote === void 0 && PS_SET.test(text)) return false;
+      PS_INVOKED.lastIndex = variable2.lastIndex;
+      if (PS_CALLER.test(text.slice(Math.max(end2, i - 40), i)) || PS_INVOKED.test(text)) return true;
     }
     if ((ch === "'" || ch === '"') && (quote === void 0 || quote === ch)) quote = quote === void 0 ? ch : void 0;
     i = found ? variable2.lastIndex : i + 1;
