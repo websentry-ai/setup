@@ -65,6 +65,17 @@ EVENT_PAYLOADS = {
         "SessionStart": {**S, "hook_event_name": "SessionStart"},
         "SessionEnd": {**S, "hook_event_name": "SessionEnd"},
     },
+    "antigravity": {
+        "PreToolUse": {"hookEventName": "PreToolUse", "conversationId": "test-session",
+                       "toolCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "git status"}}},
+        "PostToolUse": {"hookEventName": "PostToolUse", "conversationId": "test-session", "error": "",
+                        "toolCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "git status"}}},
+        "PreInvocation": {"hookEventName": "PreInvocation", "conversationId": "test-session",
+                          "lastUserInput": "hello"},
+        "Stop": {"hookEventName": "Stop", "conversationId": "test-session",
+                 "transcriptPath": "/nonexistent/transcript_full.jsonl"},
+        "SessionStart": {"hookEventName": "SessionStart", "conversationId": "test-session"},
+    },
     "cursor": {
         "preToolUse": {**S, "hook_event_name": "preToolUse", "tool_name": "Read",
                        "tool_input": {"file_path": "/tmp/x"}},

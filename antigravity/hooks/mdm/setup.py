@@ -595,9 +595,14 @@ def _entry_commands(entry) -> List[str]:
     return commands
 
 
+def _runs_hook_binary(cmd: str) -> bool:
+    return "/opt/unbound/" in cmd and "unbound-hook" in cmd
+
+
 def _has_our_entry(doc, script_path: Path) -> bool:
+    """Our entry runs this user's unbound.py or the /opt/unbound hook binary."""
     entry = doc.get(HOOK_NAME) if isinstance(doc, dict) else None
-    return any(str(script_path) in cmd for cmd in _entry_commands(entry))
+    return any(str(script_path) in cmd or _runs_hook_binary(cmd) for cmd in _entry_commands(entry))
 
 
 def _read_hooks_json(path: Path):
@@ -697,10 +702,13 @@ def detect_install_state() -> Optional[str]:
         for _username, home_dir in get_all_user_homes():
             script_path = hook_script_path(home_dir)
             try:
-                entry_exists = _has_our_entry(_read_hooks_json(hooks_json_path(home_dir)), script_path)
+                doc = _read_hooks_json(hooks_json_path(home_dir))
+                entry_exists = _has_our_entry(doc, script_path)
+                runs_binary = any(_runs_hook_binary(c) for c in _entry_commands(doc.get(HOOK_NAME)))
             except Exception:
-                entry_exists = False
-            script_exists = script_path.exists()
+                entry_exists = runs_binary = False
+            # A binary install has no unbound.py: the entry runs the binary itself.
+            script_exists = script_path.exists() or runs_binary
             if not entry_exists and not script_exists:
                 continue
             if entry_exists and script_exists:

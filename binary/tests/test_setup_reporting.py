@@ -150,11 +150,12 @@ FOOTPRINTS = {
     "codex": "usr/local/bin/codex",
     "copilot": "Applications/Visual Studio Code.app",
     "augment": "opt/homebrew/bin/auggie",
+    "antigravity": "Applications/Antigravity.app",
 }
 TOOL_TYPES = {"claude-code": "claude-code", "cursor": "cursor", "codex": "codex",
-              "copilot": "copilot", "augment": "augment_code"}
+              "copilot": "copilot", "augment": "augment_code", "antigravity": "antigravity"}
 NAMES = {"claude-code": "Claude Code", "cursor": "Cursor", "codex": "Codex",
-         "copilot": "GitHub Copilot", "augment": "Augment"}
+         "copilot": "GitHub Copilot", "augment": "Augment", "antigravity": "Antigravity"}
 
 
 def _install(root, relpath):
@@ -195,6 +196,7 @@ def test_every_installed_tool_reports_configured_and_where_it_wrote(env, machine
         "codex": str(env["tmp"] / "managed-codex" / "hooks.json"),
         "copilot": "~/.copilot/hooks/unbound.json",
         "augment": str(env["tmp"] / "managed-augment" / "settings.json"),
+        "antigravity": "~/.gemini/config/hooks.json",
     }
     for tool in FOOTPRINTS:
         [report] = _reports(env, tool)
@@ -429,7 +431,7 @@ def _installs_everything(env):
     assert (env["tmp"] / "managed-codex" / "hooks.json").exists()
     assert (env["tmp"] / "enterprise-cursor" / "hooks.json").exists()
     assert (env["home"] / ".copilot" / "hooks" / "unbound.json").exists()
-    assert len(env["notified"]) == 5
+    assert len(env["notified"]) == len(setup_cmd.SETUP_TOOLS)  # one report per tool
 
 
 def test_a_serial_lookup_that_raises_costs_only_the_run_reports(env, backend, monkeypatch):
