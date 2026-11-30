@@ -9271,10 +9271,10 @@ def _account_note_paths(program: str, args: List[str], env: Dict, cwd: Optional[
     for path, key, name in chosen:
         path = path.strip()
         if path and _TRANSFER_SUBSTITUTED not in path and len(noted) < _ACCOUNT_TOOL_PATHS_MAX:
-            path, entry = os.path.normpath(os.path.expanduser(path)), (key, name in _ACCOUNT_CONFIG_DIRS)
-            noted[path] = entry
-            if cwd and not os.path.isabs(os.path.expanduser(path)):
-                noted[os.path.join(cwd, path)] = entry
+            entry = (key, name in _ACCOUNT_CONFIG_DIRS)
+            # As written, and where the CLI opens it: `~` from the call's own home, a relative path from its folder.
+            for form in {path, _account_config_location(path, env, cwd)} - {None}:
+                noted[os.path.normpath(form)] = entry
 
 
 def _account_call_writes(program: str, args: List[str], state: Optional[Dict]) -> set:

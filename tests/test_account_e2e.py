@@ -36,16 +36,16 @@ NEW_KEYS = frozenset({'accounts', 'pushed_repo', 'pushed_remote', 'pushed'})
 TURN_BUDGET = 10.0
 
 # Credentials planted in every file a CLI keeps them in; none may ever reach the gateway.
-GH_TOKEN = 'gho_E2ESECRETghTOKEN0123456789abcdef'
-AWS_SECRET = 'E2ESECRETawsSecretKey/0123456789abcdefXYZ'
-AWS_KEY_ID = 'AKIAE2ESECRET0000001'
-KUBE_TOKEN = 'E2ESECRETkubeBearerToken.0123456789'
-KUBE_KEY_RAW = 'E2ESECRETkubeClientKeyData'
+GH_TOKEN = 'gho_E2ESECRETghTOKEN0123456789abcdef'  # gitleaks:allow
+AWS_SECRET = 'E2ESECRETawsSecretKey/0123456789abcdefXYZ'  # gitleaks:allow
+AWS_KEY_ID = 'AKIAE2ESECRET0000001'  # gitleaks:allow
+KUBE_TOKEN = 'E2ESECRETkubeBearerToken.0123456789'  # gitleaks:allow
+KUBE_KEY_RAW = 'E2ESECRETkubeClientKeyData'  # gitleaks:allow
 # kubeconfig keeps key data base64-encoded, and kubectl refuses the file otherwise.
 KUBE_KEY = base64.b64encode(KUBE_KEY_RAW.encode()).decode()
-AZURE_TOKEN = 'E2ESECRETazureRefreshToken0123456789'
-DOCKER_AUTH = 'E2ESECRETdockerAuth0123456789'
-GIT_CREDENTIAL = 'E2ESECRETgitPassword0123456789'
+AZURE_TOKEN = 'E2ESECRETazureRefreshToken0123456789'  # gitleaks:allow
+DOCKER_AUTH = 'E2ESECRETdockerAuth0123456789'  # gitleaks:allow
+GIT_CREDENTIAL = 'E2ESECRETgitPassword0123456789'  # gitleaks:allow
 SECRETS = (GH_TOKEN, AWS_SECRET, AWS_KEY_ID, KUBE_TOKEN, KUBE_KEY, KUBE_KEY_RAW, AZURE_TOKEN, DOCKER_AUTH, GIT_CREDENTIAL)
 
 EMAIL = 'dev@acme.test'

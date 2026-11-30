@@ -727,6 +727,18 @@ class AccountPlatformTests(unittest.TestCase):
                     hook._account_tool_writes('Edit', {'file_path': os.path.join(self.home, 'custom', 'aws.ini')}, state)
                 self.assertEqual(before.get('accounts'), [], (path, inline))
 
+    def test_a_tilde_config_path_follows_the_calls_own_home(self):
+        """`HOME=/other AWS_CONFIG_FILE='~/aws.ini'` reads /other/aws.ini, so an edit to that file is the switch."""
+        other = Path(self.repo, 'other-home')
+        other.mkdir()
+        Path(other, 'aws.ini').write_text(AWS_CONFIG)
+        for path, hook in zip(HOOK_PATHS, HOOKS):
+            state = {}
+            before = hook._accounts("HOME=%s AWS_CONFIG_FILE='~/aws.ini' aws s3 ls --profile home" % other, self.repo, state)
+            self.assertTrue(before and before.get('accounts'), path)
+            hook._account_tool_writes('Edit', {'file_path': str(Path(other, 'aws.ini'))}, state)
+            self.assertEqual(before.get('accounts'), [], path)
+
     def test_a_short_relative_config_path_is_tracked_as_a_whole_path(self):
         """`AWS_CONFIG_FILE=cfg` reads the call's folder's `cfg`; a write to it is a switch, one to `mycfg.yaml` is not."""
         Path(self.repo, 'cfg').write_text(AWS_CONFIG)
