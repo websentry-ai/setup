@@ -2,7 +2,6 @@
 
 import os
 import re
-import shlex
 import shutil
 import sys
 import platform
@@ -280,12 +279,12 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
 
 
 def hook_command() -> str:
-    """The script, shell-quoted on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
+    """The bare script on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
     script_path = hook_script_path()
     if platform.system().lower() == "windows":
         launcher = "py -3" if shutil.which("py") else "python"
         return f'{launcher} "{script_path}"'
-    return shlex.quote(str(script_path))
+    return str(script_path)
 
 
 def _entry_commands(entry) -> List[str]:
@@ -303,9 +302,7 @@ def _entry_commands(entry) -> List[str]:
 
 
 def _is_our_user_entry(entry) -> bool:
-    # The raw path or its shell-quoted form, since an apostrophe in the home path changes the quoted spelling.
-    forms = (str(hook_script_path()), shlex.quote(str(hook_script_path())))
-    return any(form in cmd for cmd in _entry_commands(entry) for form in forms)
+    return any(str(hook_script_path()) in cmd for cmd in _entry_commands(entry))
 
 
 def _read_hooks_json():
@@ -313,8 +310,7 @@ def _read_hooks_json():
     path = hooks_json_path()
     if not path.exists():
         return {}
-    # utf-8-sig: Antigravity loads a hooks.json that Windows editors saved with a BOM.
-    with open(path, "r", encoding="utf-8-sig") as f:
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -428,10 +424,11 @@ def get_device_identifier() -> Optional[str]:
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    stderr=subprocess.DEVNULL
                 )
                 if result.returncode == 0:
                     device_id = result.stdout.strip()
-                    if device_id and device_id.lower() not in _PLACEHOLDER_SERIALS:
+                    if device_id:
                         return device_id
             except Exception:
                 debug_print("dmidecode failed, trying machine-id")

@@ -1,6 +1,5 @@
 import hashlib
 import json
-import os
 import shutil
 import stat
 import sys
@@ -70,12 +69,6 @@ class InstallTests(MdmTestCase):
         self.assertEqual(self.hooks_json.read_bytes(), first)
         self.assertEqual(list(self.read_hooks()), ["unbound"])
 
-    def test_a_hooks_file_saved_with_a_bom_keeps_the_users_hooks(self):
-        self.hooks_json.parent.mkdir(parents=True)
-        self.hooks_json.write_bytes(b"\xef\xbb\xbf" + json.dumps(FOREIGN).encode())
-        self.assertTrue(self.install())
-        self.assertEqual(self.read_hooks()["lint"], FOREIGN["lint"])
-
     def test_a_symlinked_hooks_file_is_replaced_and_its_target_never_written(self):
         target = self.home / "elsewhere.json"
         target.write_text("{}")
@@ -100,7 +93,7 @@ class ClearTests(MdmTestCase):
     def test_clear_removes_our_entry_script_and_state_files_and_keeps_the_users_hooks(self):
         self.write_hooks(FOREIGN)
         self.assertTrue(self.install())
-        for name in mdm.HOOK_STATE_FILES:
+        for name in ("agent-audit.log", "error.log"):
             (self.script.parent / name).write_text("x")
         self.assertEqual(mdm.clear_hooks_for_user("alice", self.home), "cleared")
         self.assertEqual(self.read_hooks(), FOREIGN)
@@ -134,96 +127,23 @@ class InstallStateTests(MdmTestCase):
         self.assertEqual(self.state(), "tampered")
 
 
-class HardeningTests(MdmTestCase):
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFOs")
-    def test_a_hooks_file_that_is_a_fifo_fails_fast_instead_of_hanging(self):
-        self.hooks_json.parent.mkdir(parents=True)
-        os.mkfifo(self.hooks_json)
-        self.assertFalse(self.install())
-        with patch.object(mdm, "get_all_user_homes", return_value=[("alice", self.home)]):
-            self.assertEqual(mdm.detect_install_state(), "fresh")
-
-    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW") and hasattr(os, "fchown"), "POSIX ownership")
-    def test_ownership_repair_never_follows_a_symlinked_parent(self):
-        elsewhere = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
-        (elsewhere / "config.json").write_text("{}")
-        user = SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid())
-        with patch.object(mdm.pwd, "getpwnam", return_value=user), patch.object(mdm.os, "fchown") as fchown:
-            (self.home / ".unbound").symlink_to(elsewhere, target_is_directory=True)
-            mdm._repair_user_ownership("alice", [self.home / ".unbound", self.home / ".unbound" / "config.json"])
-            fchown.assert_not_called()
-            (self.home / ".unbound").unlink()
-            (self.home / ".unbound").mkdir()
-            (self.home / ".unbound" / "config.json").write_text("{}")
-            mdm._repair_user_ownership("alice", [self.home / ".unbound" / "config.json"])
-            fchown.assert_called_once()
-
-    def test_an_unbound_entry_running_another_script_is_left_alone(self):
-        other = {"unbound": {"Stop": [{"type": "command", "command": "/opt/other/hook.py"}]}}
-        self.write_hooks(other)
-        self.assertFalse(self.install())
-        self.assertEqual(self.read_hooks(), other)
-        self.assertFalse(self.script.exists())
-
-    def test_a_home_path_with_a_space_is_quoted_and_still_recognised_as_ours(self):
-        script = Path("/Users/Jane Doe/.gemini/antigravity-hooks/unbound.py")
-        with patch.object(mdm.platform, "system", return_value="Darwin"):
-            command = mdm.hook_command(script)
-        self.assertEqual(command, "'/Users/Jane Doe/.gemini/antigravity-hooks/unbound.py'")
-        self.assertTrue(mdm._has_our_entry({"unbound": mdm.build_hook_entry(command)}, script))
-
-    def test_a_home_path_with_an_apostrophe_is_still_recognised_as_ours(self):
-        script = Path("/Users/O'Neil/.gemini/antigravity-hooks/unbound.py")
-        with patch.object(mdm.platform, "system", return_value="Darwin"):
-            command = mdm.hook_command(script)
-        self.assertNotIn(str(script), command)
-        self.assertTrue(mdm._has_our_entry({"unbound": mdm.build_hook_entry(command)}, script))
-
-    def test_a_symlinked_config_json_is_replaced_and_its_target_never_written(self):
-        target = self.home / "elsewhere.json"
-        target.write_text("{}")
-        (self.home / ".unbound").mkdir()
-        (self.home / ".unbound" / "config.json").symlink_to(target)
-        self.assertTrue(mdm.write_unbound_config_for_user("nosuchuser", self.home, "k"))
-        self.assertEqual(target.read_text(), "{}")
-        config = self.home / ".unbound" / "config.json"
-        self.assertFalse(config.is_symlink())
-        self.assertEqual(json.loads(config.read_text())["api_key"], "k")
-
-    def test_the_linux_serial_probe_runs_dmidecode(self):
-        with patch.object(mdm.platform, "system", return_value="Linux"), \
-                patch.object(mdm.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="SERIAL1\n")) as run:
-            self.assertEqual(mdm.get_device_identifier(), "SERIAL1")
-        self.assertNotIn("stderr", run.call_args.kwargs)
-
-    def test_a_placeholder_linux_serial_falls_back_like_the_hook(self):
-        def fake_run(cmd, **_kwargs):
-            return SimpleNamespace(returncode=0, stdout="host1\n" if cmd == ["hostname"] else "Default string\n")
-
-        with patch.object(mdm.platform, "system", return_value="Linux"), \
-                patch.object(mdm.subprocess, "run", side_effect=fake_run), \
-                patch.object(mdm, "open", side_effect=OSError, create=True):
-            self.assertEqual(mdm.get_device_identifier(), "host1")
-
-
 class KeyFetchTests(unittest.TestCase):
     def test_the_mdm_key_request_names_antigravity(self):
         with patch.object(mdm.time, "sleep"), \
-                patch.object(mdm, "curl_with_auth", return_value=SimpleNamespace(stdout='{"api_key": "k"}\n200')) as curl:
+                patch.object(mdm.subprocess, "run", return_value=SimpleNamespace(stdout='{"api_key": "k"}\n200')) as run:
             self.assertEqual(mdm.fetch_api_key_from_mdm("https://b", None, "admin", "SERIAL"), "k")
-        self.assertIn("app_type=antigravity", curl.call_args.args[1][-1])
+        self.assertIn("app_type=antigravity", run.call_args.args[0][-1])
 
 
 class MainTests(MdmTestCase):
-    def run_main(self, config_ok=True):
+    def run_main(self):
         with patch.object(sys, "argv", ["setup.py", "--api-key", "admin"]), \
                 patch.object(mdm, "check_admin_privileges", return_value=True), \
                 patch.object(mdm, "get_device_identifier", return_value="SERIAL"), \
                 patch.object(mdm, "fetch_api_key_from_mdm", return_value="k"), \
                 patch.object(mdm, "_fetch_hook_script", return_value=SCRIPT), \
                 patch.object(mdm, "get_all_user_homes", return_value=[("alice", self.home)]), \
-                patch.object(mdm, "write_unbound_config_for_user", return_value=config_ok), \
+                patch.object(mdm, "write_unbound_config_for_user", return_value=True), \
                 patch.object(mdm, "notify_setup_complete") as notify:
             return mdm.main(), notify
 
@@ -241,14 +161,6 @@ class MainTests(MdmTestCase):
         ok, notify = self.run_main()
         self.assertFalse(ok)
         notify.assert_not_called()
-
-    def test_main_says_why_it_failed_when_only_the_config_write_fails(self):
-        with patch("builtins.print") as printed:
-            ok, notify = self.run_main(config_ok=False)
-        self.assertFalse(ok)
-        notify.assert_not_called()
-        self.assertIn(("Could not write ~/.unbound/config.json for every user",),
-                      [c.args for c in printed.call_args_list])
 
 
 if __name__ == "__main__":

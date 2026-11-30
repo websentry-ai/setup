@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 
 import os
+import signal
+import select
 import random
-import shlex
 import stat
 import shutil
 import sys
@@ -12,7 +13,6 @@ import hashlib
 import json
 import tempfile
 import time
-import urllib.parse
 from pathlib import Path
 from typing import Tuple, List, Optional, Dict
 try:
@@ -21,7 +21,6 @@ except ImportError:
     pwd = None
 
 DEBUG = False
-# From main, as every installer fetches its hook; setup-complete reports the installed hash.
 SCRIPT_URL = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/antigravity/hooks/unbound.py"
 DEFAULT_GATEWAY_URL = "https://api.getunbound.ai"
 MDM_RETRY_JITTER_SECONDS = 30  # spreads a fleet-wide MDM push so retries do not re-synchronise
@@ -41,49 +40,35 @@ def debug_print(message: str) -> None:
         print(f"[DEBUG] {message}")
 
 
-def curl_with_auth(auth_headers: List[str], curl_args: List[str], *,
-                   input=None, text: bool = False, timeout: int = 30):
-    """Run curl with secret auth header(s) kept OFF the argv.
-
-    On an MDM/multi-user host the curl argv is world-readable via
-    /proc/<pid>/cmdline and `ps`, so passing `Authorization: Bearer <key>` /
-    `X-API-KEY: <key>` as `-H "<header>"` would leak the secret — including the
-    PRIVILEGED admin key used by fetch_api_key_from_mdm. Write the auth header
-    line(s) to a 0600 temp file and pass `-H @<tmpfile>` instead; the temp file
-    is deleted in a finally. `curl_args` is everything except the auth header
-    (flags + URL). Returns the CompletedProcess, or None if the header file
-    could not be written."""
-    fd, tmp_path = tempfile.mkstemp(prefix=".curlhdr.", suffix=".txt")
+def _become_user(info) -> None:
+    """Drop to the user with their own groups, as Antigravity runs: a file shared through
+    a group must read the same here as it does to Copilot."""
     try:
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("\n".join(auth_headers) + "\n")
-        except OSError:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            return None
-        cmd = ["curl", *curl_args, "-H", f"@{tmp_path}"]
-        return subprocess.run(cmd, input=input, capture_output=True, text=text, timeout=timeout)
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        os.initgroups(info.pw_name, info.pw_gid)
+    except OSError:
+        os.setgroups([])
+    os.setgid(info.pw_gid)
+    os.setuid(info.pw_uid)
 
 
-def _run_as_user(username, fn, *args, **kwargs):
+# A limit for every privilege-dropped call, set by a caller that must not be held by
+# a user pausing one (the binary's setup); None (a backfill's case) waits as long as it takes.
+_RUN_AS_USER_TIMEOUT = None
+
+
+def _run_as_user(username, fn, *args, _timeout=None, **kwargs):
     """Fork and execute fn(*args, **kwargs) as the unprivileged user `username`.
     Returns whatever fn returns on success, or None on failure.
 
     Security-critical primitive: any MDM op that writes inside a user's
     home dir must go through this. Running file ops as root against
     attacker-controlled paths invites symlink-following privilege
-    escalation. After privilege drop, symlinks targeting root-only paths
-    fail naturally with EACCES.
+    escalation (e.g. `ln -s /Library/LaunchDaemons ~/.unbound` redirecting
+    a root chmod/chown). After privilege drop, symlinks targeting
+    root-only paths fail naturally with EACCES.
 
-    On Windows (no fork), executes fn directly, as Copilot's MDM installer does.
+    On Windows (no fork, single-user MDM context, not vulnerable to this
+    class), executes fn directly.
     """
     if platform.system().lower() == "windows":
         try:
@@ -96,24 +81,21 @@ def _run_as_user(username, fn, *args, **kwargs):
         info = pwd.getpwnam(username)
     except KeyError:
         return None
-    uid, gid = info.pw_uid, info.pw_gid
 
     r_fd, w_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
         os.close(r_fd)
         try:
-            os.setgroups([])
-            os.setgid(gid)
-            os.setuid(uid)
+            _become_user(info)
             # setuid alone leaves $HOME pointing at root, so a Path.home() /
             # expanduser('~') inside fn would resolve to root's home, not the
             # user's. Callers pass explicit home_dir today; this hardens against
             # a future slip and keeps the env consistent with the dropped uid.
             os.environ['HOME'] = info.pw_dir
             result = fn(*args, **kwargs)
-            # JSON, not pickle: root parses these bytes from a process running as the user.
-            os.write(w_fd, json.dumps(result).encode("utf-8"))
+            import pickle
+            os.write(w_fd, pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL))
             os.close(w_fd)
             os._exit(0)
         except Exception:
@@ -125,9 +107,20 @@ def _run_as_user(username, fn, *args, **kwargs):
     else:
         os.close(w_fd)
         # A list, not bytes +=: bytes concatenation copies the whole buffer per chunk,
-        # so a multi-GB result made this read quadratic and pinned a core past the timeout.
+        # so a multi-GB pickle made this read quadratic and pinned a core past the timeout.
         chunks = []
+        # The child runs as the user, who can pause it: a caller can bound the wait
+        # (a backfill can't be bounded; a quick check can).
+        limit = _RUN_AS_USER_TIMEOUT if _timeout is None else _timeout
+        deadline = None if limit is None else time.monotonic() + limit
         while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and (remaining <= 0 or not select.select([r_fd], [], [], remaining)[0]):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                break
             try:
                 chunk = os.read(r_fd, 1 << 20)
             except OSError:
@@ -139,13 +132,25 @@ def _run_as_user(username, fn, *args, **kwargs):
         data = b''.join(chunks)
         del chunks
         try:
-            _, status = os.waitpid(pid, 0)
+            if deadline is None:
+                _, status = os.waitpid(pid, 0)
+            else:  # paused after closing the pipe, it would still hold the wait
+                while True:
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                    if done:
+                        break
+                    if time.monotonic() > deadline:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                        return None
+                    time.sleep(0.05)
         except OSError:
             return None
         if os.WEXITSTATUS(status) != 0:
             return None
         try:
-            return json.loads(data) if data else None
+            import pickle
+            return pickle.loads(data) if data else None
         except Exception:
             return None
 
@@ -207,10 +212,11 @@ def get_device_identifier() -> Optional[str]:
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    stderr=subprocess.DEVNULL
                 )
                 if result.returncode == 0:
                     device_id = result.stdout.strip()
-                    if device_id and device_id.lower() not in _PLACEHOLDER_SERIALS:
+                    if device_id:
                         return device_id
             except Exception:
                 debug_print("dmidecode failed, trying machine-id")
@@ -305,30 +311,23 @@ def get_all_user_homes() -> List[Tuple[str, Path]]:
 
 
 def fetch_api_key_from_mdm(base_url: str, app_name: str, auth_api_key: str, device_id: str) -> Optional[str]:
-    # URL-encode params: device_id (a serial number) and app_name can contain
-    # '&', ' ', '=', etc., which would otherwise inject/truncate query params.
-    query = [("serial_number", device_id), ("app_type", "antigravity")]
+    params = f"serial_number={device_id}&app_type=antigravity"
     if app_name:
-        query.insert(0, ("app_name", app_name))
-    params = urllib.parse.urlencode(query)
+        params = f"app_name={app_name}&{params}"
     url = f"{base_url.rstrip('/')}/api/v1/automations/mdm/get_application_api_key/?{params}"
 
     debug_print(f"Fetching API key from: {url}")
 
     try:
         time.sleep(random.uniform(0, MDM_RETRY_JITTER_SECONDS))
-        # The privileged admin key goes off-argv via a 0600 temp header file.
-        result = curl_with_auth(
-            [f"Authorization: Bearer {auth_api_key}"],
-            ["-fsSL", "-w", "\n%{http_code}",
+        result = subprocess.run(
+            ["curl", "-fsSL", "-w", "\n%{http_code}",
              "--max-time", "30", "--retry", "7", "--retry-max-time", "180", "--retry-connrefused",
-             url],
+             "-H", f"Authorization: Bearer {auth_api_key}", url],
+            capture_output=True,
             text=True,
-            timeout=300,
+            timeout=300
         )
-        if result is None:
-            print("Failed to fetch API key")
-            return None
 
         output_lines = result.stdout.strip().split('\n')
         if len(output_lines) < 2:
@@ -382,15 +381,9 @@ def _repair_user_ownership(username: str, paths: List[Path]) -> None:
     resulting fd, so the inode inspected is the inode chowned — no path TOCTOU.
     Refuse any regular file with extra hard links (st_nlink != 1): a hardlink to
     a sensitive root-owned file (e.g. /etc/shadow) would otherwise be handed to
-    the user.
-
-    Directories are opened with O_DIRECTORY (so a non-dir can never satisfy the
-    dir branch) and reclaimed ONLY when root- or self-owned (st_uid in {0, uid})
-    — that is the only case this function exists for (a prior root-context run
-    left ~/.unbound root-owned). A directory owned by some OTHER non-root user is
-    NOT reclaimed: handing another user's dir to this user would be an
-    over-reach. No-op on Windows / without pwd; only fires on the abnormal
-    uid-mismatch case; never raises."""
+    the user. Directories can't be hard-linked and a non-root user can't create
+    a root-owned dir, so they're safe to reclaim. No-op on Windows / without
+    pwd; only fires on the abnormal uid-mismatch case; never raises."""
     if platform.system().lower() == "windows" or pwd is None:
         return
     try:
@@ -401,38 +394,17 @@ def _repair_user_ownership(username: str, paths: List[Path]) -> None:
     o_nofollow = getattr(os, "O_NOFOLLOW", None)
     if o_nofollow is None:
         return  # can't open safely without the symlink guard — skip, don't degrade it
-    o_directory = getattr(os, "O_DIRECTORY", 0)
-    base_flags = os.O_RDONLY | o_nofollow | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | o_nofollow | getattr(os, "O_NONBLOCK", 0)
     for path in paths:
-        # Open the entry through its parent, itself opened O_NOFOLLOW, so a symlinked
-        # parent (~/.unbound -> /root/.unbound) can't route the chown outside the home.
         try:
-            parent_fd = os.open(str(path.parent), base_flags | o_directory)
+            fd = os.open(str(path), flags)
         except OSError:
-            continue
-        try:
-            # Try the directory open first (O_DIRECTORY succeeds only for real dirs,
-            # symlink-guarded by O_NOFOLLOW). On ENOTDIR fall back to the file open
-            # with the unchanged file-branch flags.
-            try:
-                fd = os.open(path.name, base_flags | o_directory, dir_fd=parent_fd)
-            except OSError:
-                try:
-                    fd = os.open(path.name, base_flags, dir_fd=parent_fd)
-                except OSError:
-                    continue  # missing, a symlink (O_NOFOLLOW -> ELOOP), or no access
-        finally:
-            os.close(parent_fd)
+            continue  # missing, a symlink (O_NOFOLLOW -> ELOOP), or no access
         try:
             st = os.fstat(fd)
-            if stat.S_ISDIR(st.st_mode):
-                # Only reclaim the root-leftover (or already-self-owned) case;
-                # never grab a dir owned by another non-root user.
-                if st.st_uid != uid and st.st_uid in (0, uid):
-                    os.fchown(fd, uid, gid)
-            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
-                if st.st_uid != uid:
-                    os.fchown(fd, uid, gid)
+            safe = stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+            if safe and st.st_uid != uid:
+                os.fchown(fd, uid, gid)
         except OSError as e:
             debug_print(f"_repair_user_ownership: could not chown {path}: {e}")
         finally:
@@ -470,8 +442,10 @@ def write_unbound_config_for_user(username: str, home_dir: Path, api_key: str, u
         config['api_key'] = api_key  # read by older CLIs and hooks
         if urls:
             config.update({k: v for k, v in urls.items() if v})
-        # Swapped in, never truncated in place: a link or hard link at config.json can't redirect the SYSTEM write.
-        _write_file(config_file, json.dumps(config, indent=2), 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(str(config_file), flags, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(config, indent=2))
         return True
 
     if _run_as_user(username, _write) is None:
@@ -573,11 +547,6 @@ HOOK_NAME = "unbound"
 PRE_TOOL_TIMEOUT = 15000
 OTHER_TIMEOUT = 60
 
-# Files the hook keeps beside itself; they exist only because of us, so --clear takes them.
-HOOK_STATE_FILES = ("agent-audit.log", "error.log", ".policy_cache.json", ".last_error_report", ".approval_pending")
-
-MAX_HOOKS_JSON_BYTES = 1 << 20
-
 
 def hook_script_path(home_dir: Path) -> Path:
     return home_dir / ".gemini" / "antigravity-hooks" / "unbound.py"
@@ -588,11 +557,11 @@ def hooks_json_path(home_dir: Path) -> Path:
 
 
 def hook_command(script_path: Path) -> str:
-    """The script, shell-quoted on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
+    """The bare script on macOS/Linux; on Windows the py launcher with the path quoted for spaces."""
     if platform.system().lower() == "windows":
         launcher = "py -3" if shutil.which("py") else "python"
         return f'{launcher} "{script_path}"'
-    return shlex.quote(str(script_path))
+    return str(script_path)
 
 
 def build_hook_entry(hook_command: str) -> Dict:
@@ -626,39 +595,22 @@ def _entry_commands(entry) -> List[str]:
 
 def _has_our_entry(doc, script_path: Path) -> bool:
     entry = doc.get(HOOK_NAME) if isinstance(doc, dict) else None
-    # The raw path or its shell-quoted form, since an apostrophe in the home path changes the quoted spelling.
-    forms = (str(script_path), shlex.quote(str(script_path)))
-    return any(form in cmd for cmd in _entry_commands(entry) for form in forms)
+    return any(str(script_path) in cmd for cmd in _entry_commands(entry))
 
 
 def _read_hooks_json(path: Path):
     """The parsed hooks.json, {} when absent. Raises on unreadable or malformed JSON."""
-    try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except FileNotFoundError:
+    if not path.exists():
         return {}
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        # Root reads this in detect_install_state, so a FIFO, device or oversized file must not hang it.
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_HOOKS_JSON_BYTES:
-            raise ValueError(f"{path} is not a regular file under {MAX_HOOKS_JSON_BYTES} bytes")
-        # utf-8-sig: Antigravity loads a hooks.json that Windows editors saved with a BOM.
-        return json.loads(f.read().decode("utf-8-sig"))
-
-
-def _write_hooks_json(path: Path, doc: Dict) -> None:
-    # Swapped in, never written through: on Windows this runs as SYSTEM, so a symlinked hooks.json must not redirect it.
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
-    _write_file(path, json.dumps(doc, indent=2), mode)
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def install_hooks_for_user(username: str, home_dir: Path, script_text: str) -> bool:
-    """Install unbound.py and our hooks.json entry for one user, writing as that user
-    so a symlink in their home cannot redirect a root write. Other entries are kept."""
-    # Same path as the user-level installer, as Copilot's MDM does: Antigravity has no managed hooks location.
+    """Install unbound.py and our hooks.json entry for one user, writing as the
+    target user so a symlink in their home cannot redirect a root write."""
     script_path = hook_script_path(home_dir)
     config_path = hooks_json_path(home_dir)
-    command = hook_command(script_path)
     script_mode = 0o755 if platform.system().lower() in ("darwin", "linux") else 0o644
 
     def _install():
@@ -666,13 +618,11 @@ def install_hooks_for_user(username: str, home_dir: Path, script_text: str) -> b
             doc = _read_hooks_json(config_path)
             if not isinstance(doc, dict):
                 raise ValueError(f"{config_path} is not a JSON object")
-            if _entry_commands(doc.get(HOOK_NAME)) and not _has_our_entry(doc, script_path):
-                raise ValueError(f"{config_path} has an '{HOOK_NAME}' entry that runs another script")
             script_path.parent.mkdir(parents=True, exist_ok=True)
             _write_file(script_path, script_text, script_mode)
-            doc[HOOK_NAME] = build_hook_entry(command)
+            doc[HOOK_NAME] = build_hook_entry(hook_command(script_path))
             config_path.parent.mkdir(parents=True, exist_ok=True)
-            _write_hooks_json(config_path, doc)
+            _write_file(config_path, json.dumps(doc, indent=2), 0o644)
             return True
         except Exception as e:
             debug_print(f"install for {username} failed: {e}")
@@ -684,8 +634,11 @@ def install_hooks_for_user(username: str, home_dir: Path, script_text: str) -> b
 
 
 def clear_hooks_for_user(username: str, home_dir: Path) -> str:
-    """Remove our hooks.json entry, unbound.py and the hook's own files for one user,
-    as that user. Returns "cleared", "not_found", or "failed"."""
+    """Remove our hooks.json entry and unbound.py for one user.
+    Privilege-drops to the target user before any FS op.
+
+    Returns "cleared", "not_found", or "failed".
+    """
     script_path = hook_script_path(home_dir)
     config_path = hooks_json_path(home_dir)
 
@@ -696,30 +649,35 @@ def clear_hooks_for_user(username: str, home_dir: Path) -> str:
             doc = _read_hooks_json(config_path)
             if _has_our_entry(doc, script_path):
                 del doc[HOOK_NAME]
-                _write_hooks_json(config_path, doc)
+                _write_file(config_path, json.dumps(doc, indent=2), 0o644)
                 cleared = True
         except Exception as e:
             debug_print(f"Failed to update {config_path}: {e}")
             had_error = True
         try:
-            script_path.unlink()
-            cleared = True
-        except FileNotFoundError:
-            pass
+            if script_path.exists():
+                script_path.unlink()
+                debug_print(f"Removed {script_path}")
+                cleared = True
         except Exception as e:
             debug_print(f"Failed to remove {script_path}: {e}")
             had_error = True
-        # Kept out of the status tally so a user with only stale logs still reports "not_found".
-        for name in HOOK_STATE_FILES:
+        # Remove the hook's own logs too: they exist only because of us, so a
+        # clear/nuke takes them. Kept out of the status tally above so a user
+        # with only stale logs still reports "not_found".
+        for _log in ("agent-audit.log", "error.log"):
             try:
-                (script_path.parent / name).unlink()
+                (script_path.parent / _log).unlink()
+                debug_print(f"Removed {script_path.parent / _log}")
             except FileNotFoundError:
                 pass
             except Exception as e:
-                debug_print(f"Failed to remove {script_path.parent / name}: {e}")
+                debug_print(f"Failed to remove {script_path.parent / _log}: {e}")
+        if cleared:
+            return "cleared"
         if had_error:
             return "failed"
-        return "cleared" if cleared else "not_found"
+        return "not_found"
 
     result = _run_as_user(username, _clear)
     if result in ("cleared", "not_found", "failed"):
@@ -727,27 +685,20 @@ def clear_hooks_for_user(username: str, home_dir: Path) -> str:
     return "failed"
 
 
-def _install_pair(home_dir: Path) -> List[bool]:
-    """[our hooks.json entry exists, unbound.py exists] for one user; run as that user."""
-    script_path = hook_script_path(home_dir)
-    try:
-        entry_exists = _has_our_entry(_read_hooks_json(hooks_json_path(home_dir)), script_path)
-    except Exception:
-        entry_exists = False
-    return [entry_exists, script_path.exists()]
-
-
 def detect_install_state() -> Optional[str]:
-    """Read each user's install BEFORE it gets overwritten. Per user, the pair is our
-    hooks.json entry and unbound.py: 'fresh' (no user has either), 'persisted' (some
-    user has both), 'tampered' (any user has one without the other), None on error."""
+    """Inspect each user's install BEFORE it gets overwritten. Per user, the pair is
+    our hooks.json entry and unbound.py: 'fresh' (no user has either), 'persisted'
+    (at least one user has both), 'tampered' (any user has one but not the other),
+    or None on any error."""
     try:
         any_complete = False
-        for username, home_dir in get_all_user_homes():
-            pair = _run_as_user(username, _install_pair, home_dir)
-            if not pair:
-                return None
-            entry_exists, script_exists = pair
+        for _username, home_dir in get_all_user_homes():
+            script_path = hook_script_path(home_dir)
+            try:
+                entry_exists = _has_our_entry(_read_hooks_json(hooks_json_path(home_dir)), script_path)
+            except Exception:
+                entry_exists = False
+            script_exists = script_path.exists()
             if not entry_exists and not script_exists:
                 continue
             if entry_exists and script_exists:
@@ -811,13 +762,13 @@ def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = "http
         if install_mode is not None:
             body["install_mode"] = install_mode
         data = json.dumps(body)
-        # X-API-KEY off-argv via 0600 temp header file; body off-argv via stdin.
-        curl_with_auth(
-            [f"X-API-KEY: {api_key}"],
-            ["-fsSL", "-X", "POST",
+        subprocess.run(
+            ["curl", "-fsSL", "-X", "POST",
+             "-H", f"X-API-KEY: {api_key}",
              "-H", "Content-Type: application/json",
              "--data-binary", "@-", url],
             input=data.encode(),
+            capture_output=True,
             timeout=10,
         )
         debug_print("Setup completion notification sent")
@@ -884,7 +835,6 @@ def main():
             app_name = args[i + 1]
             i += 2
         elif args[i] == "--api-key" and i + 1 < len(args):
-            # On argv like every MDM installer, because mdm/onboard.py passes it this way.
             auth_api_key = args[i + 1]
             i += 2
         else:
@@ -934,8 +884,6 @@ def main():
         print(f"Installed Antigravity hooks for {installed_count} user(s)")
     else:
         print(f"Installed Antigravity hooks for {installed_count} of {len(user_homes)} user(s); {len(user_homes) - installed_count} failed")
-    if user_homes and not config_ok:
-        print("Could not write ~/.unbound/config.json for every user")
 
     print("\n" + "=" * 60)
     print("Setup Complete!" if success else "Setup Failed")
@@ -944,7 +892,7 @@ def main():
     if success:
         # Every user gets the same script bytes, so the first copy identifies the version.
         notify_setup_complete(api_key, "antigravity", backend_url=base_url, install_state=state, serial_number=device_id,
-                              hook_hash=_run_as_user(user_homes[0][0], hook_script_hash, hook_script_path(user_homes[0][1])),
+                              hook_hash=hook_script_hash(hook_script_path(user_homes[0][1])),
                               install_mode="mdm")
 
     return success

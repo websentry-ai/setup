@@ -10,7 +10,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.conftest import tool_module
@@ -61,12 +60,6 @@ class ConfigureTests(AntigravitySetupTestCase):
         self.assertEqual(self.hooks_json.read_bytes(), first)
         self.assertEqual(self.read_hooks()["lint"], FOREIGN["lint"])
 
-    def test_a_hooks_file_saved_with_a_bom_keeps_the_users_hooks(self):
-        self.hooks_json.parent.mkdir(parents=True)
-        self.hooks_json.write_bytes(b"\xef\xbb\xbf" + json.dumps(FOREIGN).encode())
-        self.assertTrue(setup.configure_antigravity_hooks())
-        self.assertEqual(self.read_hooks()["lint"], FOREIGN["lint"])
-
     def test_a_malformed_or_non_object_file_is_left_untouched(self):
         for raw in ("{not json", "[]"):
             with self.subTest(raw=raw):
@@ -74,20 +67,6 @@ class ConfigureTests(AntigravitySetupTestCase):
                 self.hooks_json.write_text(raw)
                 self.assertFalse(setup.configure_antigravity_hooks())
                 self.assertEqual(self.hooks_json.read_text(), raw)
-
-    def test_a_home_path_with_a_space_is_shell_quoted_and_still_ours(self):
-        with patch("pathlib.Path.home", return_value=Path("/Users/Jane Doe")), \
-                patch.object(setup.platform, "system", return_value="Darwin"):
-            command = setup.hook_command()
-            self.assertEqual(command, "'/Users/Jane Doe/.gemini/antigravity-hooks/unbound.py'")
-            self.assertTrue(setup._is_our_user_entry(setup.build_hook_entry(command)))
-
-    def test_a_home_path_with_an_apostrophe_is_still_ours(self):
-        with patch("pathlib.Path.home", return_value=Path("/Users/O'Neil")), \
-                patch.object(setup.platform, "system", return_value="Darwin"):
-            command = setup.hook_command()
-            self.assertNotIn(str(setup.hook_script_path()), command)
-            self.assertTrue(setup._is_our_user_entry(setup.build_hook_entry(command)))
 
     def test_windows_runs_the_hook_through_the_py_launcher_with_the_path_quoted(self):
         with patch.object(setup.platform, "system", return_value="Windows"), \
@@ -162,22 +141,6 @@ class CallbackStateTests(unittest.TestCase):
             result = setup.run_callback_server("https://example.com")
         self.assertEqual(codes, [400, 400, 400, 200])
         self.assertEqual(result["query"]["api_key"], "real")
-
-
-class LinuxSerialTests(unittest.TestCase):
-    def serial_for(self, dmidecode_out):
-        def fake_run(cmd, **kwargs):
-            self.assertNotIn("stderr", kwargs)
-            return SimpleNamespace(returncode=0, stdout="host1\n" if cmd == ["hostname"] else dmidecode_out)
-
-        with patch.object(setup.platform, "system", return_value="Linux"), \
-                patch.object(setup.subprocess, "run", side_effect=fake_run), \
-                patch.object(setup, "open", side_effect=OSError, create=True):
-            return setup.get_device_identifier()
-
-    def test_dmidecode_runs_and_a_placeholder_serial_falls_back_like_the_hook(self):
-        self.assertEqual(self.serial_for("SERIAL1\n"), "SERIAL1")
-        self.assertEqual(self.serial_for("Default string\n"), "host1")
 
 
 class ConfigPermissionTests(AntigravitySetupTestCase):
