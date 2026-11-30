@@ -47,6 +47,7 @@ NATIVE_FILE_TOOLS = {name for name, family in ANTIGRAVITY_TOOL_FAMILY.items() if
 SKILL_TOOL_NAME = 'Skill'
 SKILL_SEARCH_DIRS = (('.agents', 'skills'), ('.agent', 'skills'),
                      ('.gemini', 'config', 'skills'))
+SKILL_INVOKE_RE = re.compile(r'(?:^|\s)/([A-Za-z0-9][A-Za-z0-9._:-]*)')
 _SKILL_BODY_SCAN_LIMIT = 400
 _SKILL_BODY_MATCH_CHARS = 400
 # Non-MCP tools we always evaluate. MCP tools are detected via is_mcp_tool.
@@ -7623,6 +7624,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         for log in post_tool_events if isinstance(log, dict))}
 
     read_skills = set()
+    command_outputs = _antigravity_command_outputs(event.get('transcript_path'))
     mcp_servers = read_antigravity_mcp_servers(event)
     for log_entry in post_tool_events:
         ev = log_entry.get('event', {}) if 'event' in log_entry else log_entry
@@ -7641,6 +7643,13 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 shaped.get('tool_name'), shaped.get('tool_input'), start, root_projects)
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch
+            if shaped.get('tool_name') == 'Bash' and not shaped.get('tool_response'):
+                command = (shaped.get('tool_input') or {}).get('command')
+                found = next((c for c in command_outputs if c['command'] == command), None)
+                if found:
+                    command_outputs.remove(found)
+                    shaped['tool_response'] = {k: v for k, v in (
+                        ('stdout', found['output']), ('exitCode', found['exit_code'])) if v not in (None, '')}
             if shaped.get('tool_name') == 'Bash' and isinstance(shaped.get('tool_input'), dict):
                 ran = _antigravity_call_ran(ev.get('tool_error'))
                 transfer = _transfer(shaped['tool_input'].get('command'), start, transfer_state, ran is True) \
@@ -7684,9 +7693,18 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         body_roots.append(cwd)
     matched = _skill_from_prompt_body(user_prompt, body_roots or cwd)
     if matched and _skill_path_key(matched[1]) not in seen_skills:
+        seen_skills.add(_skill_path_key(matched[1]))
         assistant_tool_uses.append(
             _skill_entry(matched[0], matched[1], session_id,
                          event.get('timestamp'), len(assistant_tool_uses)))
+    # The CLI sends the typed `/name` token itself; resolve it to a SKILL.md on disk.
+    for match in SKILL_INVOKE_RE.finditer(user_prompt or ''):
+        path = _resolve_skill_path(match.group(1), cwd)
+        if path and _skill_path_key(path) not in seen_skills:
+            seen_skills.add(_skill_path_key(path))
+            assistant_tool_uses.append(
+                _skill_entry(match.group(1), path, session_id,
+                             event.get('timestamp'), len(assistant_tool_uses)))
 
     if user_prompt:
         messages.append({'role': 'user', 'content': user_prompt})
@@ -8618,10 +8636,10 @@ def _attach_installed_skill_facts(metadata):
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 
 
-def _antigravity_transcript_reply(path) -> str:
-    """The assistant text of the latest turn, or '' when the transcript can't be read."""
+def _antigravity_transcript_steps(path) -> List[Dict]:
+    """The transcript's last steps as dicts, or [] when it can't be read."""
     if not isinstance(path, str) or not path:
-        return ''
+        return []
     try:
         with open(path, 'rb') as transcript_file:
             size = os.fstat(transcript_file.fileno()).st_size
@@ -8629,17 +8647,55 @@ def _antigravity_transcript_reply(path) -> str:
             transcript_file.seek(start)
             data = transcript_file.read(TRANSCRIPT_TAIL_BYTES)
     except OSError:
-        return ''
+        return []
     if start:
         data = data[data.find(b'\n') + 1:]
-    texts = []
+    steps = []
     for line in data.splitlines():
         try:
             step = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(step, dict):
-            continue
+        if isinstance(step, dict):
+            steps.append(step)
+    return steps
+
+
+_ANTIGRAVITY_EXIT_CODE = re.compile(r'Command exited with code (-?\d+)')
+
+
+def _antigravity_command_outputs(path) -> List[Dict]:
+    """The latest turn's run_command calls in order, with output and exit code read from the transcript.
+    PostToolUse carries no output; each tool call's result is the next step after its planner step."""
+    calls, pending = [], []
+    for step in _antigravity_transcript_steps(path):
+        kind = step.get('type')
+        if kind == 'USER_INPUT':
+            calls, pending = [], []
+        elif kind == 'PLANNER_RESPONSE':
+            pending = [c for c in (step.get('tool_calls') or []) if isinstance(c, dict)]
+        elif kind == 'GENERIC' and pending:
+            call = pending.pop(0)
+            args = call.get('args') if isinstance(call.get('args'), dict) else {}
+            content = step.get('content') if isinstance(step.get('content'), str) else ''
+            if call.get('name') != 'run_command':
+                continue
+            _, marker, output = content.partition('Command output:\n')
+            code = _ANTIGRAVITY_EXIT_CODE.search(content)
+            calls.append({
+                'command': args.get('CommandLine'),
+                # The PTY redraws a line after each \r, so keep only what a terminal would show.
+                'output': '\n'.join(line.rstrip('\r').rsplit('\r', 1)[-1]
+                                    for line in output.split('\n')).strip() if marker else '',
+                'exit_code': int(code.group(1)) if code else None,
+            })
+    return calls
+
+
+def _antigravity_transcript_reply(path) -> str:
+    """The assistant text of the latest turn, or '' when the transcript can't be read."""
+    texts = []
+    for step in _antigravity_transcript_steps(path):
         if step.get('type') == 'USER_INPUT':
             texts = []
         elif step.get('type') == 'PLANNER_RESPONSE':

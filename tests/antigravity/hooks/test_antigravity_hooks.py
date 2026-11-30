@@ -220,6 +220,39 @@ class TurnLogTests(HookRun):
                          ("Bash", "rm -rf build", "call_9"))
 
 
+    def test_a_commands_output_and_exit_code_come_from_the_transcript(self):
+        url = "https://github.com/websentry-ai/setup/pull/461"
+        transcript = self.root / "transcript_full.jsonl"
+        transcript.write_text("\n".join(json.dumps(s) for s in (
+            {"step_index": 0, "type": "USER_INPUT", "content": "open a PR"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "update_steps", "args": {}},
+                {"name": "run_command", "args": {"CommandLine": "gh pr create --head x"}}]},
+            {"step_index": 2, "type": "GENERIC", "content": "OK"},
+            {"step_index": 3, "type": "GENERIC", "content": "Created At: t\nCommand exited with code 0.\n\n"
+             "Command output:\n\r\r⣾\r\r\nCreating pull request\r\n\r⣾\r%s\r\n" % url},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "Opened the PR."},
+        )))
+        self.run_hook(payload("PostToolUse", error="", **tool_call(
+            "run_command", {"CommandLine": "gh pr create --head x"}, call_id="call_9")))
+        self.run_hook(payload("Stop", transcriptPath=str(transcript), lastUserInput="open a PR"))
+        [turn] = self.requests("/v1/hooks/antigravity")
+        [use] = turn["messages"][1]["tool_use"]
+        self.assertEqual(use["tool_response"]["exitCode"], 0)
+        self.assertEqual(use["tool_response"]["stdout"].splitlines()[-1], url)
+
+    def test_a_typed_slash_command_is_recorded_as_a_skill(self):
+        skill = self.home / ".agents" / "skills" / "unbound-probe" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: unbound-probe\n---\nReply with: unbound-probe ok\n")
+        transcript = self.root / "transcript_full.jsonl"
+        transcript.write_text(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "unbound-probe ok"}))
+        self.run_hook(payload("Stop", transcriptPath=str(transcript), lastUserInput="/unbound-probe hello"))
+        [turn] = self.requests("/v1/hooks/antigravity")
+        [use] = turn["messages"][1]["tool_use"]
+        self.assertEqual((use["tool_name"], use["skill_name"], use["skill_path"]),
+                         ("Skill", "unbound-probe", str(skill)))
+
     def test_a_text_only_turn_does_not_repeat_the_previous_turns_tools(self):
         transcript = self.root / "transcript_full.jsonl"
         transcript.write_text(json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": "Done."}))
