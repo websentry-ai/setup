@@ -26,11 +26,13 @@ VENDORED = [
     ("../copilot/hooks/unbound.py", "vendored/copilot/hooks"),
     ("../codex/hooks/unbound.py", "vendored/codex/hooks"),
     ("../augment/hooks/unbound.py", "vendored/augment/hooks"),
+    ("../antigravity/hooks/unbound.py", "vendored/antigravity/hooks"),
     ("../claude-code/hooks/mdm/setup.py", "vendored/claude-code/hooks/mdm"),
     ("../cursor/mdm/setup.py", "vendored/cursor/mdm"),
     ("../copilot/hooks/mdm/setup.py", "vendored/copilot/hooks/mdm"),
     ("../codex/hooks/mdm/setup.py", "vendored/codex/hooks/mdm"),
     ("../augment/hooks/mdm/setup.py", "vendored/augment/hooks/mdm"),
+    ("../antigravity/hooks/mdm/setup.py", "vendored/antigravity/hooks/mdm"),
 ]
 
 # Union of stdlib imports across the vendored modules (mac/linux relevant;

@@ -59,13 +59,14 @@ TOOL_USER_HOOKS_DIR = {
     "copilot": ".copilot/hooks",
     "codex": ".codex/hooks",
     "augment": ".augment/hooks",
+    "antigravity": ".gemini/antigravity-hooks",
 }
 STALE_HOOK_FILES = ("unbound.py", ".self_update_check", ".self_update.lock")
 # Tools whose adapter rewrites the user-level hook in place: copilot replaces
 # unbound.py after writing unbound.json, and codex's binary install IS
 # ~/.codex/hooks/unbound.py + its hooks.json entry. The sweep must not strip
 # either, or every setup run sees the hook missing and reports codex tampered.
-IN_PLACE_TOOLS = ("copilot", "codex")
+IN_PLACE_TOOLS = ("copilot", "codex", "antigravity")
 SELF_UPDATE_FILES = (".self_update_check", ".self_update.lock")
 
 # Remote-fetch artifacts under ~/.local/share/unbound/.

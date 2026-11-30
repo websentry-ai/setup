@@ -21,6 +21,7 @@ TOOL_PY = {
     "copilot": REPO / "copilot" / "hooks" / "unbound.py",
     "codex": REPO / "codex" / "hooks" / "unbound.py",
     "augment": REPO / "augment" / "hooks" / "unbound.py",
+    "antigravity": REPO / "antigravity" / "hooks" / "unbound.py",
 }
 
 
@@ -36,6 +37,7 @@ def _run(cmd, payload, home, extra_env=None, stdin_close=False):
     env.pop("UNBOUND_COPILOT_API_KEY", None)
     env.pop("UNBOUND_CODEX_API_KEY", None)
     env.pop("UNBOUND_AUGMENT_API_KEY", None)
+    env.pop("UNBOUND_ANTIGRAVITY_API_KEY", None)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(

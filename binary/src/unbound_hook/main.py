@@ -49,7 +49,7 @@ def _force_utf8_io() -> None:
 USAGE = """unbound-hook %s
 
 Usage:
-  unbound-hook hook <tool> [<event>]      tools: claude-code|cursor|copilot|codex|augment
+  unbound-hook hook <tool> [<event>]      tools: claude-code|cursor|copilot|codex|augment|antigravity
   unbound-hook mcp-diagnostic <tool>      internal: detached null-fp diagnostic (env-driven)
   unbound-hook sync-skills <tool>         internal: detached injected-skill reconcile
   unbound-hook refresh-claude-ai-connectors <tool> <session-id>

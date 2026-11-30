@@ -97,6 +97,7 @@ def test_the_tool_table_declares_backfill_only_where_a_store_exists():
     # No historical transcript store to walk.
     assert supports["Cursor"] is False
     assert supports["Augment"] is False
+    assert supports["Antigravity"] is False
 
 
 def test_skip_managed_settings_is_still_appended_only_where_declared():
