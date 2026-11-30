@@ -659,7 +659,7 @@ def test_the_limits_and_redaction_are_the_binarys(binary, name):
 
 
 # Antigravity has no unbound-hook binary install yet: its MDM script is the only one that forwards its log.
-@pytest.mark.parametrize("tool", sorted(set(MODULES) - {"antigravity"}))
+@pytest.mark.parametrize("tool", sorted(MODULES))
 def test_each_script_forwards_the_log_the_binary_does_for_its_tool(binary, tool):
     assert load_module(MODULES[tool]).HOOK_ERROR_LOG == binary._HOOK_ERROR_LOGS[tool]
 

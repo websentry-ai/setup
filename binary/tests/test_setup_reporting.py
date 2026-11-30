@@ -90,6 +90,17 @@ def test_setup_reports_its_start_first_and_its_end_last(env, backend):
     assert all(r["headers"]["X-API-KEY"] == "admin-key" for r in reports)
 
 
+def test_antigravity_counts_the_homes_it_configured(env, backend, monkeypatch):
+    """Antigravity's config writes are tallied like every other tool's: alone it counts its home configured,
+    and a failed write there counts the home skipped."""
+    _run(backend, "--tools", "antigravity")
+    assert _run_reports(backend)[-1]["body"]["user_homes"] == {"configured": 1, "skipped": 0}
+    backend.requests.clear()
+    monkeypatch.setattr(env["modules"]["antigravity"], "write_unbound_config_for_user", lambda *a, **k: False)
+    _run(backend)
+    assert _run_reports(backend)[-1]["body"]["user_homes"] == {"configured": 0, "skipped": 1}
+
+
 def test_a_run_without_managed_settings_reports_that_mode(env, backend):
     assert _run(backend, "--skip-managed-settings") == 0
     assert {r["body"]["install_mode"] for r in _run_reports(backend)} == {"binary-skip"}
@@ -525,7 +536,7 @@ def _as_user_like_the_real_one(env, monkeypatch):
         monkeypatch.setattr(m, "_run_as_user", run_as)
 
 
-@pytest.mark.parametrize("tool", ["claude-code", "cursor", "codex", "copilot", "augment"])
+@pytest.mark.parametrize("tool", ["claude-code", "cursor", "codex", "copilot", "augment", "antigravity"])
 def test_a_check_run_as_the_user_answers_through_each_tools_own_runner(tool, monkeypatch):
     """setup_cmd hands every tool's module to _as_user, claude-code's included (the error forwarding and
     Cursor's log keeping use it). Each module's real _run_as_user must take the bounded call and answer."""

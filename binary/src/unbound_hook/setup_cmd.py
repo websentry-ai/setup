@@ -286,6 +286,7 @@ _HOOK_ERROR_LOGS = {
     "codex": (".codex/hooks/error.log", "codex"),
     "copilot": (".copilot/hooks/error.log", "copilot"),
     "augment": (".augment/hooks/error.log", "augment_code"),
+    "antigravity": (".gemini/antigravity-hooks/error.log", "antigravity"),
 }
 # Beside each error.log: "<timestamp> <n>", the newest entry the gateway accepted and how many entries
 # stamped exactly then were sent (two can share a stamp, and a request can end between them).
@@ -1927,9 +1928,7 @@ def _setup_antigravity(opts):
         if home_dir is None:
             continue
         eligible += 1
-        config_ok = m.write_unbound_config_for_user(
-            username, home_dir, api_key,
-            urls={"base_url": base, "gateway_url": gateway, "frontend_url": opts["frontend_url"]}) and config_ok
+        config_ok = _write_user_config(m, opts, username, home_dir, api_key) and config_ok
         if _install_antigravity_hooks_for_user(m, username, home_dir):
             installed += 1
 
