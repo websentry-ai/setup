@@ -379,6 +379,7 @@ def test_a_multi_line_entry_goes_up_whole_cut_and_redacted(setup, gateway):
 def test_the_homes_keys_and_common_credential_shapes_are_redacted(setup, gateway):
     r = setup("augment")
     vendor_key = "sk-" + "fake-" + "0" * 16  # built at runtime so secret scanners skip this fixture
+    github_token, github_pat = "ghp" + "_" + "F" * 36, "github" + "_pat_" + "F" * 40  # fake, built the same way
     (r.home / ".unbound").mkdir()
     (r.home / ".unbound" / "config.json").write_text(json.dumps({"device_token": "token-key-2", "api_key": "api-key-1"}))
     _log(r.home, "augment", [
@@ -387,15 +388,20 @@ def test_the_homes_keys_and_common_credential_shapes_are_redacted(setup, gateway
         f"{_utc(2)}: vendor key {vendor_key} leaked",
         f"{_utc(3)}: GET https://api.example.com/v1?key=url-secret-7&page=2 failed",
         f'{_utc(4)}: config {{"password": "pw-secret-6", "token":"tok-secret-5"}}',
-        f"{_utc(5)}: retry said bearer tok_lower and gave up"], key=None)
+        f"{_utc(5)}: retry said bearer tok_lower and gave up",
+        f"{_utc(6)}: git push used {github_token} and {github_pat}",
+        f"{_utc(7)}: proxy sent Authorization: Basic dXNlcjpiYXNpYy1zZWNyZXQ= and got 407"], key=None)
     r()
     body = json.dumps(_forwarded(gateway)[0]["body"])
     for secret in ("token-key-2", "api-key-1", "hdr-secret-9", "env-secret-8", vendor_key,
-                   "url-secret-7", "pw-secret-6", "tok-secret-5", "tok_lower"):
+                   "url-secret-7", "pw-secret-6", "tok-secret-5", "tok_lower", github_token, github_pat,
+                   "dXNlcjpiYXNpYy1zZWNyZXQ="):
         assert secret not in body, secret
     messages = _messages(gateway)
     assert messages[3] == "GET https://api.example.com/v1?key=[REDACTED]&page=2 failed"
     assert messages[5] == "retry said Bearer [REDACTED] and gave up"
+    assert messages[6] == "git push used [REDACTED] and [REDACTED]"
+    assert messages[7] == "proxy sent Authorization: Basic [REDACTED] and got 407"
 
 
 def test_an_oversized_log_is_read_from_its_end(setup, gateway):
@@ -614,7 +620,7 @@ def test_a_cursor_log_in_a_home_without_a_key_survives_its_cleanup(setup, gatewa
 
 # --- The copies stay equal, and equal to the binary ---------------------------
 
-SHARED_FUNCTIONS = ("_log_time", "_entry_digest", "_refuse_links_on_the_way", "_refuse_if_redirected", "_read_user_file", "_read_user_file_tail", "_replace_user_file", "_forwarded_place",
+SHARED_FUNCTIONS = ("_log_time", "_entry_digest", "_refuse_links_on_the_way", "_refuse_if_redirected", "_read_user_file", "_read_user_file_tail", "_replace_user_file", "_replace_user_file_nt", "_forwarded_place",
                     "_unsent_hook_errors", "_save_forwarded", "_redact_hook_error", "_post_hook_json",
                     "_post_hook_errors", "_writable_dir", "_home_device_key", "_forward_home_errors",
                     "forward_hook_errors")

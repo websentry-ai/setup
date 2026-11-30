@@ -1461,10 +1461,10 @@ _HOOK_ERROR_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(
 _USER_FILE_MAX_BYTES = 4 * 1024 * 1024
 # A user's file: never followed if it is a link, never waited on if it is a FIFO, never text-mode on Windows.
 _USER_FILE_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-_BEARER = re.compile(r"(?i)\bBearer\s+\S+")
+_BEARER = re.compile(r"""(?i)\b(Bearer|(?:Proxy-)?Authorization\s*[:=]\s*"?Basic)\s+[^\s"',;]+""")
 _NAMED_SECRET = re.compile(r"""(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd))("?\s*[:=]\s*"?)([^\s"',;&}]+)""")
 _URL_SECRET = re.compile(r"(?i)([?&](?:key|token|api_key|access_token|sig|signature)=)[^&\s\"]+")
-_VENDOR_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{10,}")
+_VENDOR_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
 
 
 def _log_time(text):
@@ -1553,7 +1553,9 @@ def _read_user_file_tail(path: Path, max_bytes: int) -> bytes:
 
 def _replace_user_file(path: Path, data: bytes) -> None:
     """Write data (0600) beside path and rename it over: a link or FIFO there is replaced, not written
-    through, and a failed write leaves the old file in place."""
+    through, and a failed write leaves the old file in place. Windows goes through _replace_user_file_nt."""
+    if os.name == "nt":
+        return _replace_user_file_nt(path, data)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     _refuse_links_on_the_way(tmp)
     if os.path.lexists(tmp):
@@ -1570,6 +1572,78 @@ def _replace_user_file(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _replace_user_file_nt(path: Path, data: bytes) -> None:
+    """Windows, where SYSTEM writes a user's file itself: the folder is opened and checked first, the temporary
+    file is created new in it and checked, and the rename goes by handle into that same opened folder, so a
+    link or junction swapped in after a check can't move the write anywhere else. A failure deletes the
+    temporary file by its handle and leaves the old file in place."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    kernel32.GetLongPathNameW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    kernel32.GetLongPathNameW.restype = wintypes.DWORD
+    kernel32.SetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    invalid = wintypes.HANDLE(-1).value
+
+    def plain(name):
+        return "\\\\" + name[8:] if name.startswith("\\\\?\\UNC\\") else name[4:] if name.startswith("\\\\?\\") else name
+
+    def is_at(handle, asked):
+        final, long_asked = ctypes.create_unicode_buffer(32768), ctypes.create_unicode_buffer(32768)
+        got = kernel32.GetFinalPathNameByHandleW(handle, final, len(final), 0)
+        wanted = kernel32.GetLongPathNameW(asked, long_asked, len(long_asked))
+        return (0 < got < len(final) and 0 < wanted < len(long_asked)
+                and os.path.normcase(plain(final.value)) == os.path.normcase(plain(long_asked.value)))
+
+    class _Disposition(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    class _Rename(ctypes.Structure):
+        _fields_ = [("ReplaceIfExists", wintypes.DWORD), ("RootDirectory", wintypes.HANDLE),
+                    ("FileNameLength", wintypes.DWORD), ("FileName", ctypes.c_wchar * (len(path.name) + 1))]
+
+    folder = os.path.abspath(str(path.parent))
+    # FILE_TRAVERSE | FILE_ADD_FILE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, a link on the way followed so the check sees it.
+    folder_handle = kernel32.CreateFileW(folder, 0x20 | 0x2 | 0x80 | 0x100000, 0x7, None, 3, 0x02000000, None)
+    if folder_handle in (None, invalid):
+        raise ctypes.WinError(ctypes.get_last_error())
+    fd, renamed = None, False
+    try:
+        if not is_at(folder_handle, folder):
+            raise OSError(f"{path.parent} is reached through a link or junction")
+        tmp = os.path.join(folder, f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+        # GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES, CREATE_NEW, never opened through a link already there.
+        handle = kernel32.CreateFileW(tmp, 0x40000000 | 0x10000 | 0x80, 0x7, None, 1, 0x80 | 0x00200000, None)
+        if handle in (None, invalid):
+            raise ctypes.WinError(ctypes.get_last_error())
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        if not is_at(handle, tmp):
+            raise OSError(f"{tmp} is reached through a link or junction")
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        rename = _Rename(1, folder_handle, len(path.name) * 2, path.name)
+        if not kernel32.SetFileInformationByHandle(handle, 3, ctypes.byref(rename), ctypes.sizeof(rename)):
+            raise ctypes.WinError(ctypes.get_last_error())  # FileRenameInfo, relative to the folder opened above
+        renamed = True
+    finally:
+        if fd is not None:
+            if not renamed:
+                disposition = _Disposition(True)
+                kernel32.SetFileInformationByHandle(msvcrt.get_osfhandle(fd), 4, ctypes.byref(disposition),
+                                                    ctypes.sizeof(disposition))  # FileDispositionInfo
+            os.close(fd)
+        kernel32.CloseHandle(folder_handle)
 
 
 def _forwarded_place(log: Path):
@@ -1647,7 +1721,8 @@ def _redact_hook_error(message: str, secrets) -> str:
     for secret in secrets:
         if secret:
             message = message.replace(secret, "[REDACTED]")
-    message = _BEARER.sub("Bearer [REDACTED]", message)
+    message = _BEARER.sub(lambda found: ("Bearer" if found.group(1).lower() == "bearer" else found.group(1)) + " [REDACTED]",
+                          message)
     message = _NAMED_SECRET.sub(r"\1\2[REDACTED]", message)
     message = _URL_SECRET.sub(r"\1[REDACTED]", message)
     return _VENDOR_KEY.sub("[REDACTED]", message)

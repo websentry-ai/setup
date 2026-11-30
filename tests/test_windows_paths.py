@@ -233,6 +233,50 @@ def test_setup_never_reads_or_writes_a_users_file_through_a_junction(tool, tmp_p
 
 
 @windows_only
+@pytest.mark.parametrize("tool", sorted(MDM_SCRIPTS))
+def test_saving_the_place_stays_in_the_folder_checked_when_a_junction_is_swapped_in(tool, tmp_path, monkeypatch):
+    """SYSTEM saves the forwarded place: swapping the hooks folder for a junction after setup checked it,
+    while the file is being written, must not move the write into a folder only SYSTEM can write."""
+    import _winapi
+    m = tool_module(MDM_SCRIPTS[tool], "setup")
+    private = tmp_path / "private"
+    private.mkdir()
+    hooks = tmp_path / "home" / "hooks"
+    hooks.mkdir(parents=True)
+    real_write, swapped = os.write, []
+
+    def write(fd, data):
+        if not swapped:
+            try:
+                os.rename(hooks, tmp_path / "home" / "moved")
+                _winapi.CreateJunction(str(private), str(hooks))
+                swapped.append(True)
+            except OSError:  # Windows refused to move the folder, so nothing could be swapped in
+                swapped.append(False)
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", write)
+    try:
+        m._replace_user_file(hooks / ".error_log_forwarded", b"2026-01-01T00:00:00.000Z 1")
+    except OSError:
+        pass
+    monkeypatch.undo()
+    assert swapped, "the write must run between the checks and the rename"
+    assert list(private.iterdir()) == []
+
+
+@windows_only
+@pytest.mark.parametrize("tool", sorted(MDM_SCRIPTS))
+def test_saving_the_place_replaces_the_old_one_and_leaves_no_temporary_file(tool, tmp_path):
+    m = tool_module(MDM_SCRIPTS[tool], "setup")
+    state = tmp_path / ".error_log_forwarded"
+    state.write_bytes(b"old")
+    m._replace_user_file(state, b"new")
+    assert state.read_bytes() == b"new"
+    assert [p.name for p in tmp_path.iterdir()] == [".error_log_forwarded"]
+
+
+@windows_only
 def test_cursor_cleanup_keeps_only_the_log_and_its_place(tmp_path):
     m = tool_module("cursor/mdm", "setup")
     home = tmp_path / "home"

@@ -379,10 +379,10 @@ def _save_forwarded(log: Path, state: str) -> bool:
     return True
 
 
-_BEARER = re.compile(r"(?i)\bBearer\s+\S+")
+_BEARER = re.compile(r"""(?i)\b(Bearer|(?:Proxy-)?Authorization\s*[:=]\s*"?Basic)\s+[^\s"',;]+""")
 _NAMED_SECRET = re.compile(r"""(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd))("?\s*[:=]\s*"?)([^\s"',;&}]+)""")
 _URL_SECRET = re.compile(r"(?i)([?&](?:key|token|api_key|access_token|sig|signature)=)[^&\s\"]+")
-_VENDOR_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{10,}")
+_VENDOR_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
 
 
 def _redact_hook_error(message: str, secrets) -> str:
@@ -390,7 +390,8 @@ def _redact_hook_error(message: str, secrets) -> str:
     for secret in secrets:
         if secret:
             message = message.replace(secret, "[REDACTED]")
-    message = _BEARER.sub("Bearer [REDACTED]", message)
+    message = _BEARER.sub(lambda found: ("Bearer" if found.group(1).lower() == "bearer" else found.group(1)) + " [REDACTED]",
+                          message)
     message = _NAMED_SECRET.sub(r"\1\2[REDACTED]", message)
     message = _URL_SECRET.sub(r"\1[REDACTED]", message)
     return _VENDOR_KEY.sub("[REDACTED]", message)
