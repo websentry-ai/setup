@@ -241,6 +241,43 @@ class TurnLogTests(HookRun):
         self.assertEqual(use["tool_response"]["exitCode"], 0)
         self.assertEqual(use["tool_response"]["stdout"].splitlines()[-1], url)
 
+    def test_a_failed_command_and_its_rerun_each_get_their_own_transcript_result(self):
+        transcript = self.root / "transcript_full.jsonl"
+        transcript.write_text("\n".join(json.dumps(s) for s in (
+            {"step_index": 0, "type": "USER_INPUT", "content": "push"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "git push"}}]},
+            {"step_index": 2, "type": "GENERIC", "content": "Command exited with code 128.\n\nCommand output:\nfatal: offline"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "git push"}}]},
+            {"step_index": 4, "type": "GENERIC", "content": "Command exited with code 0.\n\nCommand output:\npushed"},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Pushed."},
+        )))
+        self.run_hook(payload("PostToolUse", error="<return-code>128</return-code>", **tool_call(
+            "run_command", {"CommandLine": "git push"}, call_id="call_1")))
+        self.run_hook(payload("PostToolUse", error="", **tool_call(
+            "run_command", {"CommandLine": "git push"}, call_id="call_2")))
+        self.run_hook(payload("Stop", transcriptPath=str(transcript), lastUserInput="push"))
+        [turn] = self.requests("/v1/hooks/antigravity")
+        failed, rerun = turn["messages"][1]["tool_use"]
+        self.assertEqual((failed["tool_response"]["stdout"], failed["tool_response"]["exitCode"]),
+                         ("fatal: offline", 128))
+        self.assertIn("128", failed["tool_response"]["stderr"])
+        self.assertEqual((rerun["tool_response"]["stdout"], rerun["tool_response"]["exitCode"]), ("pushed", 0))
+
+    def test_a_typed_slash_command_resolves_in_any_workspace_root(self):
+        other_root = self.root / "other"
+        skill = other_root / ".agents" / "skills" / "release-notes" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("Write the release notes.\n")
+        transcript = self.root / "transcript_full.jsonl"
+        transcript.write_text(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Done."}))
+        self.run_hook(payload("Stop", transcriptPath=str(transcript), lastUserInput="/release-notes",
+                              workspacePaths=["/work/repo", str(other_root)]))
+        [turn] = self.requests("/v1/hooks/antigravity")
+        [use] = turn["messages"][1]["tool_use"]
+        self.assertEqual((use["skill_name"], use["skill_path"]), ("release-notes", str(skill)))
+
     def test_a_typed_slash_command_is_recorded_as_a_skill(self):
         skill = self.home / ".agents" / "skills" / "unbound-probe" / "SKILL.md"
         skill.parent.mkdir(parents=True)

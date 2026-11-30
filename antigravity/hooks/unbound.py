@@ -7643,13 +7643,17 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 shaped.get('tool_name'), shaped.get('tool_input'), start, root_projects)
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch
-            if shaped.get('tool_name') == 'Bash' and not shaped.get('tool_response'):
+            if shaped.get('tool_name') == 'Bash':
                 command = (shaped.get('tool_input') or {}).get('command')
                 found = next((c for c in command_outputs if c['command'] == command), None)
                 if found:
+                    # Consumed even when the event has an error, so a later identical command gets its own result.
                     command_outputs.remove(found)
-                    shaped['tool_response'] = {k: v for k, v in (
-                        ('stdout', found['output']), ('exitCode', found['exit_code'])) if v not in (None, '')}
+                    response = shaped.get('tool_response') or {}
+                    for key, value in (('stdout', found['output']), ('exitCode', found['exit_code'])):
+                        if value not in (None, '') and key not in response:
+                            response[key] = value
+                    shaped['tool_response'] = response
             if shaped.get('tool_name') == 'Bash' and isinstance(shaped.get('tool_input'), dict):
                 ran = _antigravity_call_ran(ev.get('tool_error'))
                 transfer = _transfer(shaped['tool_input'].get('command'), start, transfer_state, ran is True) \
@@ -7697,9 +7701,11 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         assistant_tool_uses.append(
             _skill_entry(matched[0], matched[1], session_id,
                          event.get('timestamp'), len(assistant_tool_uses)))
-    # The CLI sends the typed `/name` token itself; resolve it to a SKILL.md on disk.
+    # The CLI sends the typed `/name` token itself; resolve it to a SKILL.md under any workspace root.
+    token_roots = body_roots + [str(r) for r in _antigravity_workspace_roots(event)]
     for match in SKILL_INVOKE_RE.finditer(user_prompt or ''):
-        path = _resolve_skill_path(match.group(1), cwd)
+        path = next(filter(None, (_resolve_skill_path(match.group(1), root)
+                                  for root in dict.fromkeys(token_roots or [cwd]))), None)
         if path and _skill_path_key(path) not in seen_skills:
             seen_skills.add(_skill_path_key(path))
             assistant_tool_uses.append(
