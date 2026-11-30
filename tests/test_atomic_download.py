@@ -20,6 +20,7 @@ INSTALLERS = [
     "augment/hooks/mdm/setup.py", "augment/hooks/setup.py",
     "copilot/hooks/mdm/setup.py", "copilot/hooks/setup.py",
     "cursor/mdm/setup.py", "cursor/setup.py",
+    "antigravity/hooks/setup.py",
 ]
 OLD = b"print('old, complete hook')\n"
 

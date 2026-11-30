@@ -18,6 +18,7 @@ HOOK_PATHS = [
     'codex/hooks/unbound.py',
     'copilot/hooks/unbound.py',
     'augment/hooks/unbound.py',
+    'antigravity/hooks/unbound.py',
     'cursor/unbound.py',
 ]
 HOOKS = [load_module(p) for p in HOOK_PATHS]
@@ -98,6 +99,11 @@ class WindowsRuleTests(ShellTestCase):
         Path(self.home, '.augment').mkdir()
         Path(self.home, '.augment', 'settings.json').write_text(json.dumps({'shellPath': 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'}))
         self.assert_shell('augment', 'launch-process', _shell('pwsh', 'agent_rule'), windows=True)
+
+    def test_antigravity_runs_windows_powershell_even_with_pwsh_and_the_users_shell_elsewhere(self):
+        self.add_pwsh()
+        self.assert_shell('antigravity', 'run_command', _shell('powershell', 'agent_rule'), windows=True)
+        self.assert_shell('antigravity', 'run_command', _shell('zsh', 'agent_rule'))
 
 
 class CodexTests(ShellTestCase):
@@ -299,6 +305,27 @@ class FailOpenTests(ShellTestCase):
 
     def test_an_agent_with_no_rule_names_nothing(self):
         self.assert_shell('windsurf', 'Bash', {})
+
+
+class DeviceOsTests(unittest.TestCase):
+    """Every hook names the device's OS the way the gateway reads it, and never raises."""
+
+    def test_the_three_desktop_systems(self):
+        for hook in HOOKS:
+            for system, expected in (('Darwin', 'macos'), ('Linux', 'linux'), ('Windows', 'windows')):
+                with patch.object(hook.platform, 'system', return_value=system):
+                    self.assertEqual(hook.device_os(), expected, (hook.__name__, system))
+
+    def test_nothing_for_any_other_system(self):
+        for hook in HOOKS:
+            for system in ('FreeBSD', 'Java', '', 'darwin'):
+                with patch.object(hook.platform, 'system', return_value=system):
+                    self.assertIsNone(hook.device_os(), (hook.__name__, system))
+
+    def test_a_failing_probe_is_none(self):
+        for hook in HOOKS:
+            with patch.object(hook.platform, 'system', side_effect=OSError('no uname')):
+                self.assertIsNone(hook.device_os(), hook.__name__)
 
 
 if __name__ == '__main__':

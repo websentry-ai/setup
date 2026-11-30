@@ -38,7 +38,8 @@ jobs:
         run: python -m pytest -q
 
   # Hooks also run on Windows laptops. The full suite assumes POSIX shells, so
-  # this job runs the suites that cover repo and branch capture on Windows paths.
+  # this job runs the suites that cover repo and branch capture on Windows paths,
+  # plus the Windows MDM installer's argument handling.
   test-windows:
     runs-on: windows-latest
 
@@ -55,5 +56,5 @@ jobs:
       - name: Quiet the git default-branch hint
         run: git config --global init.defaultBranch main
 
-      - name: Run the Windows path suites
-        run: python -m pytest -q tests/test_git_branch.py tests/test_windows_paths.py
+      - name: Run the Windows suites
+        run: python -m pytest -q tests/test_git_branch.py tests/test_windows_paths.py tests/test_mdm_onboard_ps1_binding.py

@@ -460,7 +460,7 @@ class TestCollectorShapeMatchesEveryUnpacker:
 
 def test_every_hook_is_in_the_inventory():
     """A glob that silently matched nothing would make the check below vacuous."""
-    assert len(HOOKS) == 5, HOOKS
+    assert len(HOOKS) == 6, HOOKS
 
 
 @pytest.mark.parametrize("relpath", HOOKS)
@@ -491,10 +491,10 @@ def _notify_body(relpath, **kwargs):
     return captured["body"]
 
 
-def test_the_hook_notifier_inventory_is_the_five_tools_twice():
-    """Five tools, each with a user-level and an MDM installer. A drop here means
+def test_the_hook_notifier_inventory_is_every_hook_installer():
+    """Six tools, each with a user-level and an MDM installer. A drop here means
     a tool silently stopped reporting its hook version."""
-    assert len(HOOK_NOTIFIERS) == 10, HOOK_NOTIFIERS
+    assert len(HOOK_NOTIFIERS) == 12, HOOK_NOTIFIERS
 
 
 @pytest.mark.parametrize("relpath", NOTIFIERS)
