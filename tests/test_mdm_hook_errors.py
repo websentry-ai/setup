@@ -22,9 +22,9 @@ from tests.test_mdm_setup_status import MODULES, Run
 
 ERROR_LOGS = {"claude-code": ".claude/hooks/error.log", "cursor": ".cursor/hooks/error.log",
               "codex": ".codex/hooks/error.log", "copilot": ".copilot/hooks/error.log",
-              "augment": ".augment/hooks/error.log"}
+              "augment": ".augment/hooks/error.log", "antigravity": ".gemini/antigravity-hooks/error.log"}
 HOOK_SOURCES = {"claude-code": "claude-code", "cursor": "cursor", "codex": "codex", "copilot": "copilot",
-                "augment": "augment_code"}
+                "augment": "augment_code", "antigravity": "antigravity"}
 STATE = ".error_log_forwarded"
 OK = {"status": "ok", "success": True, "accepted": 1}
 REFUSED = {"success": False, "reason": "invalid_key"}
@@ -612,7 +612,7 @@ def test_a_cursor_log_in_a_home_without_a_key_survives_its_cleanup(setup, gatewa
     assert log.exists()
 
 
-# --- The five copies stay equal, and equal to the binary ---------------------------
+# --- The copies stay equal, and equal to the binary ---------------------------
 
 SHARED_FUNCTIONS = ("_log_time", "_entry_digest", "_refuse_links_on_the_way", "_refuse_if_redirected", "_read_user_file", "_read_user_file_tail", "_replace_user_file", "_forwarded_place",
                     "_unsent_hook_errors", "_save_forwarded", "_redact_hook_error", "_post_hook_json",
@@ -642,7 +642,7 @@ def _value(module, name):
 
 
 @pytest.mark.parametrize("name", SHARED_FUNCTIONS + SHARED_DATA)
-def test_the_five_copies_are_identical(name):
+def test_every_copy_is_identical(name):
     first = _value(load_module(MODULES["claude-code"]), name)
     assert all(_value(load_module(MODULES[tool]), name) == first for tool in MODULES), name
 
@@ -652,9 +652,17 @@ def test_the_limits_and_redaction_are_the_binarys(binary, name):
     assert _value(load_module(MODULES["claude-code"]), name) == _value(binary, name)
 
 
-@pytest.mark.parametrize("tool", sorted(MODULES))
+# Antigravity has no unbound-hook binary install yet: its MDM script is the only one that forwards its log.
+@pytest.mark.parametrize("tool", sorted(set(MODULES) - {"antigravity"}))
 def test_each_script_forwards_the_log_the_binary_does_for_its_tool(binary, tool):
     assert load_module(MODULES[tool]).HOOK_ERROR_LOG == binary._HOOK_ERROR_LOGS[tool]
+
+
+def test_antigravity_forwards_the_log_its_hook_writes():
+    hook = load_module("antigravity/hooks/unbound.py")
+    log, source = load_module(MODULES["antigravity"]).HOOK_ERROR_LOG
+    assert hook.ERROR_LOG == __import__("pathlib").Path.home() / log
+    assert source == "antigravity"
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX")

@@ -156,11 +156,14 @@ class MainTests(MdmTestCase):
         self.assertEqual(notify.call_args.kwargs["install_state"], "fresh")
         self.assertEqual(notify.call_args.kwargs["hook_hash"], hashlib.sha256(SCRIPT.encode()).hexdigest())
 
-    def test_main_fails_and_does_not_report_when_a_user_fails(self):
+    def test_main_fails_and_reports_deferred_when_a_user_fails(self):
+        """WEB-6392: every run reports, so a failed install says why instead of going quiet."""
         self.write_hooks([])
         ok, notify = self.run_main()
         self.assertFalse(ok)
-        notify.assert_not_called()
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.kwargs["status"], "deferred")
+        self.assertIn("0 of 1 user(s)", notify.call_args.kwargs["reason"])
 
 
 if __name__ == "__main__":

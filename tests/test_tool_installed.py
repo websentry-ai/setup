@@ -2,7 +2,7 @@
 
 Every tool's MDM script is fetched and run on its own, so each carries the same check with its own
 footprints; the unbound-hook binary calls the same function. These tests pin the footprints per OS, the
-shared CLI folders, and that the five copies stay identical."""
+shared CLI folders, and that the copies stay identical."""
 
 import inspect
 from pathlib import Path
@@ -17,9 +17,10 @@ MODULES = {
     "codex": "codex/hooks/mdm/setup.py",
     "copilot": "copilot/hooks/mdm/setup.py",
     "augment": "augment/hooks/mdm/setup.py",
+    "antigravity": "antigravity/hooks/mdm/setup.py",
 }
 NAMES = {"claude-code": "Claude Code", "cursor": "Cursor", "codex": "Codex", "copilot": "GitHub Copilot",
-         "augment": "Augment"}
+         "augment": "Augment", "antigravity": "Antigravity"}
 
 
 def _mod(tool):
@@ -90,6 +91,17 @@ FOOTPRINTS = [
     ("augment", "linux", "machine", "usr/bin/auggie"),
     ("augment", "windows", "home", ".cursor/extensions/augment.vscode-augment-0.512.0"),
     ("augment", "windows", "home", "AppData/Roaming/npm/auggie.ps1"),
+    ("antigravity", "darwin", "machine", "Applications/Antigravity.app"),
+    ("antigravity", "darwin", "home", "Applications/Antigravity.app"),
+    ("antigravity", "linux", "machine", "usr/share/antigravity"),
+    ("antigravity", "linux", "machine", "opt/Antigravity"),
+    ("antigravity", "linux", "machine", "usr/bin/antigravity"),
+    ("antigravity", "windows", "home", "AppData/Local/Programs/Antigravity"),
+    ("antigravity", "windows", "machine", "Program Files/Antigravity"),
+    # Its own data folder, on every OS: what the app writes on first run, beside our hooks folder.
+    ("antigravity", "darwin", "home", ".gemini/antigravity"),
+    ("antigravity", "linux", "home", ".gemini/antigravity"),
+    ("antigravity", "windows", "home", ".gemini/antigravity"),
 ]
 
 
@@ -124,6 +136,14 @@ def test_every_tool_finds_its_cli_in_the_shared_folders(box, system, where, fold
 def test_a_tool_is_not_found_by_another_tools_footprint(box):
     _plant(box[0], "Applications/Cursor.app")
     assert _installed("copilot", "darwin", box) is False
+
+
+def test_our_own_antigravity_hook_and_gemini_cli_do_not_count_as_antigravity(box):
+    """Setup writes ~/.gemini/antigravity-hooks and ~/.gemini/config itself, and the Gemini CLI uses ~/.gemini."""
+    _, home = box
+    for relpath in (".gemini/antigravity-hooks/unbound.py", ".gemini/config/hooks.json", ".gemini/settings.json"):
+        _plant(home, relpath)
+    assert _installed("antigravity", "darwin", box) is False
 
 
 @pytest.mark.parametrize("prefix", ["~/.npm-packages", "$HOME/.npm-packages", "${HOME}/.npm-packages"])
@@ -163,7 +183,7 @@ SHARED_DATA = ("_UNIX_HOME_CLI_DIRS", "_CLI_DIRS", "_CLI_SUFFIXES")
 
 
 @pytest.mark.parametrize("name", SHARED_FUNCTIONS + SHARED_DATA)
-def test_the_five_copies_are_identical(name):
+def test_every_copy_is_identical(name):
     def value(tool):
         obj = getattr(_mod(tool), name)
         return inspect.getsource(obj) if callable(obj) else obj

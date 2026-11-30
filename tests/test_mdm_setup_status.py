@@ -17,9 +17,10 @@ MODULES = {
     "codex": "codex/hooks/mdm/setup.py",
     "copilot": "copilot/hooks/mdm/setup.py",
     "augment": "augment/hooks/mdm/setup.py",
+    "antigravity": "antigravity/hooks/mdm/setup.py",
 }
 TOOL_TYPES = {"claude-code": "claude-code", "cursor": "cursor", "codex": "codex", "copilot": "copilot",
-              "augment": "augment_code"}
+              "augment": "augment_code", "antigravity": "antigravity"}
 
 
 class Run:
@@ -40,7 +41,6 @@ class Run:
         self.stub("fetch_api_key_from_mdm", "device-key")
         self.stub("get_all_user_homes", [("u", self.home)])
         self.stub("write_unbound_config_for_user", True)
-        self.stub("remove_legacy_key_env", None)
         self.stub("detect_install_state", "fresh")
         self.stub("hook_script_hash", "h" * 64)
         monkeypatch.setattr(m, "notify_setup_complete", lambda key, tool_type, **k: self.reports.append(
@@ -49,7 +49,7 @@ class Run:
         for name in ("set_env_var_system_wide",):
             if hasattr(m, name):
                 self.stub(name, (True, False))
-        for name in ("remove_env_var_from_user", "remove_gateway_artifacts_for_user", "remove_user_level_hooks",
+        for name in ("remove_legacy_key_env", "remove_env_var_from_user", "remove_gateway_artifacts_for_user", "remove_user_level_hooks",
                      "remove_user_level_hooks_for_user", "_freeze_ownership_evidence", "clear_otel_export_for_user",
                      "enable_codex_hooks_feature_for_user", "restart_cursor", "run_visual_studio_sweep"):
             if hasattr(m, name):
@@ -91,6 +91,10 @@ class Run:
         self.writer("setup_managed_hooks")
         self.stub("verify_managed_hooks_installed", True)
 
+    def _antigravity(self):
+        self.stub("_fetch_hook_script", "# hook")
+        self.writer("install_hooks_for_user")
+
     def __call__(self):
         return self.m.main()
 
@@ -111,6 +115,7 @@ WRITTEN_TO = {
     "codex": lambda r: str(r.managed / "hooks.json"),
     "copilot": lambda r: "~/.copilot/hooks/unbound.json",
     "augment": lambda r: str(r.managed / "settings.json"),
+    "antigravity": lambda r: "~/.gemini/config/hooks.json",
 }
 
 
@@ -152,6 +157,9 @@ DEFERRED = [
     ("augment", "set_env_var_system_wide", (False, False), "Failed to set UNBOUND_BACKEND_URL"),
     ("augment", "setup_managed_hooks", False, "Failed to configure managed hooks"),
     ("augment", "write_unbound_config_for_user", False, "Could not write ~/.unbound/config.json for every user"),
+    ("antigravity", "_fetch_hook_script", None, "Failed to download unbound.py"),
+    ("antigravity", "get_all_user_homes", [], "No user home directories found"),
+    ("antigravity", "write_unbound_config_for_user", False, "Could not write ~/.unbound/config.json for every user"),
 ]
 
 
@@ -206,6 +214,28 @@ def test_copilot_with_some_installs_failed_reports_how_many(run):
     assert r() is False
     assert (r.report["status"], r.report["reason"]) == ("deferred", "Installed Copilot hooks for 1 of 2 user(s) — 1 failed")
     # As in the binary, the tamper state rides only on a run where every install failed.
+    assert "install_state" not in r.report
+
+
+def test_antigravity_with_every_install_failed_sends_one_deferred_report_with_the_tamper(run):
+    r = run("antigravity")
+    r.stub("detect_install_state", "tampered")
+    r.writer("install_hooks_for_user", False)
+    assert r() is False
+    report = r.report
+    assert (report["status"], report["reason"], report["install_state"]) == (
+        "deferred", "Installed Antigravity hooks for 0 of 1 user(s); 1 failed", "tampered")
+
+
+def test_antigravity_with_some_installs_failed_reports_how_many(run):
+    r = run("antigravity")
+    other = r.home.parent / "other"
+    other.mkdir()
+    r.stub("get_all_user_homes", [("u", r.home), ("v", other)])
+    answers = iter([True, False])
+    r.mp.setattr(r.m, "install_hooks_for_user", lambda *a, **k: next(answers))
+    assert r() is False
+    assert (r.report["status"], r.report["reason"]) == ("deferred", "Installed Antigravity hooks for 1 of 2 user(s); 1 failed")
     assert "install_state" not in r.report
 
 

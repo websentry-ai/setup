@@ -197,6 +197,7 @@ MDM_SCRIPTS = {
     "codex": "codex/hooks/mdm",
     "copilot": "copilot/hooks/mdm",
     "augment": "augment/hooks/mdm",
+    "antigravity": "antigravity/hooks/mdm",
 }
 
 
