@@ -1315,7 +1315,7 @@ def test_every_vendored_function_setup_cmd_calls_actually_exists():
 
     tree = ast.parse(source)
     modules = {}
-    for tool in ("claude-code", "codex", "copilot", "cursor", "augment"):
+    for tool in ("claude-code", "codex", "copilot", "cursor", "augment", "antigravity"):
         try:
             modules[tool] = load_mdm_setup_module(tool)
         except Exception:
@@ -1932,6 +1932,6 @@ def test_clear_command_removes_the_shared_token(env, monkeypatch):
     for m in env["modules"].values():
         monkeypatch.setattr(m, "device_token_in_use", lambda home_dir: True, raising=False)
         monkeypatch.setattr(m, "remove_env_var_from_user",
-                            lambda u, h, name: removed.append(name) or "cleared")
+                            lambda u, h, name: removed.append(name) or "cleared", raising=False)
     assert clear_cmd.run([]) == 0
     assert "UNBOUND_DEVICE_TOKEN" in removed

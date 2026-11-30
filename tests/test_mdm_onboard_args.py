@@ -137,6 +137,7 @@ def test_backfill_steps_get_the_longer_timeout_only_with_backfill(monkeypatch):
     with_backfill = _step_timeouts(monkeypatch, ["--api-key", "K", "--backfill"])
     assert with_backfill == {
         "claude-code": 720, "cursor": 600, "codex": 720, "github-copilot": 720, "augment": 600,
+        "antigravity": 600,
     }
     without = _step_timeouts(monkeypatch, ["--api-key", "K"])
     assert set(without.values()) == {600}
