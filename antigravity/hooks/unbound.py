@@ -1184,6 +1184,7 @@ _CLAUDE_BUILTIN_NAMES = {
     'claude-design': 'claude-design',
     'ccd-session': 'ccd-session',
     'ccd-session-mgmt': 'ccd-session-mgmt',
+    'ccd-turn': 'ccd-turn',
     'ide': 'ide',
 }
 

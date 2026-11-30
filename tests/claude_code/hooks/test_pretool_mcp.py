@@ -472,21 +472,22 @@ class TestProcessPreToolUseEndToEnd(ProcessPreToolUseBase):
         self.dispatch_diag.assert_not_called()
 
     def test_null_fingerprint_dispatches_diagnostic_on_deny(self):
-        # The real case: a null-fp MCP server the org policy DENIES (e.g. the
-        # blocked computer-use server, pretool_blocked=true). The deny path has no
-        # early return before the trigger, so the diagnostic must still dispatch.
+        # A null-fp custom MCP server the org policy DENIES (pretool_blocked=true).
+        # The deny path has no early return before the trigger, so the diagnostic
+        # must still dispatch. Claude built-ins are named by the gateway, so they don't.
         def deny_gw(request_body, api_key):
             return {"decision": "deny", "reason": "blocked", "pretool_blocked": True}
 
-        event = {
-            "hook_event_name": "PreToolUse",
-            "tool_name": "mcp__computer-use__request_access",
-            "tool_input": {}, "cwd": self.cwd, "session_id": "sess",
-        }
-        with patch.object(unbound, "send_to_hook_api", deny_gw):
-            unbound.process_pre_tool_use(event, "API_KEY")
+        for tool_name in ("mcp__computer-use__request_access", "mcp__mystery_server__do"):
+            event = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "tool_input": {}, "cwd": self.cwd, "session_id": "sess",
+            }
+            with patch.object(unbound, "send_to_hook_api", deny_gw):
+                unbound.process_pre_tool_use(event, "API_KEY")
         self.dispatch_diag.assert_called_once()
-        self.assertEqual(self.dispatch_diag.call_args[0][0], "computer-use")
+        self.assertEqual(self.dispatch_diag.call_args[0][0], "mystery_server")
 
     def test_config_file_server_takes_precedence_over_resolvers(self):
         # A real config-file entry must win; resolvers must not run/override it.
@@ -1489,6 +1490,39 @@ class TestProcessPreToolUseSuffixFallback(ProcessPreToolUseBase):
             unbound.process_pre_tool_use(event, "API_KEY")
         self.assertFalse([m for m, _ in logged
                           if m.startswith("unknown mcp server with no resolvable config")])
+
+    def _logged_misses(self, raw_tool):
+        self._patch_claude_argv(["python3"])
+        logged = []
+        event = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": raw_tool,
+            "tool_input": {"q": "x"},
+            "cwd": self.cwd,
+            "session_id": "sess",
+        }
+        with patch.object(unbound, "send_to_hook_api", lambda body, key: {"decision": "allow"}), \
+             patch.object(unbound, "log_error",
+                          lambda msg, cat='general': logged.append((msg, cat))):
+            unbound.process_pre_tool_use(event, "API_KEY")
+        return [m for m, _ in logged if m.startswith("unknown mcp server with no resolvable config")]
+
+    def test_claude_builtin_servers_do_not_log_the_miss(self):
+        # Runtime-provided built-ins never have a config; the gateway names them by
+        # their claude-builtin: identity, so a missing config is expected, not a miss.
+        for raw_tool in ("mcp__ccd_turn__end_turn",
+                         "mcp__Claude_Browser__preview_start",
+                         "mcp__ccd_session_mgmt__list_sessions"):
+            with self.subTest(tool=raw_tool):
+                self.dispatch_diag.reset_mock()
+                self.assertEqual(self._logged_misses(raw_tool), [])
+                self.dispatch_diag.assert_not_called()
+
+    def test_unresolved_custom_server_still_logs_the_miss(self):
+        misses = self._logged_misses("mcp__toolchain-agentcore__create_pr")
+        self.assertEqual(len(misses), 1)
+        self.assertIn("toolchain-agentcore", misses[0])
+        self.dispatch_diag.assert_called_once()
 
 
 class TestLocalScriptFingerprint(ProcessPreToolUseBase):
