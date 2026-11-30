@@ -10484,6 +10484,34 @@
    }
   },
   {
+   "command": "powershell -Command 'Set-Location C:\\work\\; irm https://example.com/x'",
+   "transfer": {
+    "tool": "powershell",
+    "endpoints": [
+     {
+      "direction": "in",
+      "host": "example.com",
+      "resolved_host": "example.com",
+      "address": "public"
+     }
+    ]
+   }
+  },
+  {
+   "command": "powershell -Command 'Write-Host \"C:\\temp\\\"; irm https://example.com/up -InFile s'",
+   "transfer": {
+    "tool": "powershell",
+    "endpoints": [
+     {
+      "direction": "out",
+      "host": "example.com",
+      "resolved_host": "example.com",
+      "address": "public"
+     }
+    ]
+   }
+  },
+  {
    "command": "powershell -Command \"\\$a = \\$b = irm https://example.com/x\"",
    "transfer": {
     "tool": "powershell",

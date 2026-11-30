@@ -3877,7 +3877,7 @@ function shellString(name, args) {
   }
   return void 0;
 }
-var PS_ASSIGNMENT = /[ \t]*(?:\[[\w.,[\] ]*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)([ \t\r\n]*\{)?/y;
+var PS_ASSIGNMENT = /[ \t]*(?:\[(?:[\w., ]|\[[\w., ]*\])*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)([ \t\r\n]*\{)?/y;
 var PS_JUMP = /[ \t]*(?:exit|return|throw|break|continue)(?![\w-])/iy;
 var PS_VARIABLE = /\$(\{[^}]*\}|[\w:?]+)/g;
 var PS_SET = /[ \t]*=(?!=)/y;
@@ -3940,6 +3940,11 @@ function powershellText(command2) {
       const escaped = text.startsWith("`\r\n", i) ? "\n" : next;
       out += escaped !== "" && (quote === void 0 || '"$`\\'.includes(escaped)) ? "\\" + escaped : escaped;
       i += escaped === next ? 2 : 3;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      out += "\\\\";
+      i++;
       continue;
     }
     if (quote === void 0 && ch === "{" && !long && psRemote(text, at, i)) {

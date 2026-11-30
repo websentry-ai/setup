@@ -2398,7 +2398,7 @@ function shellString(name: string, args: string[]): string | undefined {
 
 /** A PowerShell statement's leading `$name =`, `[type]$scope:name +=` or `$a.b[0] =`, which assigns what follows it, and
  *  the { of a script block it assigns. */
-const PS_ASSIGNMENT = /[ \t]*(?:\[[\w.,[\] ]*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)([ \t\r\n]*\{)?/y;
+const PS_ASSIGNMENT = /[ \t]*(?:\[(?:[\w., ]|\[[\w., ]*\])*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)([ \t\r\n]*\{)?/y;
 /** A statement's leading exit, return, throw, break or continue, in any case. */
 const PS_JUMP = /[ \t]*(?:exit|return|throw|break|continue)(?![\w-])/iy;
 /** A PowerShell variable as written: $name, $scope:name or ${name}. */
@@ -2476,6 +2476,11 @@ function powershellText(command: string): string {
       const escaped = text.startsWith("`\r\n", i) ? "\n" : next;
       out += escaped !== "" && (quote === undefined || '"$`\\'.includes(escaped)) ? "\\" + escaped : escaped;
       i += escaped === next ? 2 : 3;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      out += "\\\\"; // a backslash is a plain character in PowerShell, not an escape
+      i++;
       continue;
     }
     if (quote === undefined && ch === "{" && !long && psRemote(text, at, i)) {

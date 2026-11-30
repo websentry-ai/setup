@@ -32,7 +32,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '81d8ebb528dce33551c215c6e8a297c7545d4d7242953887003fa2894d576edb'
+BLOCK_SHA256 = '502de3a5527ebb41b926674c630545d71e9b214e0013492603f3ac2a682f75a2'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -675,9 +675,9 @@ class PowerShellShapeTests(TransferTestCase):
     }
 
     def test_a_brace_heavy_or_long_command_is_read_quickly(self):
-        # Nested blocks and Invoke-Commands under and past the length cap, and many stored blocks past it.
+        # Nested blocks and Invoke-Commands under and past the length cap, many stored blocks, and empty type casts.
         for text in ('{' * 1990 + '}' * 1990, 'icm { ' * 600 + '}' * 600, 'icm { ' * 3000 + '}' * 3000,
-                     ''.join('$v%d={x};' % n for n in range(2500))):
+                     ''.join('$v%d={x};' % n for n in range(2500)), '[]' * 24 + 'x'):
             for hook in HOOKS:
                 with self.subTest(hook=hook.__file__, size=len(text)):
                     started = time.monotonic()

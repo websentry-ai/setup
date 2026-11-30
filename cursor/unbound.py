@@ -6140,7 +6140,7 @@ def _transfer_shell_string(program: str, args: List[str]) -> Optional[str]:
 # A PowerShell statement's leading `$name =`, `[type]$scope:name +=` or `$a.b[0] =`, which assigns what follows it, and
 # the { of a script block it assigns.
 _TRANSFER_PS_ASSIGNMENT = re.compile(
-    r'[ \t]*(?:\[[\w.,\[\] ]*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)'
+    r'[ \t]*(?:\[(?:[\w., ]|\[[\w., ]*\])*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)'
     r'([ \t\r\n]*\{)?')
 # A statement's leading exit, return, throw, break or continue, in any case.
 _TRANSFER_PS_JUMP = re.compile(r'[ \t]*(?:exit|return|throw|break|continue)(?![\w-])', re.IGNORECASE | re.ASCII)
@@ -6201,6 +6201,10 @@ def _transfer_powershell_text(text: str) -> str:
             escaped = '\n' if text.startswith('`\r\n', i) else text[i + 1:i + 2]
             out.append('\\' + escaped if escaped and (not quote or escaped in '"$`\\') else escaped)
             i += 2 + (escaped != text[i + 1:i + 2])
+            continue
+        if ch == '\\' and quote != "'":
+            out.append('\\\\')  # a backslash is a plain character in PowerShell, not an escape
+            i += 1
             continue
         if not quote and ch == '{' and not long and _transfer_ps_remote(text, command, i):
             end = _transfer_hashtable_end(text, i + 1)
