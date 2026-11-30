@@ -4417,9 +4417,9 @@ async function transferOf(
   command: string, cwd: string | undefined, state: State, sure = true,
 ): Promise<Transfer | undefined> {
   state.callText = command;
-  let tool: string | undefined;
   const endpoints: TransferEndpoint[] = [];
   const stored: boolean[] = [];
+  const tools: string[] = [];
   let calls: Call[];
   try {
     calls = walk(new Lexer(command).read() ?? [], cwd, {}, state.env, 0);
@@ -4437,7 +4437,7 @@ async function transferOf(
       if (one !== undefined && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
         stored.push(PS_STORED in call.env);
-        tool ??= found?.[0];
+        tools.push(found?.[0] as string);
       }
     }
   }
@@ -4445,8 +4445,9 @@ async function transferOf(
     const last = stored.lastIndexOf(true);
     endpoints.splice(last, 1);
     stored.splice(last, 1);
+    tools.splice(last, 1);
   }
-  return tool === undefined ? undefined : { tool, endpoints };
+  return tools[0] === undefined ? undefined : { tool: tools[0], endpoints };
 }
 
 export interface ShellCall {

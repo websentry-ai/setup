@@ -32,7 +32,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '526fab99ee2f40ca3351122c70535288dac6bdeebe70d724fc32e2e72f655015'
+BLOCK_SHA256 = '683e6b303adbac951daf5eeb8e3ee59b93e6ef995648eb87bbb10b8de2cf9b1d'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 

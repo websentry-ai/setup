@@ -5535,9 +5535,9 @@ async function endpoint(raw, cwd, state, sure = true) {
 }
 async function transferOf(command2, cwd, state, sure = true) {
   state.callText = command2;
-  let tool;
   const endpoints = [];
   const stored = [];
+  const tools = [];
   let calls;
   try {
     calls = walk(new Lexer(command2).read() ?? [], cwd, {}, state.env, 0);
@@ -5553,7 +5553,7 @@ async function transferOf(command2, cwd, state, sure = true) {
       if (one !== void 0 && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
         stored.push(PS_STORED in call.env);
-        tool ??= found?.[0];
+        tools.push(found?.[0]);
       }
     }
   }
@@ -5561,8 +5561,9 @@ async function transferOf(command2, cwd, state, sure = true) {
     const last = stored.lastIndexOf(true);
     endpoints.splice(last, 1);
     stored.splice(last, 1);
+    tools.splice(last, 1);
   }
-  return tool === void 0 ? void 0 : { tool, endpoints };
+  return tools[0] === void 0 ? void 0 : { tool: tools[0], endpoints };
 }
 var SHELL_TOOLS = /* @__PURE__ */ new Set(["bash", "powershell"]);
 var NEVER_RAN = /* @__PURE__ */ new Set(["deny", "unavailable"]);

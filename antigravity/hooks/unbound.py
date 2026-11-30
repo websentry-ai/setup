@@ -7798,7 +7798,7 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
     try:
         if not isinstance(command, str) or not command.strip():
             return None
-        tool, endpoints, stored, state['call_text'] = None, [], [], command
+        endpoints, stored, tools, state['call_text'] = [], [], [], command
         for program, args, env, call_cwd, other_user, layers, unsure in \
                 _transfer_walk(_TransferLexer(command).read() or [], cwd, {}, 0):
             found = _transfer_parse(program, args, env, other_user, layers, state)
@@ -7812,11 +7812,11 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
                     stored.append(_TRANSFER_PS_STORED in env)
-                    tool = tool or found[0]
+                    tools.append(found[0])
         while len(endpoints) > _TRANSFER_MAX_ENDPOINTS:
             last = len(stored) - 1 - stored[::-1].index(True)
-            del endpoints[last], stored[last]
-        return {'tool': tool, 'endpoints': endpoints} if endpoints else None
+            del endpoints[last], stored[last], tools[last]
+        return {'tool': tools[0], 'endpoints': endpoints} if endpoints else None
     except Exception:
         return None
 
