@@ -32,7 +32,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = 'a93d45593d2def2aa2f14d068ec9f2b9f85018de7a0185acb2a1a76f81f978cd'
+BLOCK_SHA256 = '81d8ebb528dce33551c215c6e8a297c7545d4d7242953887003fa2894d576edb'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -675,13 +675,23 @@ class PowerShellShapeTests(TransferTestCase):
     }
 
     def test_a_brace_heavy_or_long_command_is_read_quickly(self):
-        # Nested blocks under the length cap, and many stored blocks past it, each read in well under a second.
-        for text in ('{' * 4000 + '}' * 4000, ''.join('$v%d={x};' % n for n in range(2500))):
+        # Nested blocks and Invoke-Commands under and past the length cap, and many stored blocks past it.
+        for text in ('{' * 1990 + '}' * 1990, 'icm { ' * 600 + '}' * 600, 'icm { ' * 3000 + '}' * 3000,
+                     ''.join('$v%d={x};' % n for n in range(2500))):
             for hook in HOOKS:
                 with self.subTest(hook=hook.__file__, size=len(text)):
                     started = time.monotonic()
                     hook._transfer_powershell_text(text)
                     self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_a_long_command_still_names_where_it_sends(self):
+        # Past the length cap every block is read as run, so a long command loses no host.
+        script = '$r = irm https://example.com/x; ' + 'Write-Host x; ' * 700
+        for hook in HOOKS:
+            with self.subTest(hook=hook.__file__):
+                transfer = hook._transfer(hook._transfer_powershell_text(script), self.repo, {})
+                self.assertEqual([(e['direction'], e['host']) for e in (transfer or {}).get('endpoints', [])],
+                                 [('in', 'example.com')])
 
     def test_each_shape_is_found_in_a_powershell_command(self):
         for script, direction in self.CASES.items():

@@ -7921,16 +7921,15 @@ _TRANSFER_PS_REMOTE = re.compile(r'[\s(]*(?:invoke-command|icm)\s(?:.*\s)?-(?:co
 _TRANSFER_PS_STATEMENT_REST = re.compile(r'[^;\n|{}]*')
 # A statement that starts with Invoke-Command, the only one whose block may run on another machine.
 _TRANSFER_PS_INVOKE = re.compile(r'[\s(]*(?:invoke-command|icm)\s', re.IGNORECASE | re.ASCII)
-# Longer PowerShell text is read as written, so a crafted command can't make the reader slow.
-_TRANSFER_PS_MAX_CHARS = 8000
+# Past this length every block is read as run here, so a crafted command can't make the reader slow.
+_TRANSFER_PS_MAX_CHARS = 4000
 
 
 def _transfer_powershell_text(text: str) -> str:
     """A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
     on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
     read with no direction, and a jump inside a block is dropped, as the block may not run."""
-    if len(text) > _TRANSFER_PS_MAX_CHARS:
-        return text
+    long = len(text) > _TRANSFER_PS_MAX_CHARS
     text = _transfer_ps_uncommented(text)
     out, i, quote, starts, depth, chain, command = [], 0, None, True, 0, [], 0
     while i < len(text):
@@ -7938,8 +7937,8 @@ def _transfer_powershell_text(text: str) -> str:
         jump = _TRANSFER_PS_JUMP.match(text, i) if starts and depth else None
         starts, assigned, chain = False, chain, []
         if found and found.group(1):
-            end = _transfer_hashtable_end(text, found.end())
-            if _transfer_ps_named_later(assigned + [found.group(0)], text, end):
+            end = 0 if long else _transfer_hashtable_end(text, found.end())
+            if long or _transfer_ps_named_later(assigned + [found.group(0)], text, end):
                 i = found.end() - 1  # its { is read next, as a block that runs
             else:
                 out.append(_transfer_ps_stored(text[found.end() - 1:end]))
@@ -7969,7 +7968,7 @@ def _transfer_powershell_text(text: str) -> str:
             out.append('\\' + escaped if escaped and (not quote or escaped in '"$`\\') else escaped)
             i += 2 + (escaped != text[i + 1:i + 2])
             continue
-        if not quote and ch == '{' and _transfer_ps_remote(text, command, i):
+        if not quote and ch == '{' and not long and _transfer_ps_remote(text, command, i):
             end = _transfer_hashtable_end(text, i + 1)
             out.append('\n' + _transfer_ps_stored(text[i:end]) + '\n')  # it runs on another machine
             i = end

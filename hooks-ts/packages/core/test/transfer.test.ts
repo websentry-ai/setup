@@ -976,10 +976,18 @@ test("a powershell tool call keeps a hashtable whole", async () => {
   });
 });
 
+test("a long powershell command still names where it sends", async () => {
+  // Past the length cap every block is read as run, so a long command loses no host.
+  const command = "$r = irm https://example.com/x; " + "Write-Host x; ".repeat(700);
+  const found = await resolveTransfers([{ tool_name: "powershell", tool_use_id: "p1", tool_input: { command } }], "/", options());
+  assert.deepEqual(found.get("p1")?.endpoints.map((e) => [e.direction, e.host]), [["in", "example.com"]]);
+});
+
 test("a brace-heavy or long powershell command is read quickly", async () => {
-  // Nested blocks under the length cap, and many stored blocks past it, each read in a fraction of a second.
+  // Nested blocks and Invoke-Commands under and past the length cap, and many stored blocks past it.
   const stored = Array.from({ length: 2500 }, (_, n) => `$v${n}={x};`).join("");
-  for (const command of ["{".repeat(4000) + "}".repeat(4000), stored]) {
+  for (const command of ["{".repeat(1990) + "}".repeat(1990), "icm { ".repeat(600) + "}".repeat(600),
+    "icm { ".repeat(3000) + "}".repeat(3000), stored]) {
     const started = Date.now();
     await resolveTransfers([{ tool_name: "powershell", tool_use_id: "p1", tool_input: { command } }], "/", options());
     assert.ok(Date.now() - started < 300, `${command.length} chars took ${Date.now() - started} ms`);

@@ -2411,14 +2411,14 @@ const PS_REMOTE =
 
 /** A statement that starts with Invoke-Command, the only one whose block may run on another machine. */
 const PS_INVOKE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v]/iy;
-/** Longer PowerShell text is read as written, so a crafted command can't make the reader slow. */
-const PS_MAX_CHARS = 8000;
+/** Past this length every block is read as run here, so a crafted command can't make the reader slow. */
+const PS_MAX_CHARS = 4000;
 
 /** A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
  *  on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
  *  read with no direction, and a jump inside a block is dropped, as the block may not run. */
 function powershellText(command: string): string {
-  if (command.length > PS_MAX_CHARS) return command;
+  const long = command.length > PS_MAX_CHARS;
   const text = psUncommented(command);
   let out = "";
   let quote: string | undefined;
@@ -2436,8 +2436,8 @@ function powershellText(command: string): string {
     chain = [];
     if (found && found[1] !== undefined) {
       const after = PS_ASSIGNMENT.lastIndex;
-      const end = hashtableEnd(text, after);
-      if (psNamedLater([...assigned, found[0]], text, end)) {
+      const end = long ? 0 : hashtableEnd(text, after);
+      if (long || psNamedLater([...assigned, found[0]], text, end)) {
         i = after - 1; // its { is read next, as a block that runs
       } else {
         out += psStored(text.slice(after - 1, end));
@@ -2478,7 +2478,7 @@ function powershellText(command: string): string {
       i += escaped === next ? 2 : 3;
       continue;
     }
-    if (quote === undefined && ch === "{" && psRemote(text, at, i)) {
+    if (quote === undefined && ch === "{" && !long && psRemote(text, at, i)) {
       const end = hashtableEnd(text, i + 1);
       out += "\n" + psStored(text.slice(i, end)) + "\n"; // it runs on another machine
       i = end;

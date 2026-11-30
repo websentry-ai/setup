@@ -3883,9 +3883,9 @@ var PS_VARIABLE = /\$(\{[^}]*\}|[\w:?]+)/g;
 var PS_SET = /[ \t]*=(?!=)/y;
 var PS_REMOTE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v](?:.*[ \t\n\r\f\v])?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|cont\w*|conn\w*|uri|cu)(?![\w-])/isy;
 var PS_INVOKE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v]/iy;
-var PS_MAX_CHARS = 8e3;
+var PS_MAX_CHARS = 4e3;
 function powershellText(command2) {
-  if (command2.length > PS_MAX_CHARS) return command2;
+  const long = command2.length > PS_MAX_CHARS;
   const text = psUncommented(command2);
   let out = "";
   let quote;
@@ -3903,8 +3903,8 @@ function powershellText(command2) {
     chain = [];
     if (found && found[1] !== void 0) {
       const after = PS_ASSIGNMENT.lastIndex;
-      const end2 = hashtableEnd(text, after);
-      if (psNamedLater([...assigned, found[0]], text, end2)) {
+      const end2 = long ? 0 : hashtableEnd(text, after);
+      if (long || psNamedLater([...assigned, found[0]], text, end2)) {
         i = after - 1;
       } else {
         out += psStored(text.slice(after - 1, end2));
@@ -3942,7 +3942,7 @@ function powershellText(command2) {
       i += escaped === next ? 2 : 3;
       continue;
     }
-    if (quote === void 0 && ch === "{" && psRemote(text, at, i)) {
+    if (quote === void 0 && ch === "{" && !long && psRemote(text, at, i)) {
       const end2 = hashtableEnd(text, i + 1);
       out += "\n" + psStored(text.slice(i, end2)) + "\n";
       i = end2;
