@@ -1832,6 +1832,24 @@ def test_a_python_era_copilot_hook_behind_a_locked_folder_is_tampered(env, monke
     assert (report["status"], report["reason"]) == ("deferred", "hook install failed for all users")
 
 
+def test_copilot_failing_for_one_of_two_users_is_deferred_not_configured(env, monkeypatch):
+    """The MDM script says the same: the failed user has no hook, so the tool isn't configured on this device."""
+    second = env["tmp"] / "home2"
+    second.mkdir()
+    monkeypatch.setattr(env["modules"]["copilot"], "get_all_user_homes",
+                        lambda: [(ME, env["home"]), (ME, second)])
+    monkeypatch.setattr(setup_cmd, "_tool_installed", lambda tool, homes: True)
+    real_install = setup_cmd._install_copilot_hooks_for_user
+    monkeypatch.setattr(setup_cmd, "_install_copilot_hooks_for_user",
+                        lambda m, u, home: False if home == second else real_install(m, u, home))
+
+    setup_cmd.run(["--api-key", "admin-key"])
+
+    [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
+    assert (report["status"], report["reason"]) == (
+        "deferred", "Installed Copilot hooks for 1 of 2 user(s) — 1 failed")
+
+
 @pytest.mark.parametrize("tool", ["claude-code", "augment_code"])
 def test_the_managed_writer_drops_a_nan_it_would_otherwise_write_back(env, tool):
     assert setup_cmd.run(["--api-key", "admin-key"]) == 0

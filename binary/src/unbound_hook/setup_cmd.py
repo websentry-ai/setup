@@ -1856,6 +1856,12 @@ def _setup_copilot(opts):
         # tamper on a deferred report without marking the tool connected or deployed.
         return report("deferred", "hook install failed for all users", install_state=state)
 
+    # A user whose install failed has no hook, so the tool isn't configured here; the MDM script reports the same.
+    eligible = sum(1 for _username, home_dir in user_homes if home_dir is not None)
+    if installed < eligible:
+        return report("deferred", f"Installed Copilot hooks for {installed} of {eligible} user(s)"
+                                  f" — {eligible - installed} failed")
+
     if not config_ok:
         return report("deferred", "config.json write failed for some users")
 
