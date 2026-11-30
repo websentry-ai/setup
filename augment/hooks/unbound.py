@@ -9062,9 +9062,12 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
         # A call that writes an account config file switches that platform; which of its own steps ran first is not
         # known, so its own accounts on that platform are left unknown too.
         if not _ACCOUNT_TRIGGERS.search(command):
-            edited = _account_shell_writes(command, state)
-            if edited:
-                _account_switch_all(edited, state)
+            if _account_config_writes(command, state):
+                edited = _account_redirect_writes(command, state)
+                for program, args, *_rest in _transfer_shell(_TransferLexer(command).read() or [], cwd, {}, 0)['calls']:
+                    edited |= _account_call_writes(program, args, state)
+                if edited:
+                    _account_switch_all(edited, state)
             return None
         empty_git_config = bool(_ACCOUNT_EMPTY_GIT_CONFIG.search(command))
         steered = {''.join(names).upper() for names in _ACCOUNT_POWERSHELL_ENV.findall(command)}
@@ -9079,8 +9082,10 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
         # Accounts are read when the turn ends, so one an earlier call took from the active configuration is the
         # switched one if a later call switched it. Those earlier accounts are dropped then, in place.
         taken = state.setdefault('account_active', [])
+        edited = _account_redirect_writes(command, state)
         for program, args, env, call_cwd, other_user, _layers, unsure in shell['calls']:
             _account_note_paths(program, args, env, call_cwd, state)
+            edited |= _account_call_writes(program, args, state)
             switched = _account_switches(program, args)
             # Run as another user, a switch changes that user's configuration, not ours; only a git write to this
             # repository's config, which both read, still moves our committer or our pushes.
@@ -9157,7 +9162,6 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             for push in reached or []:
                 if push not in pushes:
                     pushes.append(push)
-        edited = _account_shell_writes(command, state)
         if edited:
             _account_switch_all(edited, state)
             if 'git' in edited:
@@ -9221,12 +9225,15 @@ _ACCOUNT_CONFIG_ENV = (('AWS_CONFIG_FILE', 'aws'), ('AWS_SHARED_CREDENTIALS_FILE
                        ('GH_CONFIG_DIR', 'github'), ('GIT_CONFIG_GLOBAL', 'git'))
 # The variables among those that name a folder, so a write to any file inside it counts.
 _ACCOUNT_CONFIG_DIRS = frozenset({'AZURE_CONFIG_DIR', 'GH_CONFIG_DIR'})
-# A shell call that names one of those files changes it only through one of these, or a redirection into it; a
-# reader such as `cat` or `grep` does not. A false match only leaves the platform's earlier accounts unknown.
-_ACCOUNT_FILE_WRITERS = re.compile(
-    r'(?<![\w.-])(?:sed|perl|cp|mv|tee|install|rsync|dd|truncate|rm|unlink|ln|python[\d.]*|py|node|ruby|awk|gawk|'
-    r'ed|ex|vi|vim|nvim|nano|yq|crudini|touch|set-content|add-content|out-file|copy-item|move-item|remove-item|'
-    r'new-item|rename-item|sc|ac)(?:\.exe)?(?![\w.-])', re.IGNORECASE)
+# The programs that change a file their arguments name; a reader such as `cat` or `grep`, or a CLI such as
+# `aws s3 cp` that only reads one, does not. A false match only leaves the platform's earlier accounts unknown.
+_ACCOUNT_FILE_WRITERS = frozenset({
+    'tee', 'rm', 'unlink', 'truncate', 'touch', 'mv', 'ed', 'ex', 'vi', 'vim', 'nvim', 'nano', 'emacs', 'yq', 'crudini',
+    'perl', 'ruby', 'node', 'awk', 'gawk', 'set-content', 'add-content', 'out-file', 'remove-item', 'new-item',
+    'rename-item', 'move-item'})
+# The programs that write only the last file they name: `cp ~/.aws/config backup` reads the config, it does not change it.
+_ACCOUNT_FILE_COPIERS = frozenset({'cp', 'install', 'rsync', 'ln', 'scp', 'copy-item'})
+_ACCOUNT_CONFIG_NAMES = frozenset({'config', 'credentials', 'azureprofile.json', 'clouds.config', 'hosts.yml'})
 _ACCOUNT_REDIRECT = re.compile(r'>{1,2}\s*("[^"]*"|\'[^\']*\'|[^\s|;&<>]+)')
 # A file tool that only reads (Read, view, grep, glob, list) changes nothing.
 _ACCOUNT_READ_TOOL = re.compile(r'read|view|grep|glob|search|find|list|^ls$|fetch', re.IGNORECASE)
@@ -9236,6 +9243,9 @@ def _account_config_writes(text: str, state: Optional[Dict] = None) -> set:
     """The switches a text naming account config files makes: each file's platform, by name, by the variable that
     moved it, or as a file an earlier call in the turn selected."""
     keys = {key for key, pattern in _ACCOUNT_CONFIG_FILES if pattern.search(text)}
+    # `"$AWS_CONFIG_FILE"`, `${KUBECONFIG}`, `$env:AZURE_CONFIG_DIR` or `%GH_CONFIG_DIR%` name that file too.
+    keys |= {key for name, key in _ACCOUNT_CONFIG_ENV if re.search(
+        r'\$\{?%s\b|\$env:%s\b|%%%s%%' % (name, name, name), text, re.IGNORECASE)}
     paths = [(path, (key, name in _ACCOUNT_CONFIG_DIRS)) for name, key in _ACCOUNT_CONFIG_ENV
              for path in (os.environ.get(name) or '').split(os.pathsep)]
     paths += list(((state or {}).get('account_config_paths') or {}).items())
@@ -9267,16 +9277,37 @@ def _account_note_paths(program: str, args: List[str], env: Dict, cwd: Optional[
                 noted[os.path.join(cwd, path)] = entry
 
 
-def _account_shell_writes(command: str, state: Optional[Dict] = None) -> set:
-    """The switches a shell call that writes an account config file makes: one naming the file and a writer, or
-    redirecting into it."""
-    keys = _account_config_writes(command, state)
-    if not keys or _ACCOUNT_FILE_WRITERS.search(command):
+def _account_call_writes(program: str, args: List[str], state: Optional[Dict]) -> set:
+    """The switches one call makes by writing an account config file its own arguments name."""
+    named = [arg for arg in args if isinstance(arg, str) and not arg.startswith('-')]
+    if program in _ACCOUNT_FILE_COPIERS:
+        if not named:
+            return set()
+        target = named[-1]
+        keys = _account_config_writes(target, state)
+        # Into a config folder under the file's own name, as `cp staging ~/.kube/` would not but `cp config ~/.kube/` does.
+        if not keys and any(os.path.basename(source.rstrip('/\\')).lower() in _ACCOUNT_CONFIG_NAMES
+                            for source in named[:-1]):
+            keys = {key for source in named[:-1]
+                    for key in _account_config_writes(os.path.join(target, os.path.basename(source)), state)}
         return keys
-    redirected = set()
+    in_place = program not in ('sed', 'yq') or any(arg == '--in-place' or arg.startswith(('-i', '--in-place='))
+                                                    or (arg.startswith('-') and not arg.startswith('--') and 'i' in arg)
+                                                    for arg in args)
+    if program in _ACCOUNT_FILE_WRITERS or program in ('sed', 'dd') or re.match(r'python[\d.]*$|pythonw?$', program):
+        if not in_place:
+            return set()
+        texts = [arg[3:] for arg in args if arg.startswith('of=')] if program == 'dd' else args
+        return {key for text in texts if isinstance(text, str) for key in _account_config_writes(text, state)}
+    return set()
+
+
+def _account_redirect_writes(command: str, state: Optional[Dict]) -> set:
+    """The switches a redirection into an account config file makes."""
+    keys = set()
     for target in _ACCOUNT_REDIRECT.findall(command):
-        redirected |= _account_config_writes(target, state)
-    return redirected
+        keys |= _account_config_writes(target.strip('\'"'), state)
+    return keys
 
 
 def _account_switch_all(keys: set, state: Dict) -> None:

@@ -24,7 +24,7 @@ START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '42f28cd9065bde3afc74bb6e2be80edfd14286d89608bf65134f5afbfb778948'
+BLOCK_SHA256 = 'e78e1a1b7b6ac8e5cdfa8063165b6b4c65c9e3d8b57ba776a44090681ae0317f'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
