@@ -560,7 +560,7 @@ SCUTIL_OUT = ('DNS configuration\n\nresolver #1\n  search domain[0] : lab.acme.c
 PY_DNS = '''import json, os, socket, time
 _table, _real = json.loads(os.environ.get('UNBOUND_TEST_DNS') or '{}'), socket.getaddrinfo
 def _lookup(host, *args, **kwargs):
-    found = _table.get(host)
+    found = _table.get(host[:-1] if host.endswith('.') else host)
     if found == 'hang':
         time.sleep(30)
     if found:
@@ -573,7 +573,7 @@ const dns = createRequire(import.meta.url)("node:dns/promises");
 const table = JSON.parse(process.env.UNBOUND_TEST_DNS || "{}");
 const real = dns.lookup;
 dns.lookup = async (host, options) => {
-  const found = table[host];
+  const found = table[host.endsWith(".") ? host.slice(0, -1) : host];
   if (found === "hang") return new Promise(() => {});
   if (!found) return real(host, options);
   const all = found.map((address) => ({ address, family: 4 }));

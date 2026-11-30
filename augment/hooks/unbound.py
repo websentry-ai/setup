@@ -6099,12 +6099,18 @@ _TRANSFER_PS_REMOTE = re.compile(r'[\s(]*(?:invoke-command|icm)\s(?:.*\s)?-(?:co
                                  r'cont\w*|conn\w*|uri|cu)(?![\w-])', re.IGNORECASE | re.ASCII | re.DOTALL)
 # The rest of a statement after a script block, up to the next separator or brace.
 _TRANSFER_PS_STATEMENT_REST = re.compile(r'[^;\n|{}]*')
+# A statement that starts with Invoke-Command, the only one whose block may run on another machine.
+_TRANSFER_PS_INVOKE = re.compile(r'[\s(]*(?:invoke-command|icm)\s', re.IGNORECASE | re.ASCII)
+# Longer PowerShell text is read as written, so a crafted command can't make the reader slow.
+_TRANSFER_PS_MAX_CHARS = 8000
 
 
 def _transfer_powershell_text(text: str) -> str:
     """A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
     on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
     read with no direction, and a jump inside a block is dropped, as the block may not run."""
+    if len(text) > _TRANSFER_PS_MAX_CHARS:
+        return text
     text = _transfer_ps_uncommented(text)
     out, i, quote, starts, depth, chain, command = [], 0, None, True, 0, [], 0
     while i < len(text):
@@ -6164,6 +6170,8 @@ def _transfer_powershell_text(text: str) -> str:
 def _transfer_ps_remote(text: str, start: int, i: int) -> bool:
     """Whether the { at i opens a block that an Invoke-Command from start runs on another machine, named before or after
     the block."""
+    if not _TRANSFER_PS_INVOKE.match(text, start, i):
+        return False
     after = _TRANSFER_PS_STATEMENT_REST.match(text, _transfer_hashtable_end(text, i + 1)).group(0)
     return bool(_TRANSFER_PS_REMOTE.match(text[start:i] + ' ' + after))
 
@@ -7789,7 +7797,8 @@ def _transfer_completed(host: str, addresses: list, state: Dict) -> str:
             remaining = stop - time.monotonic()
             if remaining <= 0:
                 break
-            if set(_transfer_resolve(host + '.' + suffix, remaining)) & set(addresses):
+            # Asked as an absolute name, so the resolver can't append its suffixes to the candidate too.
+            if set(_transfer_resolve(host + '.' + suffix + '.', remaining)) & set(addresses):
                 state[key] = host + '.' + suffix
                 break
     return state[key]

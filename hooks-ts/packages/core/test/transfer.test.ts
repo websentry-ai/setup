@@ -976,6 +976,16 @@ test("a powershell tool call keeps a hashtable whole", async () => {
   });
 });
 
+test("a brace-heavy or long powershell command is read quickly", async () => {
+  // Nested blocks under the length cap, and many stored blocks past it, each read in a fraction of a second.
+  const stored = Array.from({ length: 2500 }, (_, n) => `$v${n}={x};`).join("");
+  for (const command of ["{".repeat(4000) + "}".repeat(4000), stored]) {
+    const started = Date.now();
+    await resolveTransfers([{ tool_name: "powershell", tool_use_id: "p1", tool_input: { command } }], "/", options());
+    assert.ok(Date.now() - started < 300, `${command.length} chars took ${Date.now() - started} ms`);
+  }
+});
+
 test("URL globs reach every host they name", async () => {
   // curl expands {a,b} sets and [1-3] ranges itself unless --globoff is given, and stops at a glob it rejects.
   const cases: [string, [string, string][]][] = [
@@ -1243,7 +1253,8 @@ const SHORT_NAMES: Record<string, string[]> = {
   "build-box": ["10.20.30.41"], "build-box.corp.acme.com": ["10.20.30.41"], "build-box.lab.acme.com": ["10.99.0.1"],
   mymac: ["127.0.0.1"], "mymac.corp.acme.com": ["127.0.0.1"],
 };
-const shortLookup = (seen: string[] = []): LookupLike => async (host) => {
+const shortLookup = (seen: string[] = []): LookupLike => async (written) => {
+  const host = written.endsWith(".") ? written.slice(0, -1) : written; // an absolute name, as a candidate is asked
   seen.push(host);
   const found = SHORT_NAMES[host];
   if (found === undefined) throw new Error("ENOTFOUND");
@@ -1278,6 +1289,24 @@ test("a name without a dot is recorded by the full name the resolver completed i
       ["build-box", "build-box.corp.acme.com"]], platform);
     assert.equal(seen.filter((host) => host === "build-box.corp.acme.com").length, 1, platform);
   }
+});
+
+test("a suffix candidate is asked as an absolute name", async () => {
+  // A resolver appends its suffixes to a missing relative name too, so a wildcard under one could vouch for another.
+  const searched: Record<string, string[]> = {
+    "build-box": ["10.20.30.41"], "build-box.lab.acme.com.corp.acme.com": ["10.20.30.41"],
+    "build-box.corp.acme.com": ["10.20.30.41"],
+  };
+  const lookup: LookupLike = async (host) => {
+    const tried = host.endsWith(".") ? [host.slice(0, -1)] : [host, `${host}.lab.acme.com`, `${host}.corp.acme.com`];
+    const name = tried.find((candidate) => searched[candidate] !== undefined);
+    if (name === undefined) throw new Error("ENOTFOUND");
+    return searched[name] as string[];
+  };
+  const found = await transfer("scp f build-box:/tmp", "/", {
+    platform: "darwin", containerFiles: [], lookup, execFile: fakeSearch(SCUTIL, undefined),
+  });
+  assert.deepEqual(found?.endpoints.map((e) => [e.host, e.resolved_host]), [["build-box", "build-box.corp.acme.com"]]);
 });
 
 test("a dotted, local, pinned, unsure or unplaceable name stays as written", async () => {

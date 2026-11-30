@@ -3882,7 +3882,10 @@ var PS_JUMP = /[ \t]*(?:exit|return|throw|break|continue)(?![\w-])/iy;
 var PS_VARIABLE = /\$(\{[^}]*\}|[\w:?]+)/g;
 var PS_SET = /[ \t]*=(?!=)/y;
 var PS_REMOTE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v](?:.*[ \t\n\r\f\v])?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|cont\w*|conn\w*|uri|cu)(?![\w-])/isy;
+var PS_INVOKE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v]/iy;
+var PS_MAX_CHARS = 8e3;
 function powershellText(command2) {
+  if (command2.length > PS_MAX_CHARS) return command2;
   const text = psUncommented(command2);
   let out = "";
   let quote;
@@ -3962,6 +3965,8 @@ function powershellText(command2) {
   return out;
 }
 function psRemote(text, start, i) {
+  PS_INVOKE.lastIndex = start;
+  if (!PS_INVOKE.test(text.slice(0, i))) return false;
   const after = /^[^;\n|{}]*/.exec(text.slice(hashtableEnd(text, i + 1)))?.[0] ?? "";
   PS_REMOTE.lastIndex = 0;
   return PS_REMOTE.test(text.slice(start, i) + " " + after);
@@ -5415,7 +5420,7 @@ async function completed(host, found, state) {
   for (const suffix of await searchDomains(state, stop)) {
     const remaining = stop - state.now();
     if (remaining <= 0) break;
-    const answer = await resolveAddresses(`${host}.${suffix}`, remaining, state);
+    const answer = await resolveAddresses(`${host}.${suffix}.`, remaining, state);
     if (answer.some((a) => found.some((b) => sameAddress(a, b)))) {
       state.completed.set(host, `${host}.${suffix}`);
       break;

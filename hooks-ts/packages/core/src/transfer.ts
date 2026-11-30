@@ -2409,10 +2409,16 @@ const PS_SET = /[ \t]*=(?!=)/y;
 const PS_REMOTE =
   /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v](?:.*[ \t\n\r\f\v])?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|cont\w*|conn\w*|uri|cu)(?![\w-])/isy;
 
+/** A statement that starts with Invoke-Command, the only one whose block may run on another machine. */
+const PS_INVOKE = /[ \t\n\r\f\v(]*(?:invoke-command|icm)[ \t\n\r\f\v]/iy;
+/** Longer PowerShell text is read as written, so a crafted command can't make the reader slow. */
+const PS_MAX_CHARS = 8000;
+
 /** A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
  *  on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
  *  read with no direction, and a jump inside a block is dropped, as the block may not run. */
 function powershellText(command: string): string {
+  if (command.length > PS_MAX_CHARS) return command;
   const text = psUncommented(command);
   let out = "";
   let quote: string | undefined;
@@ -2498,6 +2504,8 @@ function powershellText(command: string): string {
 /** Whether the { at i opens a block that an Invoke-Command from start runs on another machine, named before or after
  *  the block. */
 function psRemote(text: string, start: number, i: number): boolean {
+  PS_INVOKE.lastIndex = start;
+  if (!PS_INVOKE.test(text.slice(0, i))) return false;
   const after = /^[^;\n|{}]*/.exec(text.slice(hashtableEnd(text, i + 1)))?.[0] ?? "";
   PS_REMOTE.lastIndex = 0;
   return PS_REMOTE.test(text.slice(start, i) + " " + after);
@@ -4266,7 +4274,8 @@ async function completed(host: string, found: readonly string[], state: State): 
   for (const suffix of await searchDomains(state, stop)) {
     const remaining = stop - state.now();
     if (remaining <= 0) break;
-    const answer = await resolveAddresses(`${host}.${suffix}`, remaining, state);
+    // Asked as an absolute name, so the resolver can't append its suffixes to the candidate too.
+    const answer = await resolveAddresses(`${host}.${suffix}.`, remaining, state);
     if (answer.some((a) => found.some((b) => sameAddress(a, b)))) {
       state.completed.set(host, `${host}.${suffix}`);
       break;

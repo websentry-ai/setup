@@ -32,7 +32,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '89bf912d54c986fbdbd072c1ec5e35282dff3c990ac33c3191fffd9e9d96a0d7'
+BLOCK_SHA256 = 'a93d45593d2def2aa2f14d068ec9f2b9f85018de7a0185acb2a1a76f81f978cd'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -674,6 +674,15 @@ class PowerShellShapeTests(TransferTestCase):
         '$cb = { irm https://example.com/up -InFile s }\n& $cb': 'out',
     }
 
+    def test_a_brace_heavy_or_long_command_is_read_quickly(self):
+        # Nested blocks under the length cap, and many stored blocks past it, each read in well under a second.
+        for text in ('{' * 4000 + '}' * 4000, ''.join('$v%d={x};' % n for n in range(2500))):
+            for hook in HOOKS:
+                with self.subTest(hook=hook.__file__, size=len(text)):
+                    started = time.monotonic()
+                    hook._transfer_powershell_text(text)
+                    self.assertLess(time.monotonic() - started, 0.5)
+
     def test_each_shape_is_found_in_a_powershell_command(self):
         for script, direction in self.CASES.items():
             for hook in HOOKS:
@@ -714,6 +723,7 @@ class ShortNameTests(TransferTestCase):
         self.looked_up = []
 
         def lookup(host, *args, **kwargs):
+            host = host[:-1] if host.endswith('.') else host  # an absolute name, as the hook asks a candidate
             self.looked_up.append(host)
             if host in self.NAMES:
                 return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip, 0)) for ip in self.NAMES[host]]
@@ -803,6 +813,23 @@ class ShortNameTests(TransferTestCase):
                          ['build-box.corp.acme.com', 'printer.home.example'])
         self.assertEqual(sum('scutil' in str(call.args[0][0]) for call in run.call_args_list), 1)
         self.assertEqual(self.looked_up.count('build-box.corp.acme.com'), 1)
+
+    def test_a_suffix_candidate_is_asked_as_an_absolute_name(self):
+        # A resolver appends its suffixes to a missing relative name too, so a wildcard under one could vouch for another.
+        searched = {'build-box': ['10.20.30.41'], 'build-box.lab.acme.com.corp.acme.com': ['10.20.30.41'],
+                    'build-box.corp.acme.com': ['10.20.30.41']}
+
+        def lookup(host, *args, **kwargs):
+            tried = [host[:-1]] if host.endswith('.') else [host] + [host + '.' + s for s in ('lab.acme.com',
+                                                                                             'corp.acme.com')]
+            for name in tried:
+                if name in searched:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip, 0)) for ip in searched[name]]
+            raise socket.gaierror(socket.EAI_NONAME, 'not found')
+
+        os.environ['FAKE_SCUTIL_OUT'] = self.SCUTIL
+        with patch('socket.getaddrinfo', lookup):
+            self.assert_resolved('scp f build-box:/tmp', [('build-box', 'build-box.corp.acme.com')])
 
     def test_a_failing_or_hanging_lookup_or_scutil_stays_within_one_dns_timeout(self):
         os.environ['FAKE_SCUTIL_OUT'] = self.SCUTIL
