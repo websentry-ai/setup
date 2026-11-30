@@ -42,7 +42,7 @@ from . import migration
 DISCOVERY_TIMEOUT_SECONDS = 5400
 DISCOVERY_KILL_GRACE_SECONDS = 120
 
-SETUP_TOOLS = ("claude-code", "cursor", "codex", "copilot", "augment")
+SETUP_TOOLS = ("claude-code", "cursor", "codex", "copilot", "augment", "antigravity")
 
 USAGE = (
     "Usage: unbound-hook setup --api-key <admin_key>\n"
@@ -1004,6 +1004,30 @@ def _install_copilot_hooks_for_user(m, username, home_dir) -> bool:
     return bool(_as_user(m, username, _install))
 
 
+def _install_antigravity_hooks_for_user(m, username, home_dir) -> bool:
+    """Binary variant of antigravity install_hooks_for_user(): our hooks.json entry runs the binary, and the
+    python-era unbound.py is removed only after that entry is written. Every event shares one command."""
+    config_path = m.hooks_json_path(home_dir)
+    stale_script = m.hook_script_path(home_dir)
+    entry = m.build_hook_entry(f'"{HOOK_BINARY}" hook antigravity')
+
+    def _install():
+        doc = m._read_hooks_json(config_path)
+        if not isinstance(doc, dict):
+            raise ValueError(f"{config_path} is not a JSON object")
+        doc[m.HOOK_NAME] = entry
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        _replace_user_file(config_path, json.dumps(doc, indent=2).encode("utf-8"), 0o644)
+        try:
+            if stale_script.is_file():
+                stale_script.unlink()
+        except OSError:
+            pass  # stale script is inert once hooks.json points at the binary
+        return True
+
+    return bool(_as_user(m, username, _install))
+
+
 # ---------------------------------------------------------------------------
 # Per-tool adapters — each mirrors its python main() flow step-for-step,
 # minus downloads, returning a status instead of exiting.
@@ -1477,6 +1501,45 @@ def _setup_copilot(opts):
     return ("configured", None)
 
 
+def _setup_antigravity(opts):
+    """Mirrors antigravity mdm/setup.py main(), minus the script download. Antigravity has no backfill."""
+    m = _module("antigravity")
+    m._RUN_AS_USER_TIMEOUT = _USER_CHECK_TIMEOUT
+    if opts["backfill"]:
+        print("[backfill] Antigravity backfill is not supported.")
+    base, gateway = _normalized_urls(m, opts)
+    device_id = m.get_device_identifier()
+    if not device_id:
+        return ("deferred", "could not read device identifier")
+    api_key = m.fetch_api_key_from_mdm(base, opts["app_name"], opts["api_key"], device_id)
+    if not api_key:
+        return ("deferred", "MDM api key fetch failed")
+
+    user_homes = m.get_all_user_homes()
+    state = m.detect_install_state()
+    installed = 0
+    config_ok = True
+    for username, home_dir in user_homes:
+        if home_dir is None:
+            continue
+        config_ok = m.write_unbound_config_for_user(
+            username, home_dir, api_key,
+            urls={"base_url": base, "gateway_url": gateway, "frontend_url": opts["frontend_url"]}) and config_ok
+        if _install_antigravity_hooks_for_user(m, username, home_dir):
+            installed += 1
+
+    if user_homes and installed == 0:
+        return ("deferred", "hook install failed for all users")
+    if not config_ok:
+        return ("deferred", "config.json write failed for some users")
+
+    m.notify_setup_complete(api_key, "antigravity", backend_url=base,
+                            install_state=state, serial_number=device_id,
+                            hook_hash=m.hook_script_hash(hook_source_path("antigravity")),
+                            install_mode="binary")
+    return ("configured", None)
+
+
 def _fetch_device_owner_key(opts):
     """Resolve the API key of the user this device belongs to, from its hardware
     serial. Replaces the org discovery key: the scan authenticates as the owner,
@@ -1533,6 +1596,7 @@ _ADAPTERS = {
     "codex": _setup_codex,
     "copilot": _setup_copilot,
     "augment": _setup_augment,
+    "antigravity": _setup_antigravity,
 }
 
 

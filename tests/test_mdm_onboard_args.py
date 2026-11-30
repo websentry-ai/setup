@@ -97,6 +97,7 @@ def test_the_tool_table_declares_backfill_only_where_a_store_exists():
     # No historical transcript store to walk.
     assert supports["Cursor"] is False
     assert supports["Augment"] is False
+    assert supports["Antigravity"] is False
 
 
 def test_skip_managed_settings_is_still_appended_only_where_declared():
@@ -136,6 +137,7 @@ def test_backfill_steps_get_the_longer_timeout_only_with_backfill(monkeypatch):
     with_backfill = _step_timeouts(monkeypatch, ["--api-key", "K", "--backfill"])
     assert with_backfill == {
         "claude-code": 720, "cursor": 600, "codex": 720, "github-copilot": 720, "augment": 600,
+        "antigravity": 600,
     }
     without = _step_timeouts(monkeypatch, ["--api-key", "K"])
     assert set(without.values()) == {600}
