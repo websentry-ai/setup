@@ -9556,19 +9556,24 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
     try:
         if not isinstance(command, str) or not command.strip():
             return None
-        tool, endpoints, state['call_text'] = None, [], command
+        tool, endpoints, stored, state['call_text'] = None, [], [], command
         for program, args, env, call_cwd, other_user, layers, unsure in \
                 _transfer_walk(_TransferLexer(command).read() or [], cwd, {}, 0):
             found = _transfer_parse(program, args, env, other_user, layers, state)
             for raw in (found[1] if found else []):
-                if len(endpoints) >= _TRANSFER_MAX_ENDPOINTS:
+                # Blocks that may never run fill a limit of their own, so they can't crowd out a transfer that ran.
+                if stored.count(_TRANSFER_PS_STORED in env) >= _TRANSFER_MAX_ENDPOINTS:
                     break
                 if _TRANSFER_PS_STORED in env:
                     raw = ('',) + tuple(raw[1:])  # a script block only stored may never run: no direction
                 endpoint = _transfer_endpoint(raw, call_cwd, state, sure and not unsure)
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
+                    stored.append(_TRANSFER_PS_STORED in env)
                     tool = tool or found[0]
+        while len(endpoints) > _TRANSFER_MAX_ENDPOINTS:
+            last = len(stored) - 1 - stored[::-1].index(True)
+            del endpoints[last], stored[last]
         return {'tool': tool, 'endpoints': endpoints} if endpoints else None
     except Exception:
         return None
