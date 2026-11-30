@@ -4241,8 +4241,8 @@ _TRANSFER_DNS_TIMEOUT = 1.5
 # Wall-clock budget for all lookups in one turn, so a slow lookup never delays the agent.
 _TRANSFER_TURN_BUDGET = 10.0
 _TRANSFER_MAX_ENDPOINTS = 10
-# How many search suffixes a name without a dot is tried with, as many as resolv.conf takes.
-_TRANSFER_MAX_SEARCH_DOMAINS = 6
+# How many search suffixes a name without a dot is tried with, all within one DNS timeout.
+_TRANSFER_MAX_SEARCH_DOMAINS = 32
 _TRANSFER_RESOLV_CONF = '/etc/resolv.conf'
 # How deep substitutions and `sh -c` strings are followed.
 _TRANSFER_MAX_DEPTH = 8

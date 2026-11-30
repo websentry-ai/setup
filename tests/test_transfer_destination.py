@@ -32,7 +32,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '683e6b303adbac951daf5eeb8e3ee59b93e6ef995648eb87bbb10b8de2cf9b1d'
+BLOCK_SHA256 = '78efb8f2f9a9c97499f597aa6e0424a2c6abf4fc48b7f687f0cc48921a3d26ee'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -777,6 +777,11 @@ class ShortNameTests(TransferTestCase):
                                           'search lab.acme.com corp.acme.com.\noptions ndots:1\n')
         self.assert_resolved('scp f build-box:/tmp', [('build-box', 'build-box.corp.acme.com')], 'linux')
         Path(self.resolv_conf).write_text('search lab.acme.com\ndomain corp.acme.com\n')
+        self.assert_resolved('scp f build-box:/tmp', [('build-box', 'build-box.corp.acme.com')], 'linux')
+
+    def test_a_long_search_list_is_tried_to_its_end(self):
+        # glibc takes a search list of any length, so a name completed by its eighth suffix is still found.
+        Path(self.resolv_conf).write_text('search %s corp.acme.com\n' % ' '.join('s%d.example' % n for n in range(7)))
         self.assert_resolved('scp f build-box:/tmp', [('build-box', 'build-box.corp.acme.com')], 'linux')
 
     def test_windows_takes_its_search_list_else_its_primary_and_adapter_suffixes(self):

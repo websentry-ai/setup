@@ -45,8 +45,8 @@ const DNS_TIMEOUT_MS = 1_500;
 const TURN_BUDGET_MS = 10_000;
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const MAX_ENDPOINTS = 10;
-/** How many search suffixes a name without a dot is tried with, as many as resolv.conf takes. */
-const MAX_SEARCH_DOMAINS = 6;
+/** How many search suffixes a name without a dot is tried with, all within one DNS timeout. */
+const MAX_SEARCH_DOMAINS = 32;
 /** How deep substitutions and `sh -c` strings are followed. */
 const MAX_DEPTH = 8;
 /** How many function calls are followed in one command, so a recursive function stays cheap. */

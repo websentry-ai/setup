@@ -1299,6 +1299,16 @@ test("a name without a dot is recorded by the full name the resolver completed i
   }
 });
 
+test("a long search list is tried to its end", async () => {
+  // glibc takes a search list of any length, so a name completed by its eighth suffix is still found.
+  const resolvConf = join(mkdtempSync(join(tmpdir(), "resolv-")), "resolv.conf");
+  writeFileSync(resolvConf, `search ${Array.from({ length: 7 }, (_, n) => `s${n}.example`).join(" ")} corp.acme.com\n`);
+  const found = await transfer("scp f build-box:/tmp", "/", {
+    platform: "linux", containerFiles: [], lookup: shortLookup(), resolvConf, execFile: fakeSearch(undefined, undefined),
+  });
+  assert.deepEqual(found?.endpoints.map((e) => [e.host, e.resolved_host]), [["build-box", "build-box.corp.acme.com"]]);
+});
+
 test("a suffix candidate is asked as an absolute name", async () => {
   // A resolver appends its suffixes to a missing relative name too, so a wildcard under one could vouch for another.
   const searched: Record<string, string[]> = {
