@@ -25,7 +25,7 @@ Invoke-WebRequest -Uri 'https://getunbound.ai/setup/mdm/windows/onboard' -OutFil
 The wrapper automatically:
 - Checks for Administrator privileges
 - Detects Python (py/python3/python)
-- Downloads and executes onboard.py
+- Downloads and executes `onboard.py`
 - Deletes itself after completion
 
 Optional parameters:
