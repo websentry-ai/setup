@@ -1623,10 +1623,19 @@ def _config_has_key(home_dir: Optional[Path] = None) -> bool:
 def remove_legacy_key_env() -> None:
     try:
         _remove_env_var_for_all_users("UNBOUND_CLAUDE_API_KEY")
-        # Env copy goes only once config.json holds the key; the Default profile gets one too, so later Windows profiles inherit it.
-        _remove_env_var_for_all_users("UNBOUND_DEVICE_TOKEN", keep=lambda home_dir: home_dir is not None and not _config_has_key(home_dir))
+        # Env copy goes only once config.json holds the key. Windows keeps it: SYSTEM's read says nothing about the user's.
+        if platform.system().lower() != "windows":
+            _remove_env_var_for_all_users("UNBOUND_DEVICE_TOKEN", keep=lambda home_dir: home_dir is not None and not _config_has_key(home_dir))
     except Exception:
         pass
+
+
+def set_device_token_env_on_windows(api_key: str) -> bool:
+    """Puts UNBOUND_DEVICE_TOKEN in the machine env on Windows (a no-op elsewhere); False when that failed."""
+    if platform.system().lower() != "windows":
+        return True
+    # Setup runs as SYSTEM, so it can't tell whether a user's hook can read their config.json; the env copy covers those who can't.
+    return set_env_var_system_wide("UNBOUND_DEVICE_TOKEN", api_key)[0]
 
 
 # Other Unbound tools' hook dirs; the shared UNBOUND_DEVICE_TOKEN stays while any of them holds a hook.
@@ -3988,6 +3997,11 @@ def main():
     if not url_ok:
         print("Failed to set UNBOUND_BACKEND_URL")
         report("deferred", "Failed to set UNBOUND_BACKEND_URL")
+        return False
+
+    if not set_device_token_env_on_windows(api_key):
+        print("Failed to set UNBOUND_DEVICE_TOKEN")
+        report("deferred", "Failed to set UNBOUND_DEVICE_TOKEN")
         return False
 
     # Remove gateway artifacts, strip leftover user-level Unbound hooks

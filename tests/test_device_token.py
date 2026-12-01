@@ -1,4 +1,4 @@
-"""The device token lives in config.json only; setup drops the env var and the per-tool key names still work as a fallback."""
+"""The device token lives in config.json (and, on Windows MDM, the machine env too); setup drops the env var elsewhere and the per-tool key names still work as a fallback."""
 
 import importlib.util
 import json
@@ -128,10 +128,25 @@ def test_mdm_drops_the_device_token_env_only_for_users_whose_config_holds_the_ke
     assert ("a", "UNBOUND_DEVICE_TOKEN") in removed and ("b", "UNBOUND_DEVICE_TOKEN") not in removed
 
 
-def test_no_installer_exports_the_device_token():
+def test_only_the_windows_mdm_helper_exports_the_device_token():
     files = [*SETUPS.values(), *MDM_SETUPS.values(), REPO / "binary" / "src" / "unbound_hook" / "setup_cmd.py"]
-    sets = [f.name for f in files if re.search(r"set_env_var\w*\(\s*[\"']UNBOUND_DEVICE_TOKEN", f.read_text())]
-    assert sets == []
+    sets = {str(f): len(re.findall(r"set_env_var\w*\(\s*[\"']UNBOUND_DEVICE_TOKEN", f.read_text())) for f in files}
+    assert sets == {str(f): int(f in MDM_SETUPS.values()) for f in files}
+
+
+@pytest.mark.parametrize("tool", sorted(MDM_SETUPS))
+def test_mdm_exports_the_device_token_only_on_windows(monkeypatch, tool):
+    mdm = _load(MDM_SETUPS[tool], f"token_mdm_export_{tool.replace('-', '_')}")
+    setter = "set_env_var_windows" if tool == "cursor" else "set_env_var_system_wide"
+    calls = []
+    monkeypatch.setattr(mdm, setter, lambda name, value: calls.append(name) or (True if tool == "cursor" else (True, True)))
+    for system in ("Linux", "Darwin"):
+        monkeypatch.setattr(mdm.platform, "system", lambda s=system: s)
+        assert mdm.set_device_token_env_on_windows("k") is True
+    assert calls == []
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Windows")
+    assert mdm.set_device_token_env_on_windows("k") is True
+    assert calls == ["UNBOUND_DEVICE_TOKEN"]
 
 
 @pytest.mark.parametrize("tool", sorted(SETUPS))
@@ -271,3 +286,68 @@ def test_mdm_config_writer_reports_a_failed_write(home, tmp_path, monkeypatch, t
     monkeypatch.setattr(mdm.platform, "system", lambda: "Linux")
     monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn: fn())
     assert mdm.write_unbound_config_for_user("u", tmp_path, "k") is True
+
+
+def _windows_mdm_run(tool, tmp_path, monkeypatch, hklm, set_ok=True):
+    """The tool's real MDM main() as SYSTEM on Windows, with HKLM's environment faked by hklm."""
+    from tests.conftest import load_module
+    from tests.test_mdm_setup_status import MODULES, Run
+
+    real = load_module(MODULES[tool])
+    unstubbed = {n: getattr(real, n) for n in ("remove_legacy_key_env", "set_env_var_system_wide") if hasattr(real, n)}
+    r = Run(tool, tmp_path, monkeypatch)
+    m = r.m
+    for name, fn in unstubbed.items():
+        monkeypatch.setattr(m, name, fn)
+    monkeypatch.setattr(m.platform, "system", lambda: "Windows")
+
+    def reg_set(name, value):
+        if not set_ok and name == "UNBOUND_DEVICE_TOKEN":
+            return False
+        hklm[name] = value
+        return True
+
+    def reg_delete(name, *a, **k):
+        return "cleared" if hklm.pop(name, None) is not None else "not_found"
+
+    if tool == "cursor":
+        monkeypatch.setattr(m, "set_env_var_windows", reg_set)
+        monkeypatch.setattr(m, "remove_env_var_on_windows", reg_delete)
+    else:
+        monkeypatch.setattr(m, "set_env_var_for_user", lambda user, home_dir, name, value: (reg_set(name, value),) * 2)
+        monkeypatch.setattr(m, "remove_env_var_on_windows_machine", reg_delete)
+    _write_config(r.home, {"api_key": "device-key", "device_token": "device-key"})  # written as SYSTEM, readable by SYSTEM
+    return r
+
+
+@pytest.mark.parametrize("tool", sorted(MDM_SETUPS))
+@pytest.mark.parametrize("earlier_run_removed_it", [False, True])
+def test_windows_mdm_keeps_the_device_token_env_for_a_user_who_cannot_read_config(tmp_path, monkeypatch, tool, earlier_run_removed_it):
+    # MDM runs as SYSTEM, which reads every config.json; the user's hook may not, so the env copy stays (or comes back).
+    hklm = {} if earlier_run_removed_it else {"UNBOUND_DEVICE_TOKEN": "device-key"}
+    r = _windows_mdm_run(tool, tmp_path, monkeypatch, hklm)
+
+    assert r() is True
+    assert hklm.get("UNBOUND_DEVICE_TOKEN") == "device-key"
+
+    # The user's hook: config.json is unreadable for them, so the key comes from the env.
+    hook = _load(HOOKS[tool], f"token_hook_win_{tool.replace('-', '_')}")
+    monkeypatch.setenv("HOME", str(r.home))
+    monkeypatch.setenv("USERPROFILE", str(r.home))
+    for name in ("UNBOUND_DEVICE_TOKEN", *LEGACY.values()):
+        monkeypatch.delenv(name, raising=False)
+    if "UNBOUND_DEVICE_TOKEN" in hklm:
+        monkeypatch.setenv("UNBOUND_DEVICE_TOKEN", hklm["UNBOUND_DEVICE_TOKEN"])
+
+    def denied(*a, **k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(hook, "open", denied, raising=False)
+    assert hook.get_api_key() == "device-key"
+
+
+@pytest.mark.parametrize("tool", sorted(MDM_SETUPS))
+def test_windows_mdm_reports_a_failed_device_token_env_write(tmp_path, monkeypatch, tool):
+    r = _windows_mdm_run(tool, tmp_path, monkeypatch, {}, set_ok=False)
+    assert r() is False
+    assert (r.report["status"], r.report["reason"]) == ("deferred", "Failed to set UNBOUND_DEVICE_TOKEN")

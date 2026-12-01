@@ -1456,6 +1456,8 @@ def _setup_claude_code(opts):
         m.remove_gateway_artifacts_for_user(username, home_dir)
         m.remove_user_level_hooks_for_user(username, home_dir)
         config_ok = _write_user_config(m, opts, username, home_dir, api_key) and config_ok
+    if not m.set_device_token_env_on_windows(api_key):
+        return report("deferred", "failed to set UNBOUND_DEVICE_TOKEN")
     m.remove_legacy_key_env()
 
     # None (unknown) without looking: in skip mode managed-settings.json is the
@@ -1515,6 +1517,8 @@ def _setup_augment(opts):
     user_homes = m.get_all_user_homes()
     for username, home_dir in user_homes:
         config_ok = _write_user_config(m, opts, username, home_dir, api_key) and config_ok
+    if not m.set_device_token_env_on_windows(api_key):
+        return report("deferred", "failed to set UNBOUND_DEVICE_TOKEN")
     m.remove_legacy_key_env()
 
     state = _detect_state(m.get_managed_settings_dir() / "settings.json", _augment_written_hooks(m))
@@ -1565,6 +1569,8 @@ def _setup_codex(opts):
         config_ok = _write_user_config(m, opts, username, home_dir, api_key) and config_ok
         m.enable_codex_hooks_feature_for_user(username, home_dir)
         _strip_codex_user_hooks(m, username, home_dir)
+    if not m.set_device_token_env_on_windows(api_key):
+        return report("deferred", "failed to set UNBOUND_DEVICE_TOKEN")
     # After the new hooks are in place: an older codex hook reads only the per-tool var.
     m.remove_legacy_key_env()
 
@@ -1765,6 +1771,8 @@ def _setup_cursor(opts):
             m.remove_user_level_hooks(username, home_dir)
         else:
             config_ok = False
+    if not m.set_device_token_env_on_windows(api_key):
+        return report("deferred", "failed to set UNBOUND_DEVICE_TOKEN")
     m.remove_legacy_key_env()
 
     state = _detect_state(m.get_enterprise_hooks_dir() / "hooks.json", _cursor_hooks_json()["hooks"],
@@ -1870,6 +1878,8 @@ def _setup_copilot(opts):
                 or (_as_user(m, username, _writable_dir, registration.parent) is False
                     and _as_user(m, username, _copilot_current, registration) is False)):
             state = "tampered"
+    if not m.set_device_token_env_on_windows(api_key):
+        return report("deferred", "failed to set UNBOUND_DEVICE_TOKEN")
     m.remove_legacy_key_env()
 
     # Machine-wide, so once for the device rather than once per user. Called
