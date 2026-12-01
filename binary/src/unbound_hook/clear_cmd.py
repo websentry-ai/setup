@@ -50,6 +50,8 @@ def _set_removal_env() -> None:
 
 
 def run(argv) -> int:
+    # The MDM admin key a wrapper handed over, out of env before anything forks or runs.
+    mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None) or None
     bad = _bad_argument(argv)
     if bad is not None:
         print(f"Unknown argument: {bad}", file=sys.stderr)
@@ -69,7 +71,7 @@ def run(argv) -> int:
         try:
             m = load_mdm_setup_module(tool)
             m.DEBUG = True
-            m.clear_setup(argv=argv)
+            m.clear_setup(argv=argv, mdm_key=mdm_key)
         except SystemExit:
             failures.append(tool)
         except Exception as e:

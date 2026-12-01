@@ -295,6 +295,52 @@ def test_a_home_whose_user_stops_the_read_is_skipped(device, monkeypatch, tool):
     assert (removals / f"{TOOL_TYPES[tool]}.json").exists()
 
 
+# --- The MDM admin key: only it can make grey ---------------------------------------------------
+
+def test_an_admin_removal_with_the_mdm_key_is_one_event_with_that_key(device):
+    m, curl, _ = device("claude-code")
+    m.record_removal("claude-code", MDM, mdm_key="mdm-admin-key")
+    events = curl.removed()
+    assert [(e["url"], e["headers"]["X-API-KEY"]) for e in events] == [
+        ("https://backend.test/api/v1/setup/removed/", "mdm-admin-key")], "the device keys are not needed"
+    assert events[0]["body"]["initiated_by"] == "mdm"
+    assert not any("mdm-admin-key" in a for a in events[0]["argv"]), "the key never goes on curl's argv"
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_an_mdm_key_the_backend_refuses_falls_back_to_the_device_keys(device, status):
+    m, curl, _ = device("codex")
+    curl.status = status  # an answer, so not offline: the device keys still get theirs
+    m.record_removal("codex", MDM, mdm_key="mdm-admin-key")
+    assert [e["headers"]["X-API-KEY"] for e in curl.removed()] == ["mdm-admin-key", "key-shared", "key-carol"]
+
+
+def test_without_an_mdm_key_only_the_device_keys_post(device):
+    m, curl, _ = device("cursor")
+    m.record_removal("cursor", MDM, mdm_key=None)
+    assert [e["headers"]["X-API-KEY"] for e in curl.removed()] == ["key-shared", "key-carol"]
+
+
+def test_the_mdm_key_never_vouches_for_a_user_removal(device, monkeypatch):
+    m, curl, _ = device("copilot")
+    monkeypatch.setenv("SUDO_USER", "alice")  # a person ran it, even though the wrapper had the key
+    m.record_removal("copilot", MDM, mdm_key="mdm-admin-key")
+    assert [e["headers"]["X-API-KEY"] for e in curl.removed()] == ["key-shared", "key-carol"]
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_each_main_takes_the_mdm_key_out_of_its_env_before_clearing(monkeypatch, tool):
+    """main() reads UNBOUND_MDM_KEY once and drops it, so no child it starts (curl, a user's fork) inherits it."""
+    m = load_module(MODULES[tool])
+    seen = {}
+    monkeypatch.setenv("UNBOUND_MDM_KEY", "mdm-admin-key")
+    monkeypatch.setattr(m.sys, "argv", ["setup.py", "--clear", "--initiated-by", "mdm"])
+    monkeypatch.setattr(m, "clear_setup", lambda argv=None, mdm_key=None: seen.update(
+        key=mdm_key, env=os.environ.get("UNBOUND_MDM_KEY")) or True)
+    assert m.main() is True
+    assert seen == {"key": "mdm-admin-key", "env": None}
+
+
 # --- The receipt -------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("tool", TOOLS)
@@ -620,6 +666,50 @@ def test_a_claim_a_crashed_run_left_is_dropped_after_a_day(device, monkeypatch):
     assert other_tool.exists(), "each tool's run cleans only its own claims"
 
 
+@pytest.mark.parametrize("tool", SETUP_TOOLS)
+def test_the_next_setup_re_posts_an_admin_receipt_with_the_mdm_key_first(setup_run, monkeypatch, tool):
+    """An offline admin clear can only turn grey this way: setup/complete itself is sent with a device key."""
+    r = setup_run(tool, True)
+    _, receipt = _plant(r.removals, TOOL_TYPES[tool])  # initiated_by mdm
+    curl = Curl(monkeypatch, r.m)
+    order = []
+    real_notify = r.m.notify_setup_complete
+    monkeypatch.setattr(r.m, "notify_setup_complete", lambda *a, **k: order.append("setup/complete") or real_notify(*a, **k))
+    real_run = r.m.subprocess.run
+    monkeypatch.setattr(r.m.subprocess, "run", lambda cmd, *a, **k: (
+        order.append("removed") if cmd and cmd[0] == "curl" and any("/setup/removed/" in str(c) for c in cmd) else None)
+        or real_run(cmd, *a, **k))
+    assert r() is True
+    (event,) = curl.removed()
+    assert (event["headers"]["X-API-KEY"], event["body"]) == ("admin-key", receipt)
+    assert event["url"] == "https://backend.getunbound.ai/api/v1/setup/removed/"
+    assert order == ["removed", "setup/complete"]
+    assert r.report["removal"] == receipt
+
+
+@pytest.mark.parametrize("tool", SETUP_TOOLS)
+def test_a_user_receipt_is_not_re_posted(setup_run, monkeypatch, tool):
+    r = setup_run(tool, True)
+    _, receipt = _plant(r.removals, TOOL_TYPES[tool], initiated_by="user")
+    curl = Curl(monkeypatch, r.m)
+    assert r() is True
+    assert curl.removed() == []
+    assert r.report["removal"] == receipt
+
+
+def test_pi_s_next_setup_re_posts_an_admin_receipt_with_the_mdm_key(device, monkeypatch):
+    m, curl, removals = device("pi")
+    monkeypatch.setattr(m.os, "geteuid", lambda: ME)  # the planted receipt is the test user's
+    _, receipt = _plant(removals, "pi")
+    m.report_with_removal_receipt("pi", lambda **extra: m.notify_setup_complete(
+        "device-key", "pi", backend_url="https://backend.test", **extra),
+        mdm_key="mdm-admin-key", backend_url="https://backend.test")
+    (event,) = curl.removed()
+    assert (event["headers"]["X-API-KEY"], event["body"]) == ("mdm-admin-key", receipt)
+    assert [p["url"] for p in curl.posts] == ["https://backend.test/api/v1/setup/removed/",
+                                              "https://backend.test/api/v1/setup/complete/"]
+
+
 # --- pi's clear and setup, end to end ---------------------------------------------------------------
 
 def test_pi_clear_tells_the_backend_before_it_removes_the_extension(device, monkeypatch, tmp_path):
@@ -641,7 +731,7 @@ SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", 
           "_removal_reparse_point", "_refuse_windows_links",
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
           "read_removal_receipt", "report_with_removal_receipt", "_drop_stale_claims", "_claim_receipt",
-          "_return_claim",
+          "_return_claim", "take_mdm_key", "_removal_url", "_removal_home_keys", "_post_removal",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
           "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV", "REMOVAL_USER_SECONDS",
           "REMOVAL_CLAIM_MAX_AGE_SECONDS")

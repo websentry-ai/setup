@@ -2776,27 +2776,58 @@ def _removal_post(url: str, body: dict, api_key: str) -> int:
                 pass
 
 
-def send_removal_events(context: dict) -> int:
-    """POST the removal once per distinct device key the homes hold. Returns how many went out. Once one gets no
-    answer the backend is taken as down for the run: the receipt still reports the removal."""
+def take_mdm_key() -> Optional[str]:
+    """The MDM admin key a wrapper handed this clear in env, taken out of env before anything forks or runs."""
+    return os.environ.pop("UNBOUND_MDM_KEY", None) or None
+
+
+def _removal_url(base_url: Optional[str]) -> str:
+    backend = os.environ.get("UNBOUND_BACKEND_URL") or base_url or REMOVAL_DEFAULT_BACKEND
+    return backend.rstrip("/") + "/api/v1/setup/removed/"
+
+
+def _removal_home_keys() -> list:
+    """(username, device key, base_url) for each distinct device key the homes' config.json hold."""
+    found, seen = [], set()
+    for username, home_dir in get_all_user_homes():
+        config = (_run_as_user(username, _removal_home_config, Path(home_dir), _timeout=REMOVAL_USER_SECONDS)
+                  if home_dir is not None else None)
+        if config and config[0] not in seen:
+            seen.add(config[0])
+            found.append((username, config[0], config[1]))
+    return found
+
+
+def _post_removal(url: str, context: dict, key: str, who: str) -> int:
+    """One uninstall event; no answer marks the backend down for the rest of the run."""
+    code = _removal_post(url, context, key)
+    print(f"[removal] {context['tool_type']} uninstall event {who}: HTTP {code or 'no answer'}")
+    if not code:
+        os.environ[REMOVAL_OFFLINE_ENV] = "1"
+    return code
+
+
+def send_removal_events(context: dict, mdm_key: Optional[str] = None) -> int:
+    """POST the removal. When the MDM itself removed it and handed over its admin key, once with that key, the
+    only one the backend takes as an admin removal. Otherwise, or when that is refused, once per distinct device
+    key the homes hold. Returns how many went out. Once one gets no answer the backend is taken as down for
+    the run: the receipt still reports the removal."""
     if os.environ.get(REMOVAL_OFFLINE_ENV) == "1":
         print(f"[removal] {context['tool_type']} uninstall event skipped: the backend did not answer earlier")
         return 0
-    seen = set()
-    for username, home_dir in get_all_user_homes():
-        found = (_run_as_user(username, _removal_home_config, Path(home_dir), _timeout=REMOVAL_USER_SECONDS)
-                 if home_dir is not None else None)
-        if not found or found[0] in seen:
-            continue
-        key, base_url = found
-        seen.add(key)
-        backend = os.environ.get("UNBOUND_BACKEND_URL") or base_url or REMOVAL_DEFAULT_BACKEND
-        code = _removal_post(backend.rstrip("/") + "/api/v1/setup/removed/", context, key)
-        print(f"[removal] {context['tool_type']} uninstall event for {username}: HTTP {code or 'no answer'}")
-        if not code:
-            os.environ[REMOVAL_OFFLINE_ENV] = "1"
+    homes = _removal_home_keys()
+    sent = 0
+    if mdm_key and context["initiated_by"] == "mdm":
+        base_url = next((b for _, _, b in homes if b), None)
+        code = _post_removal(_removal_url(base_url), context, mdm_key, "with the MDM key")
+        sent += 1
+        if not code or 200 <= code < 300:
+            return sent
+    for username, key, base_url in homes:
+        sent += 1
+        if not _post_removal(_removal_url(base_url), context, key, f"for {username}"):
             break
-    return len(seen)
+    return sent
 
 
 def _removal_reparse_point(path: Path) -> bool:
@@ -2854,15 +2885,16 @@ def write_removal_receipt(context: dict) -> Path:
     return path
 
 
-def record_removal(tool_type: str, argv) -> None:
-    """Before a clear deletes anything: the uninstall event, then the receipt. Never raises, never fails the clear."""
+def record_removal(tool_type: str, argv, mdm_key: Optional[str] = None) -> None:
+    """Before a clear deletes anything: the uninstall event, then the receipt. Never raises, never fails the clear.
+    mdm_key is the MDM admin key the wrapper handed over, if any."""
     try:
         context = removal_context(tool_type, argv)
     except Exception as e:
         print(f"[removal] {tool_type}: not recorded: {e}")
         return
     try:
-        send_removal_events(context)
+        send_removal_events(context, mdm_key)
     except Exception as e:
         print(f"[removal] {tool_type}: uninstall event not sent: {e}")
     try:
@@ -2977,14 +3009,20 @@ def read_removal_receipt(tool_type: str) -> Optional[Tuple[Path, dict]]:
     return claim, receipt
 
 
-def report_with_removal_receipt(tool_type: str, notify):
+def report_with_removal_receipt(tool_type: str, notify, mdm_key: Optional[str] = None,
+                                backend_url: Optional[str] = None):
     """notify(**extra) sends this run's setup/complete and returns True on a 2xx. A receipt an earlier MDM
-    clear left goes along as extra removal=..., and is deleted only once the backend has taken it."""
+    clear left goes along as extra removal=..., and is deleted only once the backend has taken it. An admin
+    removal's receipt is first sent again with mdm_key, the run's admin key, since setup/complete carries a
+    device key, which the backend never takes as an admin removal."""
     try:
         found = read_removal_receipt(tool_type)
     except Exception as e:
         print(f"[removal] {tool_type}: receipt not read: {e}")
         found = None
+    if found and mdm_key and found[1].get("initiated_by") == "mdm":
+        url = (backend_url or REMOVAL_DEFAULT_BACKEND).rstrip("/") + "/api/v1/setup/removed/"
+        _post_removal(url, found[1], mdm_key, "sent again with the MDM key")
     result = None
     try:
         result = notify(**({"removal": found[1]} if found else {}))
@@ -3536,7 +3574,7 @@ def device_token_in_use(home_dir: Optional[Path]) -> bool:
     return False
 
 
-def clear_setup(argv=None) -> bool:
+def clear_setup(argv=None, mdm_key=None) -> bool:
     print("=" * 60)
     print("Copilot Hooks - Clearing MDM Setup")
     print("=" * 60)
@@ -3547,7 +3585,7 @@ def clear_setup(argv=None) -> bool:
         return False
 
     # Before anything is deleted: who removed it, for the backend and the next setup run.
-    record_removal("copilot", sys.argv if argv is None else argv)
+    record_removal("copilot", sys.argv if argv is None else argv, mdm_key=mdm_key)
 
     teardown_failed = False
 
@@ -3631,6 +3669,7 @@ def _stdout_never_raises() -> None:
 
 def main():
     _stdout_never_raises()
+    mdm_key = take_mdm_key()  # before anything forks or runs: no child may inherit it
     global DEBUG
 
     clear_mode = "--clear" in sys.argv
@@ -3639,7 +3678,7 @@ def main():
     DEBUG = True
 
     if clear_mode:
-        return clear_setup()
+        return clear_setup(mdm_key=mdm_key)
 
     print("=" * 60)
     print("Copilot Hooks - MDM Setup")
@@ -3721,7 +3760,8 @@ def main():
             status, reason = "skipped", f"{TOOL_NAME} is not installed"
         report_with_removal_receipt("copilot", lambda **removal: notify_setup_complete(
             api_key, "copilot", backend_url=base_url, serial_number=device_id,
-            install_mode="mdm", status=status, reason=reason, **fields, **removal))
+            install_mode="mdm", status=status, reason=reason, **fields, **removal),
+            mdm_key=auth_api_key, backend_url=base_url)
 
     print("\nSetting environment variables system-wide...")
 

@@ -2087,6 +2087,48 @@ def test_an_offline_backend_costs_one_timeout_for_the_whole_clear(env, monkeypat
     assert len(list((env["tmp"] / "removals").iterdir())) == len(TOOL_TYPES), "the receipts still landed"
 
 
+def test_clear_takes_the_mdm_key_out_of_env_before_anything_runs(env, monkeypatch):
+    """The key is handed over in env; nothing clear starts (curl, launchctl, a user's fork) may inherit it."""
+    import subprocess
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    _as_mdm(monkeypatch)
+    monkeypatch.setenv("UNBOUND_MDM_KEY", "mdm-admin-key")
+    leaks = []
+    real_run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: (leaks.append(("subprocess", cmd[:1])) if (
+        "UNBOUND_MDM_KEY" in (k.get("env") or os.environ)) else None) or real_run(cmd, *a, **k))
+    for m in env["modules"].values():
+        real_as_user = m._run_as_user
+        monkeypatch.setattr(m, "_run_as_user", lambda u, fn, *a, _f=real_as_user, **k: (
+            leaks.append(("as user", fn.__name__)) if "UNBOUND_MDM_KEY" in os.environ else None) or _f(u, fn, *a, **k))
+    assert clear_cmd.run(["--initiated-by", "mdm"]) == 0
+    assert leaks == []
+    events = env["removal_events"]
+    assert [(tool, key) for tool, _, _, key in events] == [(t, "mdm-admin-key") for t in env["modules"]], \
+        "each tool's module got the key, and one event each with it"
+
+
+def test_binary_setup_re_posts_an_admin_receipt_with_the_mdm_key_first(env, monkeypatch):
+    removals = env["tmp"] / "removals"
+    removals.mkdir(mode=0o755)
+    admin = {"tool_type": "claude-code", "initiated_by": "mdm", "removal_id": "admin-removal"}
+    user = {"tool_type": "codex", "initiated_by": "user", "removal_id": "user-removal"}
+    for receipt in (admin, user):
+        path = removals / f"{receipt['tool_type']}.json"
+        path.write_text(json.dumps(receipt))
+        path.chmod(0o644)
+    order = []
+    for t, m in env["modules"].items():
+        monkeypatch.setattr(m, "_removal_post", lambda url, body, key, t=t: order.append(("removed", t, key, body)) or 200)
+        monkeypatch.setattr(m, "notify_setup_complete",
+                            lambda key, tool_type, **k: order.append(("complete", tool_type, key, k.get("removal"))) or True)
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    claude = [o for o in order if o[1] in ("claude-code",)]
+    assert claude == [("removed", "claude-code", "admin-key", admin), ("complete", "claude-code", "per-device-key", admin)]
+    assert ("complete", "codex", "per-device-key", user) in order
+    assert not any(o[0] == "removed" and o[1] == "codex" for o in order), "a user receipt is not re-posted"
+
+
 def test_binary_setup_sends_each_receipt_and_deletes_it_on_a_2xx(env, monkeypatch):
     removals = env["tmp"] / "removals"
     removals.mkdir(mode=0o755)

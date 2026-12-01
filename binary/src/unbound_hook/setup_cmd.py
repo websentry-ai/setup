@@ -242,7 +242,7 @@ def _tool_installed(tool, user_homes) -> bool:
 
 def _tool_reporter(opts, m, tool, api_key, **fields):
     """This tool's report call, kept in opts so run() can still report a setup that raises after it."""
-    report = functools.partial(_report, m, tool, api_key, **fields)
+    report = functools.partial(_report, m, tool, api_key, mdm_key=opts.get("api_key"), **fields)
     opts.setdefault("tool_reporters", {})[tool] = report
     return report
 
@@ -258,14 +258,16 @@ def _report_failed_setup(opts, tool, reason) -> tuple:
     return "deferred", reason
 
 
-def _report(m, tool, api_key, status, reason=None, installed=True, **fields):
+def _report(m, tool, api_key, status, reason=None, installed=True, mdm_key=None, **fields):
     """This tool's setup/complete call for the run; returns the (status, reason) it sent. Configured on a Mac
     without the tool (installed False, from the run's one check) reads skipped: its config is still written,
-    so the hook works once the tool arrives. A receipt an earlier MDM clear left goes along as removal."""
+    so the hook works once the tool arrives. A receipt an earlier MDM clear left goes along as removal; an admin
+    removal's is first sent again with mdm_key, the run's admin key."""
     if status == "configured" and not installed:
         status, reason = "skipped", f"{m.TOOL_NAME} is not installed"
     m.report_with_removal_receipt(_TOOL_TYPES[tool], lambda **removal: m.notify_setup_complete(
-        api_key, _TOOL_TYPES[tool], status=status, reason=reason, **fields, **removal))
+        api_key, _TOOL_TYPES[tool], status=status, reason=reason, **fields, **removal),
+        mdm_key=mdm_key, backend_url=fields.get("backend_url"))
     return status, reason
 
 
