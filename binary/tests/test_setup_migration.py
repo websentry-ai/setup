@@ -2054,6 +2054,18 @@ def test_a_failed_event_never_fails_the_clear(env, monkeypatch):
     assert len(list((env["tmp"] / "removals").iterdir())) == len(TOOL_TYPES), "the receipts still landed"
 
 
+def test_an_offline_backend_costs_one_timeout_for_the_whole_clear(env, monkeypatch):
+    """Each tool is its own module, so the first event that gets no answer marks the process offline."""
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    tried = []
+    for m in env["modules"].values():
+        monkeypatch.setattr(m, "_removal_post", lambda *a: tried.append(a) or 0)
+    _as_mdm(monkeypatch)
+    assert clear_cmd.run(["--initiated-by", "mdm"]) == 0
+    assert len(tried) == 1
+    assert len(list((env["tmp"] / "removals").iterdir())) == len(TOOL_TYPES), "the receipts still landed"
+
+
 def test_binary_setup_sends_each_receipt_and_deletes_it_on_a_2xx(env, monkeypatch):
     removals = env["tmp"] / "removals"
     removals.mkdir(mode=0o755)

@@ -1882,6 +1882,8 @@ REMOVAL_MAX_BYTES = 64 * 1024
 REMOVAL_DEFAULT_BACKEND = "https://backend.getunbound.ai"
 # SYSTEM and Administrators: the only owners a Windows receipt is trusted from.
 REMOVAL_WINDOWS_OWNERS = ("S-1-5-18", "S-1-5-32-544")
+# Set once an event gets no answer, so the rest of the run (every tool's module in unbound-hook clear) skips it.
+REMOVAL_OFFLINE_ENV = "UNBOUND_REMOVAL_OFFLINE"
 
 
 def _removals_dir() -> Path:
@@ -2012,7 +2014,11 @@ def _removal_post(url: str, body: dict, api_key: str) -> int:
 
 
 def send_removal_events(context: dict) -> int:
-    """POST the removal once per distinct device key the homes hold. Returns how many went out."""
+    """POST the removal once per distinct device key the homes hold. Returns how many went out. Once one gets no
+    answer the backend is taken as down for the run: the receipt still reports the removal."""
+    if os.environ.get(REMOVAL_OFFLINE_ENV) == "1":
+        print(f"[removal] {context['tool_type']} uninstall event skipped: the backend did not answer earlier")
+        return 0
     seen = set()
     for username, home_dir in get_all_user_homes():
         found = _run_as_user(username, _removal_home_config, Path(home_dir)) if home_dir is not None else None
@@ -2023,6 +2029,9 @@ def send_removal_events(context: dict) -> int:
         backend = os.environ.get("UNBOUND_BACKEND_URL") or base_url or REMOVAL_DEFAULT_BACKEND
         code = _removal_post(backend.rstrip("/") + "/api/v1/setup/removed/", context, key)
         print(f"[removal] {context['tool_type']} uninstall event for {username}: HTTP {code or 'no answer'}")
+        if not code:
+            os.environ[REMOVAL_OFFLINE_ENV] = "1"
+            break
     return len(seen)
 
 

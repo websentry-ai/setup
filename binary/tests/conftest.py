@@ -69,7 +69,7 @@ def _removals_stay_in_the_sandbox(tmp_path_factory, monkeypatch):
     """Every vendored module keeps its removal receipts in a sandbox, and no test inherits the clear's
     removal variables."""
     from unbound_hook import _loader
-    for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID"):
+    for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID", "UNBOUND_REMOVAL_OFFLINE"):
         monkeypatch.delenv(name, raising=False)
     removals = str(tmp_path_factory.mktemp("removals"))
     for module in list(_loader._cache.values()):

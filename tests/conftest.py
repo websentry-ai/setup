@@ -63,7 +63,7 @@ def _run_clock_starts_with_the_test(monkeypatch):
 @pytest.fixture(autouse=True)
 def _removals_stay_in_the_sandbox(tmp_path_factory, monkeypatch):
     """Each test gets its own receipt folder and none of the clear's removal variables."""
-    for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID"):
+    for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID", "UNBOUND_REMOVAL_OFFLINE"):
         monkeypatch.delenv(name, raising=False)
     removals = tmp_path_factory.mktemp("removals")
     for module in list(_CACHE.values()):

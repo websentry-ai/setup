@@ -39,13 +39,14 @@ class Curl:
     with `status`. Anything that isn't curl is answered by `others`, or run for real."""
 
     def __init__(self, monkeypatch, module):
-        self.posts, self.status, self.error, self.others = [], 200, None, {}
+        self.posts, self.status, self.error, self.others, self.attempts = [], 200, None, {}, 0
         real = subprocess.run
 
         def run(cmd, *args, **kwargs):
             if not cmd or cmd[0] != "curl":
                 answer = self.others.get(cmd[0])
                 return answer(cmd) if answer else real(cmd, *args, **kwargs)
+            self.attempts += 1
             if self.error:
                 raise self.error
             header_file = next(a[1:] for a in cmd if a.startswith("@") and a != "@-")
@@ -225,6 +226,34 @@ def test_a_failed_event_still_leaves_the_receipt(device, tool, error):
     curl.error = error
     assert m.record_removal(TOOL_TYPES[tool], MDM) is None  # never raises
     assert json.loads((removals / f"{TOOL_TYPES[tool]}.json").read_text())["initiated_by"] == "mdm"
+
+
+@pytest.mark.parametrize("offline", ["timeout", "no answer"])
+def test_an_offline_backend_is_tried_once_per_process(device, monkeypatch, offline):
+    """No answer to the first event means the backend is down; later keys and tools skip it, the receipts don't."""
+    m, curl, removals = device("claude-code")
+    if offline == "timeout":
+        curl.error = subprocess.TimeoutExpired("curl", 8)
+    else:
+        curl.status = 0
+    m.record_removal("claude-code", MDM)
+    assert curl.attempts == 1, "carol's key was not tried after alice's got no answer"
+    assert os.environ.get("UNBOUND_REMOVAL_OFFLINE") == "1"
+    # Another tool's module in the same process, as in unbound-hook clear, over the same homes.
+    other = load_module(MODULES["cursor"])
+    for name in ("REMOVALS_DIR", "get_all_user_homes", "_run_as_user", "get_device_identifier"):
+        monkeypatch.setattr(other, name, getattr(m, name))
+    other.record_removal("cursor", MDM)
+    assert curl.attempts == 1
+    assert sorted(p.name for p in removals.iterdir()) == ["claude-code.json", "cursor.json"]
+
+
+def test_an_answer_of_any_status_is_not_offline(device):
+    m, curl, _ = device("codex")
+    curl.status = 500
+    m.record_removal("codex", MDM)
+    assert curl.attempts == 2, "a 500 is an answer: every key still gets its event"
+    assert "UNBOUND_REMOVAL_OFFLINE" not in os.environ
 
 
 # --- The receipt -------------------------------------------------------------------------------------
@@ -415,7 +444,7 @@ SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", 
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
           "read_removal_receipt", "report_with_removal_receipt",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
-          "REMOVAL_WINDOWS_OWNERS")
+          "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV")
 
 
 @pytest.mark.parametrize("name", SHARED)
