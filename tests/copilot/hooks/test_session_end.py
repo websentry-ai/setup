@@ -315,3 +315,15 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         # The newest session's rows, plus one Stop and one marker for each of the 20 before it.
         self.assertLessEqual(len(unbound.load_existing_logs()),
                              unbound.AUDIT_LOG_TOTAL_LIMIT + 40)
+
+    def test_the_active_session_stays_bounded_while_another_keeps_its_stop(self):
+        # B's retained Stop keeps two sessions in the log, which must not exempt A from the limit.
+        self._busy_other_session(stops=1)
+        turns = []
+        for index in range(40):
+            turns.append(("prompt %d" % index, "reply %d" % index))
+            path = self.cli_transcript(SESSION, turns)
+            self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": path})
+        rows = [log for log in unbound.load_existing_logs()
+                if log["event"].get("hook_event_name") != unbound.FORWARDED_TOOLS_EVENT]
+        self.assertLessEqual(len(rows), unbound.AUDIT_LOG_TOTAL_LIMIT + unbound.KEPT_SESSION_STOPS)

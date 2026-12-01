@@ -1414,8 +1414,9 @@ def cleanup_old_logs():
 
     if len(last_seen) > 1:
         most_recent_session = max(last_seen, key=last_seen.get)
-        kept = {index for index, log in enumerate(entries)
-                if stop_session_key(log.get('event', {})) == most_recent_session}
+        # Bounded too: other sessions' retained Stops keep this branch taken on every cleanup.
+        kept = set([index for index, log in enumerate(entries)
+                    if stop_session_key(log.get('event', {})) == most_recent_session][-AUDIT_LOG_TOTAL_LIMIT:])
     elif len(entries) > AUDIT_LOG_TOTAL_LIMIT:
         kept = set(range(len(entries) - AUDIT_LOG_TOTAL_LIMIT, len(entries)))
     else:
