@@ -263,11 +263,11 @@ def run_tool(name: str, url: str, args: list) -> bool:
         print(f"❌ [{name}] failed to download from {url}: {e}", file=sys.stderr)
         return False
 
-    fd, tmp_path = tempfile.mkstemp(
-        suffix=".py", prefix=f"unbound-mdm-{name.lower().replace(' ', '-')}-",
-    )
+    # A private directory, not the shared temp dir: Python imports from the script's directory.
+    tmp_dir = tempfile.mkdtemp(prefix=f"unbound-mdm-{name.lower().replace(' ', '-')}-")
+    tmp_path = os.path.join(tmp_dir, "setup.py")
     try:
-        with os.fdopen(fd, "wb") as f:
+        with open(tmp_path, "wb") as f:
             f.write(script)
         # Use sys.executable so we run with the same Python that's executing
         # this wrapper — avoids `python3` vs `python` vs `py` PATH issues
@@ -287,10 +287,7 @@ def run_tool(name: str, url: str, args: list) -> bool:
             )
             return False
     finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _terminate_discovery_tree(proc, grace: int = DISCOVERY_KILL_GRACE_SECONDS) -> None:

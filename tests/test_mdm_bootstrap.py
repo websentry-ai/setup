@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import REPO
+from tests.conftest import REPO, load_module
 
 # Linux MAX_ARG_STRLEN is 131,072 bytes; leave headroom for the code around it.
 ARGV_SCRIPT_LIMIT = 120 * 1024
@@ -172,3 +172,20 @@ def test_runs_the_real_installer_to_its_root_check(server, tmp_path):
                   ["--api-key", "ubnd_ak_x"], tmp_path)
     assert result.returncode == 1
     assert "requires administrator/root privileges" in result.stdout
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_onboard_runs_each_installer_from_a_private_directory(tmp_path, monkeypatch):
+    """mdm/onboard.py downloads and runs the same installers as root."""
+    onboard = load_module("mdm/onboard.py")
+    report = tmp_path / "seen.json"
+    monkeypatch.setattr(onboard, "fetch_script", lambda url: (
+        "import json, os, sys\n"
+        "here = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
+        "json.dump({'dir': here, 'mode': os.stat(here).st_mode & 0o777}, open(sys.argv[1], 'w'))\n"
+    ).encode())
+    assert onboard.run_tool("Codex", "https://example.invalid/setup.py", [str(report)])
+    seen = json.loads(report.read_text())
+    assert os.path.realpath(seen["dir"]) != os.path.realpath(tempfile.gettempdir())
+    assert seen["mode"] == 0o700
+    assert not os.path.exists(seen["dir"])

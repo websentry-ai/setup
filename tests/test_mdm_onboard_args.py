@@ -118,7 +118,7 @@ def test_skip_managed_settings_is_still_appended_only_where_declared():
 
 def _step_timeouts(monkeypatch, argv):
     """Run onboard.main() with downloads and children faked; return each tool
-    step's subprocess timeout, keyed by the temp script's tool slug."""
+    step's subprocess timeout, keyed by the temp dir's tool slug."""
     timeouts = {}
 
     class _Done:
@@ -126,7 +126,7 @@ def _step_timeouts(monkeypatch, argv):
 
     def _fake_run(cmd, *args, timeout=None, **kwargs):
         if cmd and cmd[0] == onboard.sys.executable:
-            slug = os.path.basename(cmd[1])[len("unbound-mdm-"):].rsplit("-", 1)[0]
+            slug = os.path.basename(os.path.dirname(cmd[1]))[len("unbound-mdm-"):].rsplit("-", 1)[0]
             timeouts[slug] = timeout
         return _Done()
 
