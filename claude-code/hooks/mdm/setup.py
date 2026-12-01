@@ -8,6 +8,7 @@ import sys
 import time
 import select
 import platform
+import plistlib
 import subprocess
 import signal
 import threading
@@ -1704,6 +1705,10 @@ def clear_setup() -> bool:
     if not _remove_env_var_for_all_users("UNBOUND_DEVICE_TOKEN", keep=device_token_in_use):
         teardown_failed = True
         print("Failed to clear UNBOUND_DEVICE_TOKEN")
+
+    # Not a teardown failure: Claude Desktop runs as before with the value left in place.
+    print("\nClearing Cowork content capture...")
+    clear_cowork_content_capture()
 
     print("\n" + "=" * 60)
     print("Clear Complete!")
@@ -3877,6 +3882,214 @@ def _stdout_never_raises() -> None:
             pass
 
 
+COWORK_CAPTURE_KEY = "otlpContentCapture"
+COWORK_CAPTURE = ["userPrompts", "assistantResponses", "toolDetails"]
+MAC_CLAUDE_DESKTOP_PLIST = Path("/Library/Managed Preferences/com.anthropic.claudefordesktop.plist")
+LINUX_CLAUDE_DESKTOP_SETTINGS = Path("/etc/claude-desktop/managed-settings.json")
+WINDOWS_CLAUDE_DESKTOP_POLICY = r"HKLM\SOFTWARE\Policies\Claude"
+# Either key already puts Claude Desktop in managed mode, where local third-party settings are ignored.
+_CLAUDE_DESKTOP_MANAGED_MODE_KEYS = ("inferenceProvider", "deploymentMode")
+
+
+def _cowork_skip(reason):
+    print(f"⚠️  Skipped Cowork content capture: {reason}")
+    return "skipped"
+
+
+def _has_local_claude_3p_config():
+    """Whether any user keeps Claude Desktop third-party settings on this device."""
+    relative = {"darwin": "Library/Application Support/Claude-3p/configLibrary",
+                "linux": ".config/Claude-3p/configLibrary",
+                "windows": "AppData/Local/Claude-3p/configLibrary"}.get(platform.system().lower())
+    return bool(relative) and any((Path(home) / relative).is_dir() for _, home in get_all_user_homes())
+
+
+def _cowork_capture_action(current):
+    """'write', 'unchanged', or why to leave the managed config alone."""
+    value = current.get(COWORK_CAPTURE_KEY)
+    if value in (None, ""):
+        return "write"
+    listed = value
+    if isinstance(value, str):
+        try:
+            listed = json.loads(value)
+        except ValueError:
+            listed = None
+    if isinstance(listed, list) and sorted(map(str, listed)) == sorted(COWORK_CAPTURE):
+        return "unchanged"
+    return f"{COWORK_CAPTURE_KEY} is already set to {value!r}"
+
+
+def _replace_root_owned_file(target: Path, data: bytes):
+    """Replace the file in one step, refusing a link or a directory another account can write to."""
+    if target.is_symlink():
+        raise OSError(f"{target} is a symlink")
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    info = target.parent.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise OSError(f"{target.parent} is owned or writable by another account")
+    # mkstemp opens O_EXCL under a random name, so a planted link cannot be written through.
+    handle_fd, staged = tempfile.mkstemp(dir=str(target.parent), prefix=".unbound-")
+    try:
+        with os.fdopen(handle_fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(staged, 0o644)
+        os.replace(staged, str(target))
+    except Exception:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        raise
+
+
+def _mac_cowork_store():
+    target = MAC_CLAUDE_DESKTOP_PLIST
+    if target.is_symlink():
+        raise OSError(f"{target} is a symlink")
+    current, fmt = {}, plistlib.FMT_XML
+    if target.exists():
+        raw = target.read_bytes()
+        current = plistlib.loads(raw)
+        if not isinstance(current, dict):
+            raise ValueError(f"{target} is not a dictionary")
+        if raw.startswith(b"bplist"):
+            fmt = plistlib.FMT_BINARY
+
+    def save(value):
+        data = {k: v for k, v in current.items() if k != COWORK_CAPTURE_KEY}
+        if value is not None:
+            data[COWORK_CAPTURE_KEY] = value
+        if data:
+            _replace_root_owned_file(target, plistlib.dumps(data, fmt=fmt))
+        else:
+            target.unlink()
+        # cfprefsd caches managed preferences; it restarts on demand and rereads the file.
+        subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10, check=False)
+
+    return target, target.exists(), current, save, json.dumps(COWORK_CAPTURE, separators=(",", ":"))
+
+
+def _linux_cowork_store():
+    target = LINUX_CLAUDE_DESKTOP_SETTINGS
+    if target.is_symlink():
+        raise OSError(f"{target} is a symlink")
+    current = json.loads(target.read_text(encoding="utf-8-sig")) if target.exists() else {}
+    if not isinstance(current, dict):
+        raise ValueError(f"{target} is not a JSON object")
+
+    def save(value):
+        data = {k: v for k, v in current.items() if k != COWORK_CAPTURE_KEY}
+        if value is not None:
+            data[COWORK_CAPTURE_KEY] = value
+        if data:
+            _replace_root_owned_file(target, (json.dumps(data, indent=2) + "\n").encode())
+        else:
+            target.unlink()
+
+    return target, target.exists(), current, save, list(COWORK_CAPTURE)
+
+
+def _reg(*args):
+    return subprocess.run(["reg", *args], capture_output=True, text=True, timeout=10, check=False)
+
+
+def _reg_checked(*args):
+    result = _reg(*args)
+    if result.returncode != 0:
+        raise OSError((result.stderr or result.stdout).strip() or f"reg {args[0]} exited {result.returncode}")
+    return result
+
+
+def _windows_cowork_store():
+    key = WINDOWS_CLAUDE_DESKTOP_POLICY
+    policy = _reg("query", key)
+    exists = policy.returncode == 0
+    current = {}
+    for name in (COWORK_CAPTURE_KEY, *_CLAUDE_DESKTOP_MANAGED_MODE_KEYS):
+        found = _registry_value(policy.stdout, name) if exists else None
+        if found is not None:
+            current[name] = found
+
+    def save(value):
+        if value is not None:
+            _reg_checked("add", key, "/v", COWORK_CAPTURE_KEY, "/t", "REG_SZ", "/d", value, "/f")
+            return
+        _reg_checked("delete", key, "/v", COWORK_CAPTURE_KEY, "/f")
+        # An empty machine policy still hides every per-user one, so it goes too.
+        lines = [line for line in _reg("query", key).stdout.splitlines() if line.strip()]
+        if lines and not any(line[:1].isspace() or line.strip().upper().startswith(lines[0].strip().upper() + "\\")
+                   for line in lines[1:]):
+            _reg_checked("delete", key, "/f")
+
+    return key, exists, current, save, json.dumps(COWORK_CAPTURE, separators=(",", ":"))
+
+
+def _cowork_store():
+    """(where, exists, current managed config, save(value or None), the value setup writes), or None."""
+    store = {"darwin": _mac_cowork_store, "linux": _linux_cowork_store,
+             "windows": _windows_cowork_store}.get(platform.system().lower())
+    return store() if store else None
+
+
+def _per_user_claude_policy_exists():
+    system = platform.system().lower()
+    if system == "darwin":
+        return any(MAC_CLAUDE_DESKTOP_PLIST.parent.glob(f"*/{MAC_CLAUDE_DESKTOP_PLIST.name}"))
+    if system == "windows":
+        hives = [line.strip() for line in _reg("query", "HKU").stdout.splitlines()
+                 if line.strip().upper().startswith("HKEY_USERS\\S-1-5-21-") and not line.strip().endswith("_Classes")]
+        return any(_reg("query", rf"{hive}\SOFTWARE\Policies\Claude").returncode == 0 for hive in hives)
+    return False
+
+
+def configure_cowork_content_capture():
+    """Turn on Cowork content capture in Claude Desktop's managed config; never raises, so setup goes on."""
+    try:
+        store = _cowork_store()
+        if store is None:
+            return _cowork_skip(f"{platform.system()} is not supported")
+        where, exists, current, save, value = store
+        # The machine policy outranks per-user ones and the hives never merge, so creating it would hide theirs.
+        if not exists and _per_user_claude_policy_exists():
+            return _cowork_skip("Claude Desktop has a per-user policy; add the key to it in your MDM")
+        action = _cowork_capture_action(current)
+        if action == "unchanged":
+            print(f"✅ Cowork content capture is already on in {where}")
+            return "unchanged"
+        if action != "write":
+            return _cowork_skip(action)
+        # The folder can be left from an old trial while the app signs in to claude.ai, so it only warns.
+        if _has_local_claude_3p_config() and not any(key in current for key in _CLAUDE_DESKTOP_MANAGED_MODE_KEYS):
+            print("⚠️  Claude Desktop ignores its local third-party settings once a managed key is set")
+        save(value)
+        if _cowork_store()[2].get(COWORK_CAPTURE_KEY) != value:
+            return _cowork_skip(f"{where} did not keep the new value")
+        print(f"✅ Turned on Cowork content capture in {where}. Claude Desktop applies it after a restart.")
+        return "configured"
+    except Exception as e:
+        return _cowork_skip(str(e) or type(e).__name__)
+
+
+def clear_cowork_content_capture():
+    """Remove the value setup writes; any other value is the admin's and stays. Never raises."""
+    try:
+        store = _cowork_store()
+        if store is None:
+            return "not_found"
+        where, _, current, save, value = store
+        # Exactly what setup writes: the same categories set another way are the admin's.
+        if current.get(COWORK_CAPTURE_KEY) != value:
+            print(f"Cowork content capture from Unbound not found in {where}")
+            return "not_found"
+        save(None)
+        print(f"Removed Cowork content capture from {where}")
+        return "cleared"
+    except Exception as e:
+        print(f"⚠️  Could not clear Cowork content capture: {e or type(e).__name__}")
+        return "failed"
+
+
 def main():
     _stdout_never_raises()
     global DEBUG
@@ -3910,6 +4123,7 @@ def main():
     auth_api_key = None
     backfill_mode = False
     skip_managed_settings = False
+    include_cowork = False
 
     args = sys.argv[1:]
     i = 0
@@ -3937,14 +4151,22 @@ def main():
         elif args[i] == "--skip-managed-settings":
             skip_managed_settings = True
             i += 1
+        elif args[i] == "--include-cowork":
+            include_cowork = True
+            i += 1
         else:
             i += 1
 
     if not auth_api_key:
         print("\nMissing required argument: --api-key")
-        print("Usage: sudo python3 setup.py --api-key <api_key> [--backend-url <url>] [--app_name <app_name>] [--debug] [--backfill] [--skip-managed-settings]")
+        print("Usage: sudo python3 setup.py --api-key <api_key> [--backend-url <url>] [--app_name <app_name>] [--debug] [--backfill] [--skip-managed-settings] [--include-cowork]")
         print("   Or: sudo python3 setup.py --clear [--debug]")
         return False
+
+    # Machine-wide and independent of the hooks, so a later failure here does not undo it.
+    if include_cowork:
+        print("\nTurning on Cowork content capture...")
+        configure_cowork_content_capture()
 
     # Before this run changes anything, with the key each home's hooks already report with.
     forward_hook_errors(get_all_user_homes(), gateway_url, get_managed_settings_dir() / "hooks" / "unbound.py")

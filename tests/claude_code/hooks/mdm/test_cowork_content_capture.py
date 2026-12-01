@@ -1,0 +1,456 @@
+"""--include-cowork turns on Cowork content capture in Claude Desktop's managed config.
+
+Each OS writer runs for real against a sandbox path: the plist or JSON file is read, merged and
+replaced on disk, and only reg.exe and killall are faked. Every failure must come back as
+"skipped" so the rest of setup goes on.
+"""
+import json
+import os
+import plistlib
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from tests.conftest import load_module
+
+mdm = load_module("claude-code/hooks/mdm/setup.py")
+
+WANTED = '["userPrompts","assistantResponses","toolDetails"]'
+USER_HIVE = "HKEY_USERS\\S-1-5-21-1-1001"
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    home = tmp_path / "home" / "alice"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(mdm, "get_all_user_homes", lambda: [("alice", str(home))])
+    return home
+
+
+@pytest.fixture
+def mac(tmp_path, monkeypatch, homes):
+    prefs = tmp_path / "Managed Preferences"
+    prefs.mkdir()
+    prefs.chmod(0o755)
+    target = prefs / "com.anthropic.claudefordesktop.plist"
+    calls = []
+    monkeypatch.setattr(mdm, "MAC_CLAUDE_DESKTOP_PLIST", target)
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(mdm.subprocess, "run",
+                        lambda cmd, **k: calls.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+    return SimpleNamespace(target=target, prefs=prefs, home=homes, calls=calls)
+
+
+def _plist(path):
+    return plistlib.loads(path.read_bytes())
+
+
+def _local_3p(home, system):
+    rel = {"Darwin": "Library/Application Support/Claude-3p/configLibrary",
+           "Linux": ".config/Claude-3p/configLibrary"}[system]
+    (home / rel).mkdir(parents=True)
+
+
+# --- macOS ---------------------------------------------------------------------------------------
+
+def test_mac_creates_the_plist_when_absent(mac):
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert _plist(mac.target) == {"otlpContentCapture": WANTED}
+    assert oct(mac.target.stat().st_mode & 0o777) == "0o644"
+    assert ["killall", "cfprefsd"] in mac.calls
+
+
+def test_mac_creates_the_folder_when_absent(mac):
+    mac.prefs.rmdir()
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert _plist(mac.target)["otlpContentCapture"] == WANTED
+
+
+def test_mac_keeps_the_admin_keys_already_there(mac):
+    mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True}))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert _plist(mac.target) == {"disableAutoUpdates": True, "otlpContentCapture": WANTED}
+
+
+def test_mac_keeps_a_binary_plist_binary(mac):
+    mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True}, fmt=plistlib.FMT_BINARY))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert mac.target.read_bytes().startswith(b"bplist")
+
+
+def test_mac_an_empty_string_counts_as_unset(mac):
+    mac.target.write_bytes(plistlib.dumps({"otlpContentCapture": ""}))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert _plist(mac.target)["otlpContentCapture"] == WANTED
+
+
+@pytest.mark.parametrize("value", [
+    WANTED,
+    '["toolDetails", "userPrompts", "assistantResponses"]',
+    ["userPrompts", "assistantResponses", "toolDetails"],
+], ids=["same-string", "reordered-string", "native-array"])
+def test_mac_leaves_the_same_value_untouched(mac, value):
+    mac.target.write_bytes(plistlib.dumps({"otlpContentCapture": value}))
+    before = mac.target.read_bytes()
+    assert mdm.configure_cowork_content_capture() == "unchanged"
+    assert mac.target.read_bytes() == before
+    assert mac.calls == []
+
+
+@pytest.mark.parametrize("value", ['["userPrompts","toolDetails"]', "[]", "not json"],
+                         ids=["other-categories", "explicitly-off", "garbage"])
+def test_mac_never_overrides_an_admin_value(mac, value):
+    mac.target.write_bytes(plistlib.dumps({"otlpContentCapture": value}))
+    before = mac.target.read_bytes()
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert mac.target.read_bytes() == before
+
+
+def test_mac_a_corrupt_plist_is_left_alone(mac):
+    mac.target.write_bytes(b"not a plist")
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert mac.target.read_bytes() == b"not a plist"
+
+
+def test_mac_a_symlinked_plist_is_refused(mac, tmp_path):
+    elsewhere = tmp_path / "elsewhere.plist"
+    elsewhere.write_bytes(plistlib.dumps({"disableAutoUpdates": True}))
+    mac.target.symlink_to(elsewhere)
+    before = elsewhere.read_bytes()
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert mac.target.is_symlink() and elsewhere.read_bytes() == before
+
+
+def test_mac_a_folder_others_can_write_is_refused(mac):
+    mac.prefs.chmod(0o777)
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert not mac.target.exists()
+
+
+def test_mac_a_permission_error_skips_and_leaves_no_staged_file(mac, monkeypatch):
+    mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True}))
+    before = mac.target.read_bytes()
+
+    def denied(*a, **k):
+        raise PermissionError("Operation not permitted")
+    monkeypatch.setattr(mdm.os, "replace", denied)
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert mac.target.read_bytes() == before
+    assert [p.name for p in mac.prefs.iterdir()] == [mac.target.name]
+
+
+def test_mac_an_unreadable_plist_skips(mac):
+    if os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    mac.target.write_bytes(plistlib.dumps({}))
+    mac.target.chmod(0o000)
+    try:
+        assert mdm.configure_cowork_content_capture() == "skipped"
+    finally:
+        mac.target.chmod(0o644)
+
+
+def test_mac_a_write_that_does_not_stick_is_reported(mac, monkeypatch):
+    monkeypatch.setattr(mdm, "_replace_root_owned_file", lambda target, data: None)
+    assert mdm.configure_cowork_content_capture() == "skipped"
+
+
+def test_mac_a_per_user_profile_alone_is_left_to_the_admin(mac):
+    user_dir = mac.prefs / "alice"
+    user_dir.mkdir()
+    (user_dir / mac.target.name).write_bytes(plistlib.dumps({"disableAutoUpdates": True}))
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert not mac.target.exists()
+
+
+def test_mac_local_third_party_settings_warn_but_still_write(mac, capsys):
+    _local_3p(mac.home, "Darwin")
+    mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True}))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert _plist(mac.target)["otlpContentCapture"] == WANTED
+    assert "ignores its local third-party settings" in capsys.readouterr().out
+
+
+def test_mac_no_warning_when_already_in_managed_mode(mac, capsys):
+    _local_3p(mac.home, "Darwin")
+    mac.target.write_bytes(plistlib.dumps({"inferenceProvider": "bedrock"}))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert _plist(mac.target) == {"inferenceProvider": "bedrock", "otlpContentCapture": WANTED}
+    assert "third-party" not in capsys.readouterr().out
+
+
+# --- Linux ---------------------------------------------------------------------------------------
+
+@pytest.fixture
+def linux(tmp_path, monkeypatch, homes):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    etc.chmod(0o755)
+    target = etc / "claude-desktop" / "managed-settings.json"
+    monkeypatch.setattr(mdm, "LINUX_CLAUDE_DESKTOP_SETTINGS", target)
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Linux")
+    return SimpleNamespace(target=target, home=homes)
+
+
+def test_linux_creates_the_folder_and_file(linux):
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert json.loads(linux.target.read_text()) == {
+        "otlpContentCapture": ["userPrompts", "assistantResponses", "toolDetails"]}
+    assert oct(linux.target.parent.stat().st_mode & 0o777) == "0o755"
+    assert oct(linux.target.stat().st_mode & 0o777) == "0o644"
+
+
+def test_linux_keeps_the_admin_keys_already_there(linux):
+    linux.target.parent.mkdir(mode=0o755)
+    linux.target.write_text(json.dumps({"inferenceProvider": "gateway"}))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert json.loads(linux.target.read_text())["inferenceProvider"] == "gateway"
+
+
+def test_linux_leaves_the_same_value_untouched(linux):
+    linux.target.parent.mkdir(mode=0o755)
+    linux.target.write_text(json.dumps({"otlpContentCapture": ["userPrompts", "assistantResponses", "toolDetails"]}))
+    before = linux.target.read_text()
+    assert mdm.configure_cowork_content_capture() == "unchanged"
+    assert linux.target.read_text() == before
+
+
+@pytest.mark.parametrize("body", ["{not json", "[1, 2]"], ids=["invalid-json", "not-an-object"])
+def test_linux_a_file_we_cannot_use_is_left_alone(linux, body):
+    linux.target.parent.mkdir(mode=0o755)
+    linux.target.write_text(body)
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert linux.target.read_text() == body
+
+
+def test_linux_local_third_party_settings_warn_but_still_write(linux, capsys):
+    _local_3p(linux.home, "Linux")
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert "ignores its local third-party settings" in capsys.readouterr().out
+
+
+# --- Windows -------------------------------------------------------------------------------------
+
+class FakeRegistry:
+    """reg.exe over a dict: the machine policy, per-user policies, and a switch to fail writes."""
+
+    def __init__(self, machine=None, user_hives=(), add_fails=False, delete_fails=False):
+        self.machine, self.user_hives, self.adds = machine, list(user_hives), []
+        self.add_fails, self.delete_fails = add_fails, delete_fails
+
+    def __call__(self, *args):
+        def ok(out=""):
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        missing = SimpleNamespace(returncode=1, stdout="", stderr="ERROR: The system was unable to find the key")
+        key = mdm.WINDOWS_CLAUDE_DESKTOP_POLICY
+        if args[0] == "add":
+            self.adds.append(args)
+            if self.add_fails:
+                return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied.")
+            self.machine = dict(self.machine or {}, **{args[3]: args[7]})
+            return ok("The operation completed successfully.")
+        if args[0] == "delete":
+            if self.delete_fails:
+                return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied.")
+            if len(args) > 3:
+                self.machine.pop(args[3])
+            else:
+                self.machine = None
+            return ok("The operation completed successfully.")
+        if args[1] == key:
+            if self.machine is None:
+                return missing
+            names = [args[3]] if len(args) > 2 else list(self.machine)
+            lines = [f"    {n}    REG_SZ    {self.machine[n]}" for n in names if n in self.machine]
+            return ok("\n".join([key.replace("HKLM", "HKEY_LOCAL_MACHINE")] + lines))
+        if args[1] == "HKU":
+            return ok("\n".join(["HKEY_USERS\\.DEFAULT", "HKEY_USERS\\S-1-5-18", USER_HIVE, USER_HIVE + "_Classes"]))
+        if args[1].endswith("\\SOFTWARE\\Policies\\Claude"):
+            return ok() if args[1].rsplit("\\SOFTWARE", 1)[0] in self.user_hives else missing
+        raise AssertionError(args)
+
+
+@pytest.fixture
+def windows(monkeypatch, homes):
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Windows")
+
+    def install(registry):
+        monkeypatch.setattr(mdm, "_reg", registry)
+        return registry
+    return install
+
+
+def test_windows_creates_the_machine_policy_value(windows):
+    reg = windows(FakeRegistry())
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert reg.adds == [("add", mdm.WINDOWS_CLAUDE_DESKTOP_POLICY, "/v", "otlpContentCapture",
+                         "/t", "REG_SZ", "/d", WANTED, "/f")]
+
+
+def test_windows_adds_beside_existing_policy_values(windows):
+    reg = windows(FakeRegistry(machine={"disableAutoUpdates": "true"}))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert reg.machine == {"disableAutoUpdates": "true", "otlpContentCapture": WANTED}
+
+
+def test_windows_leaves_the_same_value_untouched(windows):
+    reg = windows(FakeRegistry(machine={"otlpContentCapture": WANTED}))
+    assert mdm.configure_cowork_content_capture() == "unchanged"
+    assert reg.adds == []
+
+
+def test_windows_never_overrides_an_admin_value(windows):
+    reg = windows(FakeRegistry(machine={"otlpContentCapture": "[]"}))
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert reg.adds == []
+
+
+def test_windows_a_per_user_policy_alone_is_left_to_the_admin(windows):
+    reg = windows(FakeRegistry(user_hives=[USER_HIVE]))
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert reg.adds == []
+
+
+def test_windows_a_failed_write_skips(windows):
+    windows(FakeRegistry(add_fails=True))
+    assert mdm.configure_cowork_content_capture() == "skipped"
+
+
+def test_windows_without_reg_exe_skips(windows):
+    def no_reg(*args):
+        raise FileNotFoundError("reg")
+    windows(no_reg)
+    assert mdm.configure_cowork_content_capture() == "skipped"
+
+
+# --- every OS ------------------------------------------------------------------------------------
+
+def test_an_unsupported_os_skips(monkeypatch, homes):
+    monkeypatch.setattr(mdm.platform, "system", lambda: "FreeBSD")
+    assert mdm.configure_cowork_content_capture() == "skipped"
+
+
+def test_an_unexpected_error_skips_instead_of_raising(mac, monkeypatch):
+    def boom():
+        raise RuntimeError("home listing failed")
+    monkeypatch.setattr(mdm, "get_all_user_homes", boom)
+    assert mdm.configure_cowork_content_capture() == "skipped"
+
+
+# --- clear ---------------------------------------------------------------------------------------
+
+def test_clear_mac_removes_the_file_when_only_our_value_was_in_it(mac):
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert not mac.target.exists()
+
+
+def test_clear_mac_keeps_the_admin_keys(mac):
+    mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True, "otlpContentCapture": WANTED}))
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert _plist(mac.target) == {"disableAutoUpdates": True}
+
+
+@pytest.mark.parametrize("contents", [None, {"disableAutoUpdates": True}, {"otlpContentCapture": "[]"},
+                                      {"otlpContentCapture": '["userPrompts"]'},
+                                      {"otlpContentCapture": ["userPrompts", "assistantResponses", "toolDetails"]},
+                                      {"otlpContentCapture": '["toolDetails","userPrompts","assistantResponses"]'}],
+                         ids=["no-file", "no-key", "admin-off", "admin-other", "admin-same-as-array",
+                              "admin-same-reordered"])
+def test_clear_mac_leaves_anything_it_did_not_write(mac, contents):
+    if contents is not None:
+        mac.target.write_bytes(plistlib.dumps(contents))
+    before = mac.target.read_bytes() if contents is not None else None
+    assert mdm.clear_cowork_content_capture() == "not_found"
+    assert (mac.target.read_bytes() if mac.target.exists() else None) == before
+
+
+@pytest.mark.parametrize("break_it", ["corrupt", "symlink", "permission"])
+def test_clear_mac_failures_never_raise(mac, monkeypatch, tmp_path, break_it):
+    if break_it == "corrupt":
+        mac.target.write_bytes(b"not a plist")
+    elif break_it == "symlink":
+        elsewhere = tmp_path / "elsewhere.plist"
+        elsewhere.write_bytes(plistlib.dumps({"otlpContentCapture": WANTED, "disableAutoUpdates": True}))
+        mac.target.symlink_to(elsewhere)
+    else:
+        mac.target.write_bytes(plistlib.dumps({"otlpContentCapture": WANTED, "disableAutoUpdates": True}))
+
+        def denied(*a, **k):
+            raise PermissionError("Operation not permitted")
+        monkeypatch.setattr(mdm.os, "replace", denied)
+    assert mdm.clear_cowork_content_capture() == "failed"
+
+
+def test_clear_linux_keeps_the_admin_keys(linux):
+    linux.target.parent.mkdir(mode=0o755)
+    linux.target.write_text(json.dumps({"inferenceProvider": "gateway",
+                                        "otlpContentCapture": ["userPrompts", "assistantResponses", "toolDetails"]}))
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert json.loads(linux.target.read_text()) == {"inferenceProvider": "gateway"}
+
+
+def test_clear_linux_removes_the_file_when_only_our_value_was_in_it(linux):
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert not linux.target.exists()
+
+
+def test_clear_windows_removes_the_key_it_emptied(windows):
+    reg = windows(FakeRegistry(machine={"otlpContentCapture": WANTED}))
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert reg.machine is None
+
+
+def test_clear_windows_keeps_the_admin_values(windows):
+    reg = windows(FakeRegistry(machine={"disableAutoUpdates": "true", "otlpContentCapture": WANTED}))
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert reg.machine == {"disableAutoUpdates": "true"}
+
+
+def test_clear_windows_leaves_an_admin_value(windows):
+    reg = windows(FakeRegistry(machine={"otlpContentCapture": "[]"}))
+    assert mdm.clear_cowork_content_capture() == "not_found"
+    assert reg.machine == {"otlpContentCapture": "[]"}
+
+
+def test_clear_windows_a_failed_delete_never_raises(windows):
+    windows(FakeRegistry(machine={"otlpContentCapture": WANTED}, delete_fails=True))
+    assert mdm.clear_cowork_content_capture() == "failed"
+
+
+def test_clear_setup_runs_it_and_a_failure_does_not_fail_the_clear(monkeypatch):
+    called = []
+    monkeypatch.setattr(mdm, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(mdm, "get_all_user_homes", lambda: [])
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(mdm, "clear_managed_hooks", lambda: "not_found")
+    monkeypatch.setattr(mdm, "_remove_env_var_for_all_users", lambda *a, **k: True)
+    monkeypatch.setattr(mdm, "clear_cowork_content_capture", lambda: called.append(True) or "failed")
+    assert mdm.clear_setup() is True
+    assert called == [True]
+
+
+# --- main() --------------------------------------------------------------------------------------
+
+@pytest.fixture
+def main_run(monkeypatch):
+    called = []
+    monkeypatch.setattr(mdm, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(mdm, "forward_hook_errors", lambda *a, **k: None)
+    monkeypatch.setattr(mdm, "get_all_user_homes", lambda: [])
+    # Setup stops at the first network step; the capture must already have run.
+    monkeypatch.setattr(mdm, "get_device_identifier", lambda: None)
+    monkeypatch.setattr(mdm, "configure_cowork_content_capture", lambda: called.append(True) or "skipped")
+
+    def run(*flags):
+        called.clear()
+        monkeypatch.setattr(sys, "argv", ["setup.py", "--api-key", "K", *flags])
+        return mdm.main(), list(called)
+    return run
+
+
+def test_main_runs_the_capture_only_when_asked(main_run):
+    assert main_run() == (False, [])
+    assert main_run("--include-cowork") == (False, [True])
