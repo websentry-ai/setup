@@ -191,6 +191,10 @@ function Main {
             $pythonArgs += "--clear"
             $pythonArgs += "--initiated-by"
             $pythonArgs += "mdm"
+            # The admin key goes to the clear in env, never argv; onboard.py takes it out of env.
+            if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
+                $env:UNBOUND_MDM_KEY = $ApiKey
+            }
         } else {
             $pythonArgs += "--api-key"
             $pythonArgs += $ApiKey
@@ -246,6 +250,7 @@ function Main {
         }
 
     } finally {
+        Remove-Item Env:UNBOUND_MDM_KEY -ErrorAction SilentlyContinue
         # Clean up temporary files
         if (Test-Path $tempFile) {
             Remove-Item $tempFile -ErrorAction SilentlyContinue

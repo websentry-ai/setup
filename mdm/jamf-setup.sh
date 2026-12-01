@@ -74,9 +74,14 @@ run_with_timeout() {
 }
 
 # A runtime released before clear took --initiated-by exits 2 on it, so run the plain clear then.
+# The admin key goes to the clear in env, never argv, and only to that one command; an older runtime ignores it.
 clear_with_binary() {
   local rc=0
-  run_with_timeout 300 "$1" clear --initiated-by mdm || rc=$?
+  if [[ -n "${API_KEY:-}" ]]; then
+    UNBOUND_MDM_KEY="$API_KEY" run_with_timeout 300 "$1" clear --initiated-by mdm || rc=$?
+  else
+    run_with_timeout 300 "$1" clear --initiated-by mdm || rc=$?
+  fi
   [[ $rc -eq 2 ]] || return "$rc"
   run_with_timeout 300 "$1" clear
 }

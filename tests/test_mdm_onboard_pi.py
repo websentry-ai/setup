@@ -342,7 +342,7 @@ def _run_main(monkeypatch, argv, detected, tool_result=lambda name: True):
     True/False, or a callable installed as onboard.pi_detected."""
     calls = []
 
-    def _run_tool(name, url, args):
+    def _run_tool(name, url, args, env=None):
         calls.append((name, url, list(args)))
         return tool_result(name)
 

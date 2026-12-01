@@ -44,12 +44,42 @@ def test_every_tool_s_clear_is_marked_as_the_mdm_s(monkeypatch):
     """Each installer reports an unattended root clear with this flag as an admin removal."""
     calls = {}
     monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
-    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args: calls.setdefault(name, args) or True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: calls.setdefault(name, args) or True)
     monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--clear"])
     assert onboard.main() == 0
     assert len(calls) == len(onboard.TOOLS) + 1  # pi's clear always runs
     assert all(args == ["--clear", "--initiated-by", "mdm"] for args in calls.values()), calls
+
+
+@pytest.mark.parametrize("argv, handed, key", [
+    (["--clear", "--api-key", "MDM-KEY"], {}, "MDM-KEY"),
+    (["--clear"], {"UNBOUND_MDM_KEY": "MDM-KEY"}, "MDM-KEY"),  # onboard.ps1 hands it over in env
+    (["--clear"], {}, None),
+])
+def test_each_clear_gets_the_admin_key_in_env_never_argv(monkeypatch, argv, handed, key):
+    seen = {}
+    for name, value in handed.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(
+        name, (list(args), (env or {}).get("UNBOUND_MDM_KEY"), os.environ.get("UNBOUND_MDM_KEY"))) or True)
+    monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py"] + argv)
+    assert onboard.main() == 0
+    assert len(seen) == len(onboard.TOOLS) + 1
+    # (argv, the key in the child's env, the key left in onboard's own env, where other children would see it)
+    assert all(v == (["--clear", "--initiated-by", "mdm"], key, None) for v in seen.values()), seen
+
+
+def test_setup_gets_no_admin_key_in_env(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, env) or True)
+    monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: None)
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "MDM-KEY"])
+    assert onboard.main() == 0
+    assert set(seen.values()) == {None}
 
 
 @pytest.mark.parametrize("argv, expected", [
@@ -80,7 +110,7 @@ def test_unresolvable_owner_skips_discovery_without_failing_the_enrollment(monke
     because the owner key could not be resolved. `unbound-hook setup` returns
     ("skipped", ...) here; this path has to agree."""
     monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
-    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: True)
     monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: None)
     monkeypatch.setattr(onboard, "run_discovery", lambda *a: pytest.fail("no key, no scan"))
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "K"])
@@ -93,7 +123,7 @@ def test_unresolvable_owner_skips_discovery_without_failing_the_enrollment(monke
 
 def test_a_scan_that_actually_fails_is_still_a_failure(monkeypatch, capsys):
     monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
-    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: True)
     monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: "owner-key")
     monkeypatch.setattr(onboard, "run_discovery", lambda *a: False)
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "K"])

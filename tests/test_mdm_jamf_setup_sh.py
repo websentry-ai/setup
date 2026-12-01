@@ -59,6 +59,11 @@ class Sandbox:
         return subprocess.run([BASH, str(self.script), *args], env=env,
                               capture_output=True, text=True, timeout=60)
 
+    def hook_env(self):
+        """UNBOUND_MDM_KEY as each hook call saw it."""
+        log = self.root / "hook-env.log"
+        return log.read_text().splitlines() if log.exists() else []
+
     def _records(self, name):
         log = self.root / name
         if not log.exists():
@@ -184,6 +189,14 @@ def test_clear_marks_the_removal_as_the_mdm_s_and_sends_nothing_itself(sandbox, 
     assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]]
     assert not sandbox.prefix.exists()
     assert sandbox.curl_calls() == []
+
+
+@pytest.mark.parametrize("key, seen", [("MDM-KEY", "MDM-KEY"), ("", "<unset>")])
+def test_clear_hands_the_admin_key_over_in_env_never_argv(sandbox, key, seen):
+    result = sandbox.run(*jamf(key, "", "", "", "clear"))
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]], "the key is never on argv"
+    assert sandbox.hook_env() == [seen]
 
 
 def test_clear_falls_back_to_a_plain_clear_on_an_older_runtime(tmp_path):

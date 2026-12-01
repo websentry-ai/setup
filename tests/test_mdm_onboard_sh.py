@@ -80,6 +80,7 @@ STUBS = {
 
 HOOK_STUB = (
     '#!/bin/bash\n'
+    'printf \'%s\\n\' "${UNBOUND_MDM_KEY-<unset>}" >> "$SANDBOX/hook-env.log"\n'
     'printf \'%s\\0\' "$@" >> "$SANDBOX/hook-argv.log"\n'
     'printf \'\\n\' >> "$SANDBOX/hook-argv.log"\n'
     'exit 0\n'
@@ -89,6 +90,7 @@ HOOK_STUB = (
 # A runtime released before clear took --initiated-by: it refuses any clear argument but --debug.
 OLD_CLEAR_HOOK_STUB = (
     '#!/bin/bash\n'
+    'printf \'%s\\n\' "${UNBOUND_MDM_KEY-<unset>}" >> "$SANDBOX/hook-env.log"\n'
     'printf \'%s\\0\' "$@" >> "$SANDBOX/hook-argv.log"\n'
     'printf \'\\n\' >> "$SANDBOX/hook-argv.log"\n'
     'if [[ "$1" == clear ]]; then\n'
@@ -163,6 +165,11 @@ class Sandbox:
 
     def hook_calls(self):
         return self._records("hook-argv.log")
+
+    def hook_env(self):
+        """UNBOUND_MDM_KEY as each hook call saw it."""
+        log = self.root / "hook-env.log"
+        return log.read_text().splitlines() if log.exists() else []
 
     def curl_calls(self):
         return self._records("curl.log")
@@ -303,6 +310,28 @@ def test_clear_falls_back_to_a_plain_clear_on_an_older_runtime(tmp_path):
     assert (tmp_path / "old-clear-ran").exists()
     assert "binary teardown complete" in result.stdout
     assert "UNBOUND_CLEAR_OK" in result.stdout
+
+
+@pytest.mark.parametrize("args, key", [(("--clear", "--api-key", "MDM-KEY"), "MDM-KEY"), (("--clear",), "<unset>")])
+def test_clear_hands_the_admin_key_over_in_env_never_argv(sandbox, args, key):
+    result = sandbox.run(*args)
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]], "the key is never on argv"
+    assert sandbox.hook_env() == [key]
+
+
+def test_an_older_runtime_with_the_key_still_clears(tmp_path):
+    """It doesn't know UNBOUND_MDM_KEY and ignores it; the exit-2 fallback is unchanged."""
+    sandbox = Sandbox(tmp_path, hook_body=OLD_CLEAR_HOOK_STUB)
+    result = sandbox.run("--clear", "--api-key", "MDM-KEY")
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"], ["clear"]]
+    assert (tmp_path / "old-clear-ran").exists()
+
+
+def test_setup_never_hands_the_key_over_in_env(sandbox):
+    _setup_argv(sandbox, "--api-key", "MDM-KEY")
+    assert set(sandbox.hook_env()) == {"<unset>"}
 
 
 def test_jamf_clear_ignores_parameter_11(sandbox):

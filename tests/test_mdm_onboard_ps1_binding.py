@@ -18,7 +18,8 @@ pytestmark = pytest.mark.skipif(
     reason="onboard.ps1 runs under Windows PowerShell",
 )
 
-_STUB = 'import sys\nprint("STUB-RAN " + " ".join(sys.argv[1:]))\n'
+_STUB = ('import os, sys\nprint("STUB-RAN " + " ".join(sys.argv[1:]))\n'
+         'print("STUB-KEY " + os.environ.get("UNBOUND_MDM_KEY", "<unset>"))\n')
 
 
 def _run_onboard(tmp_path, args: str, as_scriptblock: bool = False) -> tuple[int, str]:
@@ -92,3 +93,16 @@ def test_deployed_form_still_onboards_as_a_scriptblock(tmp_path):
     code, out = _run_onboard(tmp_path, f"-ApiKey test-key -BackendUrl {_B}", as_scriptblock=True)
     assert code == 0, out
     assert _forwarded(out) == [f"--api-key test-key --backend-url {_B}"], out
+
+
+@pytest.mark.parametrize("args, key", [
+    ("-Clear -ApiKey test-key", "test-key"),
+    ("-Clear", "<unset>"),
+    ("-ApiKey test-key", "<unset>"),
+], ids=["clear-with-key", "clear-without-key", "setup"])
+def test_only_a_clear_hands_the_admin_key_to_python_in_env(tmp_path, args, key):
+    code, out = _run_onboard(tmp_path, args)
+    assert code == 0, out
+    assert [line[len("STUB-KEY "):].strip() for line in out.splitlines() if line.startswith("STUB-KEY")] == [key]
+    if "-Clear" in args:
+        assert _forwarded(out) == ["--clear --initiated-by mdm"], "the key is never on argv"
