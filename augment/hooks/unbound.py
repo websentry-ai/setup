@@ -3295,7 +3295,8 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
                 )
                 candidates.extend(_git_path_opt_targets(command, shell_dir))
                 shell_dir = _next_shell_dir(command, shell_dir)
-                if not candidates and shell_dir:
+                if shell_dir:
+                    # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
                     candidates.append(shell_dir)
         for candidate in candidates:
             root = _find_git_root(candidate)
@@ -10266,7 +10267,8 @@ def _dispatch_discovery() -> None:
             popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                             "stdin": subprocess.DEVNULL, "close_fds": True,
                             "env": {**os.environ, "UNBOUND_API_KEY": api_key,
-                                    "UNBOUND_DOMAIN": backend_url}}
+                                    "UNBOUND_DOMAIN": backend_url,
+                                    "UNBOUND_SCAN_SOURCE": "session_start"}}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             else:

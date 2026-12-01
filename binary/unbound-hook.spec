@@ -39,7 +39,7 @@ VENDORED = [
 # winreg/ctypes guarded by platform checks at runtime and excluded on mac).
 HIDDEN = [
     "base64", "collections", "ctypes", "datetime", "hashlib", "json",
-    "pathlib", "pickle", "platform", "pwd", "re", "shutil", "socket",
+    "pathlib", "pickle", "platform", "plistlib", "pwd", "re", "shutil", "socket",
     "shlex", "sqlite3", "stat", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
     "urllib", "urllib.request", "urllib.error", "importlib.util",
 ]

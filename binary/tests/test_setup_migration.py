@@ -10,6 +10,7 @@ import io
 import json
 import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -1271,6 +1272,26 @@ def test_skip_managed_settings_flag_is_accepted_by_the_parser(env):
     opts = setup_cmd._parse_args(["--api-key", "k", "--skip-managed-settings"])
     assert opts is not None and opts["skip_managed_settings"] is True
     assert setup_cmd._parse_args(["--api-key", "k"])["skip_managed_settings"] is False
+
+
+def test_include_cowork_flag_is_accepted_by_the_parser():
+    assert setup_cmd._parse_args(["--api-key", "k", "--include-cowork"])["include_cowork"] is True
+    assert setup_cmd._parse_args(["--api-key", "k"])["include_cowork"] is False
+
+
+def test_include_cowork_runs_before_the_steps_that_can_defer_claude_code(monkeypatch):
+    calls = []
+    fake = types.SimpleNamespace(
+        configure_cowork_content_capture=lambda: calls.append("cowork") or "skipped",
+        normalize_url=lambda url: url,
+        get_device_identifier=lambda: None)
+    monkeypatch.setattr(setup_cmd, "_module", lambda tool: fake)
+    opts = setup_cmd._parse_args(["--api-key", "k", "--include-cowork"])
+    assert setup_cmd._setup_claude_code(opts)[0] == "deferred"
+    assert calls == ["cowork"]
+    calls.clear()
+    setup_cmd._setup_claude_code(setup_cmd._parse_args(["--api-key", "k"]))
+    assert calls == []
 
 
 # The discovery key is retired. Legacy Jamf policies still pass it to the binary,

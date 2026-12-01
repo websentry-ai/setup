@@ -9928,24 +9928,25 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                     command = ' '.join(str(c) for c in command)
                 tool_input = {'command': command}
                 # Attribute the call to the repo it ran in: explicit workdir
-                # first, then absolute paths in the command, then the tracked
-                # shell dir.
+                # first, then absolute paths in the command, then the folder it ran in.
                 candidates = []
                 workdir = args.get('workdir')
                 if isinstance(workdir, str) and workdir:
                     candidates.append(workdir)
+                # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
+                start = os.path.join(session_cwd or '', workdir) if isinstance(workdir, str) and workdir else session_cwd
+                start = start if start and os.path.isabs(start) else None
                 if isinstance(command, str):
                     candidates.extend(
                         p for p in _ABS_PATH_RE.findall(command) if not _is_system_checkout_path(p)
                     )
-                    candidates.extend(_git_path_opt_targets(command, shell_dir))
+                    candidates.extend(_git_path_opt_targets(command, start))
                     shell_dir = _next_shell_dir(command, shell_dir)
-                if not candidates and shell_dir:
-                    candidates.append(shell_dir)
+                # Where this command ran, after its own cd: tried last, so a named path in no repository does not hide it.
+                ran_in = _next_shell_dir(command, start) if isinstance(command, str) else start
+                if ran_in:
+                    candidates.append(ran_in)
                 project, branch = _repo_for_paths(candidates, root_projects)
-                # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
-                start = os.path.join(session_cwd or '', workdir) if isinstance(workdir, str) and workdir else session_cwd
-                start = start if start and os.path.isabs(start) else None
                 # A call with no output, or one blocked or rejected before it ran, is not looked up.
                 ran = call_id in function_outputs and not str(output).startswith(_CODEX_NOT_RUN_OUTPUTS)
                 transfer = _transfer(command, start, transfer_state) if ran else None
@@ -10733,7 +10734,8 @@ def _dispatch_discovery() -> None:
             popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                             "stdin": subprocess.DEVNULL, "close_fds": True,
                             "env": {**os.environ, "UNBOUND_API_KEY": api_key,
-                                    "UNBOUND_DOMAIN": backend_url}}
+                                    "UNBOUND_DOMAIN": backend_url,
+                                    "UNBOUND_SCAN_SOURCE": "session_start"}}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             else:
