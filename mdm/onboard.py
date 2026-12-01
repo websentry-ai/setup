@@ -64,15 +64,31 @@ Each step runs in its own subprocess so a failure in one doesn't abort the
 others. A summary at the end lists which steps succeeded and which failed.
 """
 
-import json
+import sys
+
+# This runs as root, so drop the current and the script's folder from the import path before
+# importing anything else (os is not preloaded under -S).
+if __name__ == "__main__":
+    if not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)):
+        del sys.path[0]
+    sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+
 import os
+
+if __name__ == "__main__":
+    try:
+        _cwd = os.path.realpath(os.getcwd())
+        sys.path[:] = [p for p in sys.path if os.path.realpath(p) != _cwd]
+    except OSError:
+        pass
+
+import json
 import platform
 import random
 import shutil
 import signal
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.parse
@@ -277,7 +293,7 @@ def run_tool(name: str, url: str, args: list) -> bool:
                    else SUBPROCESS_TIMEOUT_SECONDS)
         try:
             result = subprocess.run(
-                [sys.executable, tmp_path] + args, timeout=timeout,
+                [sys.executable, "-I", tmp_path] + args, timeout=timeout,
             )
             return result.returncode == 0
         except subprocess.TimeoutExpired:

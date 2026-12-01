@@ -5,10 +5,26 @@ downloads it, runs it with every argument passed through, and exits with its exi
 Every <tool>/mdm/bootstrap.py is this file with only TOOL_PATH changed.
 """
 
+import sys
+
+# This runs as root, so drop the current and the script's folder from the import path before
+# importing anything else (os is not preloaded under -S).
+if __name__ == "__main__":
+    if not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)):
+        del sys.path[0]
+    sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+
 import os
+
+if __name__ == "__main__":
+    try:
+        _cwd = os.path.realpath(os.getcwd())
+        sys.path[:] = [p for p in sys.path if os.path.realpath(p) != _cwd]
+    except OSError:
+        pass
+
 import shutil
 import subprocess
-import sys
 import tempfile
 
 TOOL_PATH = "cursor"
@@ -52,7 +68,7 @@ def main(argv):
                   file=sys.stderr)
             return 1
         try:
-            code = subprocess.call([sys.executable, path] + list(argv))
+            code = subprocess.call([sys.executable, "-I", path] + list(argv))
         except KeyboardInterrupt:
             return 130
         # A child killed by a signal reports -N; exit as a shell would, with 128 + N.

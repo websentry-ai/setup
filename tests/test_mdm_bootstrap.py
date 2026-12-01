@@ -83,16 +83,18 @@ def _local_bootstrap(tool_path, base):
     return source.replace(RAW_LINE, '_RAW_SETUP = "%s"' % base)
 
 
-def _run(form, source, args, tmp_path):
+def _run(form, source, args, tmp_path, **kwargs):
     if form == "-c":
         cmd, stdin = [sys.executable, "-c", source] + args, None
     elif form == "stdin":
         cmd, stdin = [sys.executable, "-"] + args, source
+    elif form == "stdin -I":
+        cmd, stdin = [sys.executable, "-I", "-"] + args, source
     else:
         script = tmp_path / "bootstrap.py"
         script.write_text(source, encoding="utf-8")
         cmd, stdin = [sys.executable, str(script)] + args, None
-    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=60)
+    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=60, **kwargs)
 
 
 FAKE_INSTALLER = """\
@@ -103,7 +105,7 @@ sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
 ARGS = ["--api-key", "ubnd_ak_x", "--frontend-url", "https://app.acme.example.com",
         "two words", "--", "--clear"]
-FORMS = ["-c", "stdin", "file"]
+FORMS = ["-c", "stdin", "stdin -I", "file"]
 
 
 def _serve(root, tool_path, body):
@@ -179,7 +181,12 @@ def test_runs_the_real_installer_to_its_root_check(server, tmp_path):
 def test_onboard_runs_each_installer_from_a_private_directory(tmp_path, monkeypatch):
     """mdm/onboard.py downloads and runs the same installers as root."""
     onboard = load_module("mdm/onboard.py")
-    report = tmp_path / "seen.json"
+    report, marker = tmp_path / "seen.json", tmp_path / "planted-module-ran"
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    _plant(cwd, marker)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PYTHONPATH", ".")
     monkeypatch.setattr(onboard, "fetch_script", lambda url: (
         "import json, os, sys\n"
         "here = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
@@ -190,6 +197,7 @@ def test_onboard_runs_each_installer_from_a_private_directory(tmp_path, monkeypa
     assert os.path.realpath(seen["dir"]) != os.path.realpath(tempfile.gettempdir())
     assert seen["mode"] == 0o700
     assert not os.path.exists(seen["dir"])
+    assert not marker.exists(), "installer imported from the current folder"
 
 
 def test_a_retried_download_is_not_appended_to_the_partial_one(tmp_path):
@@ -225,3 +233,41 @@ def test_a_retried_download_is_not_appended_to_the_partial_one(tmp_path):
     assert len(calls) == 2, "curl did not retry"
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.strip().splitlines()[-1])["argv"] == ["--clear"]
+
+
+PLANTED = ["json.py", "shutil.py", "subprocess.py", "tempfile.py", "urllib/__init__.py"]
+
+
+def _plant(folder, marker):
+    """Modules a local user could leave in the folder an admin runs the command from."""
+    for name in PLANTED:
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("open(%r, 'a').write(__name__ + '\\n')\n" % str(marker), encoding="utf-8")
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_nothing_is_imported_from_the_current_folder(form, server, tmp_path):
+    root, base = server
+    _serve(root, "codex/hooks", FAKE_INSTALLER)
+    cwd, marker = tmp_path / "cwd", tmp_path / "planted-module-ran"
+    cwd.mkdir()
+    _plant(cwd, marker)
+    env = dict(os.environ, PYTHONPATH=".")
+    result = _run(form, _local_bootstrap("codex/hooks", base), ["--clear"], cwd, cwd=str(cwd), env=env)
+    assert not marker.exists(), "imported from the current folder: %s" % marker.read_text()
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="as root onboard would set up this machine")
+@pytest.mark.parametrize("form", FORMS)
+def test_onboard_imports_nothing_from_the_current_folder(form, tmp_path):
+    cwd, marker = tmp_path / "cwd", tmp_path / "planted-module-ran"
+    cwd.mkdir()
+    _plant(cwd, marker)
+    source = (REPO / "mdm/onboard.py").read_text(encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=".")
+    result = _run(form, source, ["--clear"], cwd, cwd=str(cwd), env=env)
+    assert not marker.exists(), "imported from the current folder: %s" % marker.read_text()
+    assert "administrator" in result.stdout + result.stderr

@@ -126,7 +126,7 @@ def _step_timeouts(monkeypatch, argv):
 
     def _fake_run(cmd, *args, timeout=None, **kwargs):
         if cmd and cmd[0] == onboard.sys.executable:
-            slug = os.path.basename(os.path.dirname(cmd[1]))[len("unbound-mdm-"):].rsplit("-", 1)[0]
+            slug = os.path.basename(os.path.dirname(cmd[2]))[len("unbound-mdm-"):].rsplit("-", 1)[0]
             timeouts[slug] = timeout
         return _Done()
 
