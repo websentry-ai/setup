@@ -3889,6 +3889,12 @@ LINUX_CLAUDE_DESKTOP_SETTINGS = Path("/etc/claude-desktop/managed-settings.json"
 WINDOWS_CLAUDE_DESKTOP_POLICY = r"HKLM\SOFTWARE\Policies\Claude"
 # Either key already puts Claude Desktop in managed mode, where local third-party settings are ignored.
 _CLAUDE_DESKTOP_MANAGED_MODE_KEYS = ("inferenceProvider", "deploymentMode")
+_COWORK_PROBE_HIVE = r"HKU\UnboundCoworkProbe"
+
+
+def _cowork_marker() -> Path:
+    """Present only while the value in Claude Desktop's config is one this setup wrote."""
+    return get_managed_settings_dir() / ".unbound-cowork-capture"
 
 
 def _cowork_skip(reason):
@@ -3928,12 +3934,16 @@ def _replace_root_owned_file(target: Path, data: bytes):
     info = target.parent.stat()
     if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise OSError(f"{target.parent} is owned or writable by another account")
+    existing = target.stat() if target.exists() else None
     # mkstemp opens O_EXCL under a random name, so a planted link cannot be written through.
     handle_fd, staged = tempfile.mkstemp(dir=str(target.parent), prefix=".unbound-")
     try:
         with os.fdopen(handle_fd, "wb") as handle:
             handle.write(data)
-        os.chmod(staged, 0o644)
+        # An admin's tighter mode and owner carry over; group and world write never do.
+        os.chmod(staged, (stat.S_IMODE(existing.st_mode) if existing else 0o644) & ~0o022)
+        if existing:
+            os.chown(staged, existing.st_uid, existing.st_gid)
         os.replace(staged, str(target))
     except Exception:
         try:
@@ -4039,7 +4049,19 @@ def _per_user_claude_policy_exists():
     if system == "windows":
         hives = [line.strip() for line in _reg("query", "HKU").stdout.splitlines()
                  if line.strip().upper().startswith("HKEY_USERS\\S-1-5-21-") and not line.strip().endswith("_Classes")]
-        return any(_reg("query", rf"{hive}\SOFTWARE\Policies\Claude").returncode == 0 for hive in hives)
+        if any(_reg("query", rf"{hive}\SOFTWARE\Policies\Claude").returncode == 0 for hive in hives):
+            return True
+        # A signed-out user's hive is not under HKU, so it is loaded from their profile to look.
+        for _, home in get_all_user_homes():
+            ntuser = Path(home) / "NTUSER.DAT"
+            # A failed load means the hive is in use, so the HKU check above already read it.
+            if not ntuser.is_file() or _reg("load", _COWORK_PROBE_HIVE, str(ntuser)).returncode != 0:
+                continue
+            try:
+                if _reg("query", rf"{_COWORK_PROBE_HIVE}\SOFTWARE\Policies\Claude").returncode == 0:
+                    return True
+            finally:
+                _reg("unload", _COWORK_PROBE_HIVE)
     return False
 
 
@@ -4066,6 +4088,15 @@ def configure_cowork_content_capture():
         if _cowork_store()[2].get(COWORK_CAPTURE_KEY) != value:
             return _cowork_skip(f"{where} did not keep the new value")
         print(f"✅ Turned on Cowork content capture in {where}. Claude Desktop applies it after a restart.")
+        try:
+            marker = _cowork_marker()
+            if os.name == "posix":
+                _replace_root_owned_file(marker, b"")
+            else:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_bytes(b"")
+        except Exception as e:
+            print(f"⚠️  Could not record that Unbound set Cowork content capture, so --clear will leave it: {e}")
         return "configured"
     except Exception as e:
         return _cowork_skip(str(e) or type(e).__name__)
@@ -4078,13 +4109,18 @@ def clear_cowork_content_capture():
         if store is None:
             return "not_found"
         where, _, current, save, value = store
-        # Exactly what setup writes: the same categories set another way are the admin's.
-        if current.get(COWORK_CAPTURE_KEY) != value:
+        marker = _cowork_marker()
+        # Without the marker the value predates this setup, so it is the admin's even when it matches.
+        if not marker.exists():
             print(f"Cowork content capture from Unbound not found in {where}")
             return "not_found"
-        save(None)
-        print(f"Removed Cowork content capture from {where}")
-        return "cleared"
+        cleared = current.get(COWORK_CAPTURE_KEY) == value
+        if cleared:
+            save(None)
+        marker.unlink()
+        print(f"Removed Cowork content capture from {where}" if cleared
+              else f"Cowork content capture in {where} was changed since setup; left it in place")
+        return "cleared" if cleared else "not_found"
     except Exception as e:
         print(f"⚠️  Could not clear Cowork content capture: {e or type(e).__name__}")
         return "failed"

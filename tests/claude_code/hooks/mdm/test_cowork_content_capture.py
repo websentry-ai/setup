@@ -24,8 +24,17 @@ USER_HIVE = "HKEY_USERS\\S-1-5-21-1-1001"
 def homes(tmp_path, monkeypatch):
     home = tmp_path / "home" / "alice"
     home.mkdir(parents=True)
+    managed = tmp_path / "managed"
+    managed.mkdir(mode=0o755)
+    managed.chmod(0o755)
     monkeypatch.setattr(mdm, "get_all_user_homes", lambda: [("alice", str(home))])
+    monkeypatch.setattr(mdm, "get_managed_settings_dir", lambda: managed)
     return home
+
+
+def _mark_ours():
+    """What a run that wrote the value leaves behind."""
+    mdm._cowork_marker().write_bytes(b"")
 
 
 @pytest.fixture
@@ -235,9 +244,11 @@ def test_linux_local_third_party_settings_warn_but_still_write(linux, capsys):
 class FakeRegistry:
     """reg.exe over a dict: the machine policy, per-user policies, and a switch to fail writes."""
 
-    def __init__(self, machine=None, user_hives=(), add_fails=False, delete_fails=False):
+    def __init__(self, machine=None, user_hives=(), add_fails=False, delete_fails=False, offline_policy=None):
         self.machine, self.user_hives, self.adds = machine, list(user_hives), []
         self.add_fails, self.delete_fails = add_fails, delete_fails
+        # None: no signed-out profile can be loaded; True/False: one loads, with or without a policy.
+        self.offline_policy, self.loaded, self.unloads = offline_policy, False, 0
 
     def __call__(self, *args):
         def ok(out=""):
@@ -250,6 +261,14 @@ class FakeRegistry:
                 return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied.")
             self.machine = dict(self.machine or {}, **{args[3]: args[7]})
             return ok("The operation completed successfully.")
+        if args[0] == "load":
+            if self.offline_policy is None:
+                return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: The process cannot access the file")
+            self.loaded = True
+            return ok()
+        if args[0] == "unload":
+            self.loaded, self.unloads = False, self.unloads + 1
+            return ok()
         if args[0] == "delete":
             if self.delete_fails:
                 return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied.")
@@ -266,6 +285,8 @@ class FakeRegistry:
             return ok("\n".join([key.replace("HKLM", "HKEY_LOCAL_MACHINE")] + lines))
         if args[1] == "HKU":
             return ok("\n".join(["HKEY_USERS\\.DEFAULT", "HKEY_USERS\\S-1-5-18", USER_HIVE, USER_HIVE + "_Classes"]))
+        if args[1] == mdm._COWORK_PROBE_HIVE + "\\SOFTWARE\\Policies\\Claude":
+            return ok() if self.loaded and self.offline_policy else missing
         if args[1].endswith("\\SOFTWARE\\Policies\\Claude"):
             return ok() if args[1].rsplit("\\SOFTWARE", 1)[0] in self.user_hives else missing
         raise AssertionError(args)
@@ -312,6 +333,14 @@ def test_windows_a_per_user_policy_alone_is_left_to_the_admin(windows):
     assert reg.adds == []
 
 
+@pytest.mark.parametrize("policy, expected", [(True, "skipped"), (False, "configured")])
+def test_windows_a_signed_out_users_policy_is_found_in_their_profile(windows, homes, policy, expected):
+    (homes / "NTUSER.DAT").write_bytes(b"hive")
+    reg = windows(FakeRegistry(offline_policy=policy))
+    assert mdm.configure_cowork_content_capture() == expected
+    assert reg.unloads == 1 and not reg.loaded
+
+
 def test_windows_a_failed_write_skips(windows):
     windows(FakeRegistry(add_fails=True))
     assert mdm.configure_cowork_content_capture() == "skipped"
@@ -322,6 +351,56 @@ def test_windows_without_reg_exe_skips(windows):
         raise FileNotFoundError("reg")
     windows(no_reg)
     assert mdm.configure_cowork_content_capture() == "skipped"
+
+
+# --- ownership and permissions -------------------------------------------------------------------
+
+def test_clear_leaves_a_matching_value_the_admin_set_before_setup(mac):
+    mac.target.write_bytes(plistlib.dumps({"otlpContentCapture": WANTED}))
+    assert mdm.configure_cowork_content_capture() == "unchanged"
+    assert not mdm._cowork_marker().exists()
+    assert mdm.clear_cowork_content_capture() == "not_found"
+    assert _plist(mac.target) == {"otlpContentCapture": WANTED}
+
+
+def test_setup_records_its_write_and_clear_forgets_it(mac):
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert mdm._cowork_marker().exists()
+    assert mdm.configure_cowork_content_capture() == "unchanged"
+    assert mdm._cowork_marker().exists()
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert not mdm._cowork_marker().exists()
+
+
+def test_clear_leaves_a_value_the_admin_changed_after_setup(mac):
+    assert mdm.configure_cowork_content_capture() == "configured"
+    mac.target.write_bytes(plistlib.dumps({"otlpContentCapture": "[]"}))
+    assert mdm.clear_cowork_content_capture() == "not_found"
+    assert _plist(mac.target) == {"otlpContentCapture": "[]"}
+    assert not mdm._cowork_marker().exists()
+
+
+def test_a_marker_that_cannot_be_written_still_configures(mac, monkeypatch):
+    monkeypatch.setattr(mdm, "_cowork_marker", lambda: mac.prefs / "missing-dir" / "x" / "\0bad")
+    assert mdm.configure_cowork_content_capture() == "configured"
+
+
+@pytest.mark.parametrize("before, after", [(0o600, 0o600), (0o640, 0o640), (0o666, 0o644)])
+def test_rewriting_keeps_the_admin_file_mode_without_group_or_world_write(mac, before, after):
+    mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True}))
+    mac.target.chmod(before)
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert mac.target.stat().st_mode & 0o777 == after
+
+
+def test_clear_keeps_the_admin_file_mode(linux):
+    linux.target.parent.mkdir(mode=0o755)
+    linux.target.write_text(json.dumps({"inferenceProvider": "gateway",
+                                        "otlpContentCapture": ["userPrompts", "assistantResponses", "toolDetails"]}))
+    linux.target.chmod(0o600)
+    _mark_ours()
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert linux.target.stat().st_mode & 0o777 == 0o600
 
 
 # --- every OS ------------------------------------------------------------------------------------
@@ -348,6 +427,7 @@ def test_clear_mac_removes_the_file_when_only_our_value_was_in_it(mac):
 
 def test_clear_mac_keeps_the_admin_keys(mac):
     mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True, "otlpContentCapture": WANTED}))
+    _mark_ours()
     assert mdm.clear_cowork_content_capture() == "cleared"
     assert _plist(mac.target) == {"disableAutoUpdates": True}
 
@@ -359,6 +439,7 @@ def test_clear_mac_keeps_the_admin_keys(mac):
                          ids=["no-file", "no-key", "admin-off", "admin-other", "admin-same-as-array",
                               "admin-same-reordered"])
 def test_clear_mac_leaves_anything_it_did_not_write(mac, contents):
+    _mark_ours()
     if contents is not None:
         mac.target.write_bytes(plistlib.dumps(contents))
     before = mac.target.read_bytes() if contents is not None else None
@@ -376,6 +457,7 @@ def test_clear_mac_failures_never_raise(mac, monkeypatch, tmp_path, break_it):
         mac.target.symlink_to(elsewhere)
     else:
         mac.target.write_bytes(plistlib.dumps({"otlpContentCapture": WANTED, "disableAutoUpdates": True}))
+        _mark_ours()
 
         def denied(*a, **k):
             raise PermissionError("Operation not permitted")
@@ -387,6 +469,7 @@ def test_clear_linux_keeps_the_admin_keys(linux):
     linux.target.parent.mkdir(mode=0o755)
     linux.target.write_text(json.dumps({"inferenceProvider": "gateway",
                                         "otlpContentCapture": ["userPrompts", "assistantResponses", "toolDetails"]}))
+    _mark_ours()
     assert mdm.clear_cowork_content_capture() == "cleared"
     assert json.loads(linux.target.read_text()) == {"inferenceProvider": "gateway"}
 
@@ -399,12 +482,14 @@ def test_clear_linux_removes_the_file_when_only_our_value_was_in_it(linux):
 
 def test_clear_windows_removes_the_key_it_emptied(windows):
     reg = windows(FakeRegistry(machine={"otlpContentCapture": WANTED}))
+    _mark_ours()
     assert mdm.clear_cowork_content_capture() == "cleared"
     assert reg.machine is None
 
 
 def test_clear_windows_keeps_the_admin_values(windows):
     reg = windows(FakeRegistry(machine={"disableAutoUpdates": "true", "otlpContentCapture": WANTED}))
+    _mark_ours()
     assert mdm.clear_cowork_content_capture() == "cleared"
     assert reg.machine == {"disableAutoUpdates": "true"}
 
@@ -417,6 +502,7 @@ def test_clear_windows_leaves_an_admin_value(windows):
 
 def test_clear_windows_a_failed_delete_never_raises(windows):
     windows(FakeRegistry(machine={"otlpContentCapture": WANTED}, delete_fails=True))
+    _mark_ours()
     assert mdm.clear_cowork_content_capture() == "failed"
 
 
