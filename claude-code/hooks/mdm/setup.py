@@ -13,6 +13,7 @@ import signal
 import threading
 import hashlib
 import bisect
+import importlib.util
 import json
 import re
 import tempfile
@@ -1853,6 +1854,69 @@ def _backfill_subagent_owners(entries: List[Dict], boundaries: List[int], record
     return owners
 
 
+_BACKFILL_HOOK_PATH: Optional[Path] = None
+_BACKFILL_HOOK = None
+_BACKFILL_ROOTS: Dict[str, tuple] = {}
+
+
+def _backfill_use_hook(path: Optional[Path]) -> None:
+    global _BACKFILL_HOOK_PATH, _BACKFILL_HOOK
+    _BACKFILL_HOOK_PATH, _BACKFILL_HOOK = path, None
+
+
+def _backfill_hook():
+    """The installed hook, whose lookup finds a call's repository as the live hook does; loaded once, never as root."""
+    global _BACKFILL_HOOK, _BACKFILL_HOOK_PATH
+    # Neither the real nor the effective user may be root, so nothing git starts here can regain it.
+    if _BACKFILL_HOOK is None and _BACKFILL_HOOK_PATH is not None and not (hasattr(os, 'getuid') and 0 in (os.getuid(), os.geteuid())):
+        path, _BACKFILL_HOOK_PATH = _BACKFILL_HOOK_PATH, None
+        try:
+            spec = importlib.util.spec_from_file_location('unbound_backfill_hook', str(path))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _BACKFILL_HOOK = module if callable(getattr(module, '_repo_for_tool_use', None)) else None
+        except Exception as e:
+            debug_print(f"backfill could not load the hook for repository lookups: {e!r}")
+    return _BACKFILL_HOOK
+
+
+def _backfill_mark_repositories(entry) -> None:
+    """Mark each tool call on a transcript line with the repository it worked in, following its cds from the line's folder."""
+    if not isinstance(entry, dict) or entry.get('type') != 'assistant':
+        return
+    message = entry.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    hook = _backfill_hook() if isinstance(content, list) else None
+    if hook is None:
+        return
+    shell_dir = entry.get('cwd') if isinstance(entry.get('cwd'), str) else None
+    for block in content:
+        if not (isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('input'), dict)):
+            continue
+        tool_input, command = block['input'], block['input'].get('command')
+        # A PowerShell command is read in PowerShell's own shape first, as the live hook does.
+        if block.get('name') == 'PowerShell' and isinstance(command, str) and hasattr(hook, '_transfer_powershell_text'):
+            tool_input = {**tool_input, 'command': hook._transfer_powershell_text(command)}
+        try:
+            project, _, shell_dir = hook._repo_for_tool_use(block.get('name'), tool_input, shell_dir, _BACKFILL_ROOTS)
+        except Exception:
+            project = None
+        if project:
+            block['unbound_project'] = project
+
+
+def _backfill_unmark(entries) -> bool:
+    """Drop the repository marks from these lines; whether any were there."""
+    dropped = False
+    for entry in entries:
+        message = entry.get('message') if isinstance(entry, dict) else None
+        content = message.get('content') if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.pop('unbound_project', None) is not None:
+                dropped = True
+    return dropped
+
+
 def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
     """Read a transcript and return {session_id, entries} for server-side parsing.
     The client only JSON-decodes lines and pulls a session id — all semantic
@@ -1872,6 +1936,7 @@ def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
                     entry = json.loads(line)
                 except (json.JSONDecodeError, RecursionError):
                     continue
+                _backfill_mark_repositories(entry)
                 entries.append(entry)
                 if not session_id:
                     sid = entry.get('sessionId') or entry.get('session_id')
@@ -2219,6 +2284,13 @@ def _backfill_slice_session(session: Dict, max_chunk_bytes: int):
             last_fit_end = end_idx
             last_fit_base_count = sum(1 for b in boundaries if start_idx <= b < end_idx)
 
+        if last_fit_end is None and _backfill_unmark(entries[start_idx:ends[0]]):
+            # Over only with its marks: sized again unmarked, as it was before marks existed.
+            for i in range(start_idx, ends[0]):
+                unmarked = len(json.dumps(entries[i]).encode('utf-8')) + 2
+                entry_sizes[i] -= bare_sizes[i] - unmarked
+                bare_sizes[i] = unmarked
+            continue
         # An exchange that fits only without its subagent records still goes, without them, so its turns are kept.
         bare = last_fit_end is None and len(json.dumps({
             'session_id': session_id, 'record_index_base': record_index_base, 'entries': [], **identity,
@@ -2285,6 +2357,8 @@ def _backfill_exchanges(f, offset: int, max_bytes: int):
             entry = json.loads(raw)
         except (ValueError, RecursionError):  # blank, undecodable, unparseable or nested too deep: skipped
             continue
+        # Before its size is counted, so a slice still fits with the marks it carries.
+        _backfill_mark_repositories(entry)
         starts = _backfill_is_exchange_start(entry)
         if starts and exchange is not None:
             exchange['end'] = at
@@ -2295,6 +2369,9 @@ def _backfill_exchanges(f, offset: int, max_bytes: int):
         if exchange['entries'] is not None:
             exchange['entries'].append(entry)
             exchange['bytes'] += len(json.dumps(entry).encode('utf-8')) + 2
+            if exchange['bytes'] > max_bytes and _backfill_unmark(exchange['entries']):
+                # Over only with its marks: sent unmarked, as it was before marks existed.
+                exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in exchange['entries'])
             if exchange['bytes'] > max_bytes:
                 exchange['entries'] = None
         if isinstance(entry, dict) and entry.get('type') in ('user', 'assistant', 'progress'):
@@ -2359,6 +2436,9 @@ def _backfill_read_slice(session: Dict, resume: Optional[Dict], max_bytes: int):
                            'latest': latest.isoformat() if latest else None}
                     break
                 if fits:
+                    if used + exchange['bytes'] + mine_bytes > room and _backfill_unmark(entries):
+                        # Its subagent usage fits only without the marks: they give way, as that usage went before them.
+                        exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in entries)
                     piece['entries'] += entries
                     used += exchange['bytes']
                     # An exchange that fits only without its subagent records still goes, so its turns are kept.
@@ -3243,6 +3323,10 @@ def run_backfill(api_key: str, backend_url: str, user_homes: List[Tuple[str, Pat
             debug_print("no user homes found — skipping backfill")
             return
         previous = _backfill_take_outcome(user_homes)
+        # Loaded inside each user's process, where git trusts their repos. Windows MDM runs as SYSTEM, which git
+        # refuses in a user's repo, so that history goes unmarked.
+        _backfill_use_hook(None if platform.system().lower() == 'windows'
+                           else get_managed_settings_dir() / 'hooks' / 'unbound.py')
         device_serial = get_device_identifier()
         # Watermark first: a force request filed after this instant must stay pending.
         completed_watermark = time.time()
