@@ -46,8 +46,10 @@ def fetch(url, path):
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=200)
     except subprocess.TimeoutExpired:
         raise RuntimeError("request timed out")
-    except OSError:
+    except FileNotFoundError:
         raise RuntimeError("curl not found on PATH")
+    except OSError as e:
+        raise RuntimeError("could not run curl: %s" % e)
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError("curl exited %d: %s" % (result.returncode, detail or "no output"))
