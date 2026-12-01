@@ -10,6 +10,7 @@ rather than complete the first.
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -334,6 +335,25 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
         for index in range(unbound.KEPT_SESSION_MARKERS + 2):
             self._busy_other_session(session="o%d" % index, stops=1)
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.assertEqual(self.sent_replies().count("first reply"), 1)
+
+    def test_a_sent_turn_is_not_resent_when_copilot_writes_to_the_transcript_at_exit(self):
+        now = datetime.now(timezone.utc).isoformat()
+        a_path = self.cli_transcript(SESSION, [])
+        Path(a_path).write_text("".join(json.dumps(line) + "\n" for line in [
+            {"type": "user.message", "id": "u0", "timestamp": now, "data": {"content": "first"}},
+            {"type": "assistant.message", "timestamp": now, "data": {"content": "first reply"}},
+        ]), encoding="utf-8")
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        for index in range(unbound.KEPT_SESSION_MARKERS + 2):
+            self._busy_other_session(session="o%d" % index, stops=1)
+        # The CLI logs the SessionEnd hook and its shutdown in events.jsonl before the hook runs.
+        later = datetime.now(timezone.utc).isoformat()
+        with open(a_path, "a", encoding="utf-8") as transcript:
+            for kind in ("hook.start", "session.shutdown"):
+                transcript.write(json.dumps({"type": kind, "timestamp": later, "data": {}}) + "\n")
         self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
         self.assertEqual(self.sent_replies().count("first reply"), 1)
 

@@ -1606,9 +1606,26 @@ def build_turn_request_id(session_id, turn_id):
         uuid.NAMESPACE_OID, 'turn:copilot:%s:%s' % (session_id, turn_id)))
 
 
+def _last_turn_time(transcript_path):
+    """Time of the transcript's last user or assistant entry, else its last write: the CLI
+    logs hook runs and the shutdown in the same file, after the turn."""
+    with open(transcript_path, 'r', encoding='utf-8', errors='replace') as handle:
+        lines = handle.readlines()
+    for raw in reversed(lines):
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and str(entry.get('type', '')).startswith(('user.', 'assistant.')):
+            stamp = _epoch(entry.get('timestamp'))
+            if stamp is not None:
+                return stamp
+    return os.path.getmtime(transcript_path)
+
+
 def _forwarded_marker_may_be_evicted(session_key, transcript_path):
     """True when this session has no marker, the marker cap is full and every kept marker is
-    newer than the transcript's last write: a send of that transcript would have been evicted."""
+    newer than the transcript's last turn: a send of that turn would have been evicted."""
     try:
         if get_session_marker(session_key):
             return False
@@ -1618,7 +1635,7 @@ def _forwarded_marker_may_be_evicted(session_key, transcript_path):
             return False
         oldest = min(datetime.fromisoformat(str(stamp).replace('Z', '+00:00')).timestamp()
                      for stamp in stamps)
-        return oldest > os.path.getmtime(transcript_path)
+        return oldest > _last_turn_time(transcript_path)
     except Exception as exc:
         log_error(f"copilot forwarded marker check failed: {exc}", 'transcript')
         return False
