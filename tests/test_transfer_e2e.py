@@ -727,7 +727,7 @@ def test_augment_names_the_shell_its_settings_pick(sandbox, gateway):
     (sandbox['home'] / '.augment' / 'settings.json').write_text(json.dumps({'shellPath': '/usr/local/bin/fish'}))
     run_augment(sandbox, shell_env(sandbox, gateway))
 
-    checks = [r['body']['pre_tool_use_data'] for r in gateway.requests if 'pretool' in r['path']
+    checks = [r['body']['pre_tool_use_data'] for r in gateway.requests if 'pretool' in r['path'] and isinstance(r['body'], dict)
               and (r['body'].get('pre_tool_use_data') or {}).get('command') == COMMAND]
     assert checks and all(shell_of(c) == ('fish', 'agent_rule') for c in checks), json.dumps(checks, indent=2)
 

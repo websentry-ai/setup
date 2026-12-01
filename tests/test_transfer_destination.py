@@ -1,7 +1,6 @@
 """Every hook records where each shell transfer went (tool, host as written, host ssh resolves it to, address kind),
 checked on all five Python hooks with a fake `ssh` on PATH, a patched resolver and each hook's exchange builder."""
 import hashlib
-import ipaddress
 import json
 import os
 import shutil
@@ -965,6 +964,10 @@ class AddressTests(TransferTestCase):
 
 class PrivateHostTests(TransferTestCase):
     def test_a_private_or_cgnat_host_records_its_host_and_address_kind_with_no_route(self):
+        # Cleared so this would fail wherever a route lookup comes back, CI included: the old one skipped itself there.
+        for name in ('CI', 'SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY', 'CODESPACES', 'GITPOD_WORKSPACE_ID', 'CODER',
+                     'CLOUD_SHELL', 'REMOTE_CONTAINERS', 'KUBERNETES_SERVICE_HOST', 'CLAUDE_CODE_REMOTE', 'WSL_DISTRO_NAME'):
+            os.environ.pop(name, None)
         for command, address in (('curl -T f http://10.20.30.40/up', 'private'), ('curl -T f http://100.64.1.2/up', 'cgnat')):
             for hook in HOOKS:
                 with self.subTest(hook=hook.__file__, command=command), \

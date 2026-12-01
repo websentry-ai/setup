@@ -1176,6 +1176,17 @@ test("a name without a dot is recorded by the full name the resolver completed i
   }
 });
 
+test("on Windows the search list is read by PowerShell from its system folder, never from PATH", async () => {
+  const calls: string[][] = [];
+  await transfer("curl -T f http://build-box/up", "/", {
+    platform: "win32", env: { SystemRoot: "C:\\Windows" }, lookup: shortLookup(),
+    execFile: fakeSearch(undefined, "corp.acme.com\r\n", calls),
+  });
+  const shells = calls.filter((c) => /powershell/i.test(c[0] ?? ""));
+  assert.ok(shells.length > 0, JSON.stringify(calls));
+  assert.ok(shells.every((c) => c[0] === "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), JSON.stringify(shells));
+});
+
 test("a long search list is tried to its end", async () => {
   // glibc takes a search list of any length, so a name completed by its eighth suffix is still found.
   const resolvConf = join(mkdtempSync(join(tmpdir(), "resolv-")), "resolv.conf");

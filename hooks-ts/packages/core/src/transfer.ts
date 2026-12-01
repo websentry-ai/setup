@@ -333,7 +333,6 @@ interface State {
   env: Record<string, string | undefined>;
   now: () => number;
   deadline: number;
-  budgetMs: number;
   home: string;
   sshHosts: Map<string, [string, boolean]>;
   addresses: Map<string, readonly string[]>;
@@ -4391,7 +4390,6 @@ export async function resolveTransfers(
       env: opts.env ?? process.env,
       now,
       deadline: now() + (opts.budgetMs ?? TURN_BUDGET_MS),
-      budgetMs: opts.budgetMs ?? TURN_BUDGET_MS,
       home: opts.home ?? accountHome(),
       sshHosts: new Map(),
       addresses: new Map(),
