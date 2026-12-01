@@ -2147,8 +2147,9 @@ def send_removal_events(context: dict) -> int:
 
 
 def _lock_windows_removals_dir(directory: Path) -> None:
-    """Only SYSTEM and Administrators may write here; users may read."""
-    for args in (["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
+    """Only SYSTEM and Administrators may write here; users may read. The reset drops any ACE a user added
+    to a folder they made beforehand."""
+    for args in (["/reset"], ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
                   "*S-1-5-32-545:(OI)(CI)RX"], ["/setowner", "*S-1-5-32-544"]):
         subprocess.run(["icacls", str(directory), *args], capture_output=True, timeout=30, check=True)
 

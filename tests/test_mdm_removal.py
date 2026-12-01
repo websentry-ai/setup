@@ -257,7 +257,9 @@ def test_windows_locks_the_folder_to_system_and_administrators(device, monkeypat
     curl.others["whoami"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout='"x","S-1-5-18"\n', stderr="")
     curl.others["icacls"] = lambda cmd: calls.append(cmd[2:]) or subprocess.CompletedProcess(cmd, 0, b"", b"")
     m.record_removal("claude-code", MDM)
-    assert calls == [["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
+    # The reset first: it drops any ACE a user added to a folder they made in ProgramData beforehand.
+    assert calls == [["/reset"],
+                     ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
                       "*S-1-5-32-545:(OI)(CI)RX"], ["/setowner", "*S-1-5-32-544"]]
     assert (removals / "claude-code.json").exists()
 
