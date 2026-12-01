@@ -380,9 +380,39 @@ def test_clear_leaves_a_value_the_admin_changed_after_setup(mac):
     assert not mdm._cowork_marker().exists()
 
 
-def test_a_marker_that_cannot_be_written_still_configures(mac, monkeypatch):
+def test_a_marker_that_cannot_be_written_writes_nothing(mac, monkeypatch):
+    # Without the marker clear could never remove the value, so setup does not set it.
     monkeypatch.setattr(mdm, "_cowork_marker", lambda: mac.prefs / "missing-dir" / "x" / "\0bad")
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert not mac.target.exists()
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("killall"), mdm.subprocess.TimeoutExpired("killall", 10)])
+def test_a_failed_cache_restart_still_configures_and_records_ownership(mac, monkeypatch, error):
+    def fails(cmd, **k):
+        raise error
+    monkeypatch.setattr(mdm.subprocess, "run", fails)
     assert mdm.configure_cowork_content_capture() == "configured"
+    assert mdm._cowork_marker().exists()
+    assert mdm.clear_cowork_content_capture() == "cleared"
+    assert not mac.target.exists()
+
+
+def test_a_write_that_fails_after_the_marker_leaves_clear_harmless(mac, monkeypatch):
+    mac.target.write_bytes(plistlib.dumps({"disableAutoUpdates": True}))
+    real_dumps, failing = mdm.plistlib.dumps, [True]
+
+    def dumps(*a, **k):
+        if failing[0]:
+            raise OSError("disk full")
+        return real_dumps(*a, **k)
+    monkeypatch.setattr(mdm.plistlib, "dumps", dumps)
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert mdm._cowork_marker().exists()
+    failing[0] = False
+    assert mdm.clear_cowork_content_capture() == "not_found"
+    assert _plist(mac.target) == {"disableAutoUpdates": True}
+    assert not mdm._cowork_marker().exists()
 
 
 @pytest.mark.parametrize("before, after", [(0o600, 0o600), (0o640, 0o640), (0o666, 0o644)])

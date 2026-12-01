@@ -4059,7 +4059,11 @@ def _mac_cowork_store():
         else:
             target.unlink()
         # cfprefsd caches managed preferences; it restarts on demand and rereads the file.
-        subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10, check=False)
+        try:
+            subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10, check=False)
+        except Exception as e:
+            # The file is already written; Claude Desktop still reads it on its next restart.
+            print(f"⚠️  Could not restart cfprefsd: {e}")
 
     return target, target.exists(), current, save, json.dumps(COWORK_CAPTURE, separators=(",", ":"))
 
@@ -4168,10 +4172,7 @@ def configure_cowork_content_capture():
         # The folder can be left from an old trial while the app signs in to claude.ai, so it only warns.
         if _has_local_claude_3p_config() and not any(key in current for key in _CLAUDE_DESKTOP_MANAGED_MODE_KEYS):
             print("⚠️  Claude Desktop ignores its local third-party settings once a managed key is set")
-        save(value)
-        if _cowork_store()[2].get(COWORK_CAPTURE_KEY) != value:
-            return _cowork_skip(f"{where} did not keep the new value")
-        print(f"✅ Turned on Cowork content capture in {where}. Claude Desktop applies it after a restart.")
+        # Recorded before the write, so any failure after it still leaves clear able to remove the value.
         try:
             marker = _cowork_marker()
             if os.name == "posix":
@@ -4180,7 +4181,11 @@ def configure_cowork_content_capture():
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.write_bytes(b"")
         except Exception as e:
-            print(f"⚠️  Could not record that Unbound set Cowork content capture, so --clear will leave it: {e}")
+            return _cowork_skip(f"could not record that Unbound sets it, so --clear could not remove it: {e}")
+        save(value)
+        if _cowork_store()[2].get(COWORK_CAPTURE_KEY) != value:
+            return _cowork_skip(f"{where} did not keep the new value")
+        print(f"✅ Turned on Cowork content capture in {where}. Claude Desktop applies it after a restart.")
         return "configured"
     except Exception as e:
         return _cowork_skip(str(e) or type(e).__name__)
