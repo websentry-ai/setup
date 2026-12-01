@@ -244,11 +244,14 @@ def test_linux_local_third_party_settings_warn_but_still_write(linux, capsys):
 class FakeRegistry:
     """reg.exe over a dict: the machine policy, per-user policies, and a switch to fail writes."""
 
-    def __init__(self, machine=None, user_hives=(), add_fails=False, delete_fails=False, offline_policy=None):
+    def __init__(self, machine=None, user_hives=(), add_fails=False, delete_fails=False, offline_policy=None,
+                 profiles=None, stale_probe=False):
         self.machine, self.user_hives, self.adds = machine, list(user_hives), []
         self.add_fails, self.delete_fails = add_fails, delete_fails
-        # None: no signed-out profile can be loaded; True/False: one loads, with or without a policy.
+        # None: the profile hive will not load; True/False: it loads, with or without a policy.
         self.offline_policy, self.loaded, self.unloads = offline_policy, False, 0
+        # Profile folder -> SID, as ProfileList reports it; a probe hive an earlier run could not unload.
+        self.profiles, self.stale_probe = profiles or {}, stale_probe
 
     def __call__(self, *args):
         def ok(out=""):
@@ -267,8 +270,17 @@ class FakeRegistry:
             self.loaded = True
             return ok()
         if args[0] == "unload":
-            self.loaded, self.unloads = False, self.unloads + 1
+            if self.stale_probe:
+                return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied.")
+            if self.loaded:
+                self.loaded, self.unloads = False, self.unloads + 1
             return ok()
+        if args[1].endswith("\\ProfileList"):
+            key = args[1].replace("HKLM", "HKEY_LOCAL_MACHINE")
+            return ok("\n".join(f"{key}\\{sid}\n    ProfileImagePath    REG_EXPAND_SZ    {home}"
+                                 for home, sid in self.profiles.items()))
+        if args[1] == mdm._COWORK_PROBE_HIVE:
+            return ok() if self.loaded or self.stale_probe else missing
         if args[0] == "delete":
             if self.delete_fails:
                 return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied.")
@@ -333,12 +345,36 @@ def test_windows_a_per_user_policy_alone_is_left_to_the_admin(windows):
     assert reg.adds == []
 
 
+SIGNED_OUT_SID = "S-1-5-21-1-1002"
+
+
 @pytest.mark.parametrize("policy, expected", [(True, "skipped"), (False, "configured")])
 def test_windows_a_signed_out_users_policy_is_found_in_their_profile(windows, homes, policy, expected):
     (homes / "NTUSER.DAT").write_bytes(b"hive")
-    reg = windows(FakeRegistry(offline_policy=policy))
+    reg = windows(FakeRegistry(offline_policy=policy, profiles={str(homes): SIGNED_OUT_SID}))
     assert mdm.configure_cowork_content_capture() == expected
     assert reg.unloads == 1 and not reg.loaded
+
+
+def test_windows_a_signed_out_profile_that_will_not_load_counts_as_a_policy(windows, homes):
+    (homes / "NTUSER.DAT").write_bytes(b"hive")
+    reg = windows(FakeRegistry(offline_policy=None, profiles={str(homes): SIGNED_OUT_SID}))
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert reg.adds == []
+
+
+def test_windows_a_signed_in_users_profile_is_read_from_hku_not_loaded(windows, homes):
+    (homes / "NTUSER.DAT").write_bytes(b"hive")
+    signed_in_sid = USER_HIVE.rsplit("\\", 1)[-1]
+    reg = windows(FakeRegistry(offline_policy=None, profiles={str(homes): signed_in_sid}))
+    assert mdm.configure_cowork_content_capture() == "configured"
+    assert reg.unloads == 0
+
+
+def test_windows_a_probe_hive_left_mounted_counts_as_a_policy(windows, homes):
+    reg = windows(FakeRegistry(stale_probe=True))
+    assert mdm.configure_cowork_content_capture() == "skipped"
+    assert reg.adds == []
 
 
 def test_windows_a_failed_write_skips(windows):

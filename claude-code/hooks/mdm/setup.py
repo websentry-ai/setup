@@ -4130,6 +4130,21 @@ def _cowork_store():
     return store() if store else None
 
 
+def _windows_profile_sids():
+    """Profile folder (normcase) to its upper-case SID, from the ProfileList key."""
+    out = _reg("query", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", "/s",
+               "/v", "ProfileImagePath").stdout
+    sids, current = {}, None
+    for line in out.splitlines():
+        if line.strip().upper().startswith("HKEY_"):
+            current = line.strip().rsplit("\\", 1)[-1].upper()
+        elif current and line.strip().lower().startswith("profileimagepath"):
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                sids[os.path.normcase(os.path.expandvars(parts[2].strip()))] = current
+    return sids
+
+
 def _per_user_claude_policy_exists():
     system = platform.system().lower()
     if system == "darwin":
@@ -4140,11 +4155,18 @@ def _per_user_claude_policy_exists():
         if any(_reg("query", rf"{hive}\SOFTWARE\Policies\Claude").returncode == 0 for hive in hives):
             return True
         # A signed-out user's hive is not under HKU, so it is loaded from their profile to look.
+        # Anything that cannot be read counts as a policy, since writing the machine one would hide it.
+        _reg("unload", _COWORK_PROBE_HIVE)
+        if _reg("query", _COWORK_PROBE_HIVE).returncode == 0:
+            return True
+        signed_in = {hive.rsplit("\\", 1)[-1].upper() for hive in hives}
+        profiles = _windows_profile_sids()
         for _, home in get_all_user_homes():
             ntuser = Path(home) / "NTUSER.DAT"
-            # A failed load means the hive is in use, so the HKU check above already read it.
-            if not ntuser.is_file() or _reg("load", _COWORK_PROBE_HIVE, str(ntuser)).returncode != 0:
+            if not ntuser.is_file() or profiles.get(os.path.normcase(str(home))) in signed_in:
                 continue
+            if _reg("load", _COWORK_PROBE_HIVE, str(ntuser)).returncode != 0:
+                return True
             try:
                 if _reg("query", rf"{_COWORK_PROBE_HIVE}\SOFTWARE\Policies\Claude").returncode == 0:
                     return True
