@@ -25,7 +25,8 @@ RAW_LINE = '_RAW_SETUP = "https://raw.githubusercontent.com/websentry-ai/setup/r
 
 INSTALLERS = sorted(
     p for p in REPO.glob("*/**/mdm/setup.py")
-    if not {"node_modules", "binary", "tests"} & set(p.relative_to(REPO).parts)
+    if not any(part in ("node_modules", "binary", "tests") or part.startswith(".")
+               for part in p.relative_to(REPO).parts)
 )
 TOOL_PATHS = [str(p.parent.parent.relative_to(REPO)) for p in INSTALLERS]
 TEMPLATE = (REPO / "claude-code/hooks/mdm/bootstrap.py").read_text(encoding="utf-8")
