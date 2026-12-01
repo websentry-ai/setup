@@ -1351,8 +1351,11 @@ TOOL_FOOTPRINTS = {
     # original bundle, so both names count as installed.
     "darwin": (("Applications/Cursor.app", "Applications/Grok Build.app"),
                ("Applications/Cursor.app", "Applications/Grok Build.app")),
-    "linux": (("opt/Cursor", "opt/cursor", "usr/share/cursor", "usr/bin/cursor", "usr/local/bin/cursor"),
-              ("Applications/Cursor*.AppImage", "Applications/cursor*.AppImage", ".local/bin/cursor")),
+    # Linux keeps the cursor directories and adds grok-build as the launcher.
+    "linux": (("opt/Cursor", "opt/cursor", "usr/share/cursor", "usr/bin/cursor", "usr/local/bin/cursor",
+               "usr/bin/grok-build", "usr/local/bin/grok-build"),
+              ("Applications/Cursor*.AppImage", "Applications/cursor*.AppImage", ".local/bin/cursor",
+               ".local/bin/grok-build")),
     "windows": (("Program Files/Cursor",), ("AppData/Local/Programs/cursor",)),
 }
 

@@ -61,6 +61,10 @@ FOOTPRINTS = [
     ("cursor", "darwin", "home", ".local/bin/cursor-agent"),
     ("cursor", "linux", "machine", "usr/share/cursor"),
     ("cursor", "linux", "machine", "usr/bin/cursor"),
+    # The rebranded package installs this launcher and keeps usr/bin/cursor only
+    # as a compatibility symlink.
+    ("cursor", "linux", "machine", "usr/bin/grok-build"),
+    ("cursor", "linux", "home", ".local/bin/grok-build"),
     ("cursor", "linux", "home", "Applications/Cursor-1.2.3-x86_64.AppImage"),
     ("cursor", "windows", "home", "AppData/Local/Programs/cursor"),
     ("cursor", "windows", "machine", "Program Files/Cursor"),
