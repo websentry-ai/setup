@@ -56,6 +56,8 @@ FOOTPRINTS = [
     ("claude-code", "windows", "home", ".local/bin/claude.exe"),
     ("claude-code", "windows", "home", "AppData/Local/AnthropicClaude"),
     ("cursor", "darwin", "machine", "Applications/Cursor.app"),
+    ("cursor", "darwin", "machine", "Applications/Grok Build.app"),
+    ("cursor", "darwin", "home", "Applications/Grok Build.app"),
     ("cursor", "darwin", "home", ".local/bin/cursor-agent"),
     ("cursor", "linux", "machine", "usr/share/cursor"),
     ("cursor", "linux", "machine", "usr/bin/cursor"),
