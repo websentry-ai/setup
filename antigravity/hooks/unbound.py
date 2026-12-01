@@ -3895,11 +3895,10 @@ def device_os():
 
 
 # KEEP IN SYNC: transfer resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
-# --- Transfer resolution: where each shell transfer went, as host, address kind and route only, fail-open ---
+# --- Transfer resolution: where each shell transfer went, as host and address kind only, fail-open ---
 
 # Only these commands are ever run; everything else is refused. DNS is a resolver call, not a command.
-_TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('route', '-n', 'get'), ('ip', '-o', 'route', 'get'),
-                          ('powershell', '-NoProfile', '-NonInteractive', '-Command'), ('scutil', '--dns'))
+_TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('scutil', '--dns'))
 _TRANSFER_RUN_TIMEOUT = 5
 _TRANSFER_DNS_TIMEOUT = 1.5
 # Wall-clock budget for all lookups in one turn, so a slow lookup never delays the agent.
@@ -4149,32 +4148,6 @@ _TRANSFER_ADDRESS_KINDS = (
     ('link_local', ('169.254.0.0/16', 'fe80::/10')),
     ('cgnat', ('100.64.0.0/10',)),
 )
-# Interfaces, for macOS's route and Linux's ip: a tunnel is a VPN, a bridge to a VM or container stays on this machine,
-# and a point-to-point link may be either a VPN or the internet uplink, so it gets no route. macOS's bridge0 is a
-# Thunderbolt link to another computer; its VM bridges start at bridge100.
-_TRANSFER_TUNNEL = re.compile(r'(utun|ipsec|tun|wg|wireguard|tailscale|zt|cscotun|gpd|vti|nordlynx)')
-_TRANSFER_VM_BRIDGE = re.compile(r'(bridge1\d\d|vmenet|vmnet|vboxnet|docker|br-|veth|virbr|lxcbr|lxdbr|cni|podman|incusbr)')
-_TRANSFER_POINT_TO_POINT = re.compile(r'(ppp|tap)')
-# The same for a Windows adapter's alias and description. A guest VM's own network card is a Hyper-V adapter too, so
-# only adapters that stay on this machine count as one.
-_TRANSFER_WINDOWS_TUNNEL = re.compile(
-    r'vpn|wintun|wireguard|tailscale|zerotier|anyconnect|globalprotect|pangp|fortinet|forticlient|juniper|'
-    r'pulse secure|ivanti|zscaler|netskope|openvpn|tap-windows|wan miniport \((ikev2|l2tp|sstp|pptp)\)|'
-    r'cloudflare warp|nordlynx|check point|sonicwall', re.IGNORECASE)
-_TRANSFER_WINDOWS_VM = re.compile(r'vethernet \((wsl|default switch|nat|internal)|host-only|vmnet|docker', re.IGNORECASE)
-_TRANSFER_WINDOWS_POINT_TO_POINT = re.compile(r'wan miniport|teredo|isatap|ip-https', re.IGNORECASE)
-_TRANSFER_WINDOWS_POWERSHELL = ('System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-# The route to one address, its next hop, interface alias and description, and the source address, tab-separated.
-_TRANSFER_WINDOWS_ROUTE = (
-    "$s = @(Find-NetRoute -RemoteIPAddress '{}' -ErrorAction Stop); $r = $s[-1]; "
-    '$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -IncludeHidden -ErrorAction SilentlyContinue; '
-    '($r.NextHop, $r.InterfaceAlias, $a.InterfaceDescription, $s[0].IPAddress) -join [char]9')
-# Set where the agent runs on a server, in a container, WSL, a cloud workspace or CI: a route there describes that
-# machine's network, not the person's.
-_TRANSFER_REMOTE_ENV = ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY', 'CODESPACES', 'GITPOD_WORKSPACE_ID', 'CODER',
-                        'CLOUD_SHELL', 'REMOTE_CONTAINERS', 'KUBERNETES_SERVICE_HOST', 'CI', 'CLAUDE_CODE_REMOTE',
-                        'WSL_DISTRO_NAME')
-_TRANSFER_CONTAINER_FILES = ('/.dockerenv', '/run/.containerenv')
 
 
 def _transfer_deadline(state: Dict) -> float:
@@ -4211,9 +4184,7 @@ def _transfer_run(argv: List[str], cwd: Optional[str], state: Dict, keep: float 
             if options is None:
                 return None
             argv = argv[:2] + options + argv[end:]
-        # Windows would run a powershell.exe planted in a PATH folder ahead of System32's.
-        program = os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', *_TRANSFER_WINDOWS_POWERSHELL) \
-            if argv[0] == 'powershell' and os.name == 'nt' else _transfer_executable(argv[0])
+        program = _transfer_executable(argv[0])
         if program is None:
             return None
         result = subprocess.run([program] + argv[1:], cwd=folder, capture_output=True,
@@ -7688,79 +7659,10 @@ def _transfer_platform() -> str:
     return 'windows' if os.name == 'nt' else 'darwin' if sys.platform == 'darwin' else 'linux'
 
 
-def _transfer_route_argv(address, platform: str) -> List[str]:
-    if platform == 'windows':
-        return ['powershell', '-NoProfile', '-NonInteractive', '-Command', _TRANSFER_WINDOWS_ROUTE.format(address)]
-    if platform == 'darwin':
-        return ['route', '-n', 'get'] + (['-inet6'] if address.version == 6 else []) + [str(address)]
-    return ['ip', '-o', 'route', 'get', str(address)]
-
-
-def _transfer_route_kind(out: str, address, platform: str) -> str:
-    """vpn through a tunnel, local on this machine's own network, routed through a gateway, or machine for this
-    machine itself or a VM or container on it, read from the route lookup's output; empty when it can't be read."""
-    import ipaddress
-    if platform == 'windows':
-        parts = out.strip().split('\t')
-        if len(parts) != 4 or not parts[0]:
-            return ''
-        hop, names, source = parts[0], parts[1] + ' ' + parts[2], parts[3]
-        try:
-            if ipaddress.ip_address(source.split('%')[0]) == address:
-                return 'machine'
-        except ValueError:
-            pass
-        if _TRANSFER_WINDOWS_VM.search(names):
-            return 'machine'
-        if _TRANSFER_WINDOWS_TUNNEL.search(names):
-            return 'vpn'
-        if _TRANSFER_WINDOWS_POINT_TO_POINT.search(names):
-            return ''
-        return 'local' if hop in ('0.0.0.0', '::') else 'routed'
-    if platform == 'darwin':
-        fields = {key.strip(): value.strip() for key, _, value in (line.partition(':') for line in out.splitlines())}
-        interface, flags = fields.get('interface', ''), fields.get('flags', '').strip('<>').split(',')
-        own, gateway = 'LOCAL' in flags, 'GATEWAY' in flags
-    else:
-        words = out.split()
-        if not words or words[0] in ('unreachable', 'blackhole', 'prohibit', 'throw'):
-            return ''
-        interface = words[words.index('dev') + 1] if 'dev' in words[:-1] else ''
-        own, gateway = words[0] == 'local', 'via' in words
-    if not interface:
-        return ''
-    if own or _TRANSFER_VM_BRIDGE.match(interface):
-        return 'machine'
-    if _TRANSFER_TUNNEL.match(interface):
-        return 'vpn'
-    if _TRANSFER_POINT_TO_POINT.match(interface):
-        return ''
-    return 'routed' if gateway else 'local'
-
-
-def _transfer_route(addresses: list, state: Dict) -> str:
-    """How this machine reaches the first of a private host's addresses, looked up once per turn; empty when unknown
-    or when the agent runs on a server, in a container or in CI."""
-    import ipaddress
-    if not addresses or any(os.environ.get(name) for name in _TRANSFER_REMOTE_ENV) or \
-            any(os.path.exists(path) for path in _TRANSFER_CONTAINER_FILES):
-        return ''
-    # Without its IPv6 scope, which may hold any text and would otherwise reach PowerShell's script.
-    address = ipaddress.ip_address(str(getattr(addresses[0], 'ipv4_mapped', None) or addresses[0]).split('%')[0])
-    key = ('route', str(address))
-    if key not in state:
-        platform = _transfer_platform()
-        # Route lookups use at most half the turn's budget, leaving the rest to the hosts' own lookups.
-        out = _transfer_run(_transfer_route_argv(address, platform), None, state,
-                            state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
-        state[key] = _transfer_route_kind(out, address, platform) if out else ''
-    return state[key]
-
-
 def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool = True) -> Optional[Dict]:
-    """One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial),
-    its address kind and, for a private one, how this machine routes to it. Without lookup only a literal dialled
-    address is classified and none is routed; an ssh, proxy or jump host's target never is."""
+    """One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial)
+    and its address kind. Without lookup only a literal dialled address is classified; an ssh, proxy or jump host's
+    target never is."""
     direction, destination, ssh_options = raw[:3]
     dial = raw[3] if len(raw) > 3 else None
     lookup = lookup and not (len(raw) > 4 and raw[4])
@@ -7790,8 +7692,7 @@ def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool
     # A name without a dot is recorded by the full name the resolver completed it with, unless it is this machine.
     if lookup and found and not (dial and dial[1]) and address != 'loopback':
         resolved = _transfer_completed(resolved, found, state)
-    endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address,
-                'route': _transfer_route(found, state) if lookup and address in ('private', 'cgnat') else ''}
+    endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address}
     return {k: v for k, v in endpoint.items() if v}
 
 
@@ -7923,7 +7824,6 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                     if ran is not False else None
                 if transfer:
                     shaped['transfer'] = transfer
-                shaped.update(detect_shell('antigravity', ev.get('tool_name')))
             assistant_tool_uses.append(_with_call_ts(shaped, log_entry.get('timestamp')))
 
             # Antigravity loads a skill by READING its SKILL.md, so
