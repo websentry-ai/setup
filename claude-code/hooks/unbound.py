@@ -1679,6 +1679,8 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
         # Resolved here: the refresh runs elsewhere, where a relative CLAUDE_CONFIG_DIR points to another dir.
         env['CLAUDE_CONFIG_DIR'] = str(_CONFIG_DIR)
     proc = timer = None
+    # Set before the kill, so a dead pipe after it reads as "no connector appeared", not a failure.
+    timed_out = threading.Event()
     try:
         proc = subprocess.Popen(
             [claude, '--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -1687,7 +1689,11 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             text=True, encoding='utf-8', cwd=work, env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
-        timer = threading.Timer(CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS, proc.kill)
+        def stop():
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS, stop)
         timer.start()
 
         def send(request_id, subtype):
@@ -1721,18 +1727,29 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
                 break
             # The claude.ai list loads after startup and no event marks it.
             time.sleep(0.5)
+            if timed_out.is_set() or proc.poll() is not None:
+                break
             send('status', 'mcp_status')
+        if timed_out.is_set():
+            return
         # A clean exit lets Claude Code remove its own session registry entry, locks and plugin markers.
         proc.stdin.close()
         proc.wait(timeout=10)
     except Exception as exc:
-        log_error(f"claude.ai connector refresh failed: {exc}", 'mcp_connector')
+        # After the timeout's kill, a dead pipe or cut-off line is the expected end: no connector appeared.
+        if not timed_out.is_set():
+            log_error(f"claude.ai connector refresh failed: {exc}", 'mcp_connector')
     finally:
         if timer is not None:
             timer.cancel()
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         shutil.rmtree(work, ignore_errors=True)
         cache_key = re.sub(r'[^a-zA-Z0-9]', '-', work)
         for cache_root in (Path.home() / 'Library' / 'Caches' / 'claude-cli-nodejs',
@@ -1741,12 +1758,25 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             shutil.rmtree(cache_root / cache_key, ignore_errors=True)
 
 
+def _claude_ai_connector_ever_connected() -> bool:
+    """False only when ~/.claude.json shows no claude.ai connector ever connected; unreadable reads as True."""
+    try:
+        config = json.loads(CLAUDE_MCP_CONFIG_PATH.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(config, dict) or bool(config.get('claudeAiMcpEverConnected'))
+
+
 def _dispatch_claude_ai_connectors_refresh(session_id: str) -> None:
     try:
         # A resumed session keeps its id: its old map must not be read while the new refresh runs.
         cache_path = _claude_ai_connectors_cache_path(session_id)
         if cache_path:
             cache_path.unlink(missing_ok=True)
+        if not _claude_ai_connector_ever_connected():
+            return
         if RUNNING_FROZEN:
             cmd = [sys.executable, 'refresh-claude-ai-connectors', 'claude-code', session_id]
         else:
