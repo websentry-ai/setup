@@ -19,11 +19,12 @@ def installer_url():
     return "%s/%s/mdm/setup.py" % (_RAW_SETUP, TOOL_PATH)
 
 
-def fetch(url):
-    """Returns the body at `url`, raising on a network error, a non-2xx status or an empty body."""
+def fetch(url, path):
+    """Downloads `url` to `path`, raising on a network error, a non-2xx status or an empty body."""
     # -q first: this runs as root, so it must not pick up options such as `insecure` from a curlrc.
+    # -o, not stdout: curl can truncate a file between retries but not a pipe.
     cmd = ["curl", "-q", "-fsSL", "--retry", "2", "--max-time", "60",
-           "-H", "User-Agent: unbound-mdm-bootstrap/1.0", "--", url]
+           "-H", "User-Agent: unbound-mdm-bootstrap/1.0", "-o", path, "--", url]
     try:
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=200)
     except subprocess.TimeoutExpired:
@@ -33,26 +34,23 @@ def fetch(url):
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError("curl exited %d: %s" % (result.returncode, detail or "no output"))
-    if not result.stdout.strip():
-        raise RuntimeError("empty response")
-    return result.stdout
+    with open(path, "rb") as f:
+        if not f.read().strip():
+            raise RuntimeError("empty response")
 
 
 def main(argv):
     url = installer_url()
-    try:
-        script = fetch(url)
-    except RuntimeError as e:
-        print("Could not download the Unbound %s installer from %s: %s" % (TOOL_PATH, url, e),
-              file=sys.stderr)
-        return 1
-
     # A private directory, not the shared temp dir: Python imports from the script's directory.
     tmpdir = tempfile.mkdtemp(prefix="unbound-mdm-")
     try:
         path = os.path.join(tmpdir, "setup.py")
-        with open(path, "wb") as f:
-            f.write(script)
+        try:
+            fetch(url, path)
+        except RuntimeError as e:
+            print("Could not download the Unbound %s installer from %s: %s" % (TOOL_PATH, url, e),
+                  file=sys.stderr)
+            return 1
         try:
             code = subprocess.call([sys.executable, path] + list(argv))
         except KeyboardInterrupt:

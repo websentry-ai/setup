@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -189,3 +190,38 @@ def test_onboard_runs_each_installer_from_a_private_directory(tmp_path, monkeypa
     assert os.path.realpath(seen["dir"]) != os.path.realpath(tempfile.gettempdir())
     assert seen["mode"] == 0o700
     assert not os.path.exists(seen["dir"])
+
+
+def test_a_retried_download_is_not_appended_to_the_partial_one(tmp_path):
+    """curl --retry appends to a pipe but truncates a file, so a stalled first try must not corrupt the installer."""
+    body = FAKE_INSTALLER.encode()
+    calls = []
+
+    class _StallOnce(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            calls.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if len(calls) == 1:
+                self.wfile.write(body[:40])
+                self.wfile.flush()
+                time.sleep(4)
+                return
+            self.wfile.write(body)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallOnce)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        source = _local_bootstrap("cursor", "http://127.0.0.1:%d" % httpd.server_address[1])
+        source = source.replace('"--max-time", "60"', '"--max-time", "2"')
+        result = _run("-c", source, ["--clear"], tmp_path)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert len(calls) == 2, "curl did not retry"
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1])["argv"] == ["--clear"]
