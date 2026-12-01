@@ -279,7 +279,7 @@ def run_tool(name: str, url: str, args: list) -> bool:
         print(f"❌ [{name}] failed to download from {url}: {e}", file=sys.stderr)
         return False
 
-    # A private directory, not the shared temp dir: Python imports from the script's directory.
+    # A private directory, so no other local user can plant or swap the installer root runs.
     tmp_dir = tempfile.mkdtemp(prefix=f"unbound-mdm-{name.lower().replace(' ', '-')}-")
     tmp_path = os.path.join(tmp_dir, "setup.py")
     try:

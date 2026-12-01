@@ -65,7 +65,7 @@ def fetch(url, path):
 
 def main(argv):
     url = installer_url()
-    # A private directory, not the shared temp dir: Python imports from the script's directory.
+    # A private directory, so no other local user can plant or swap the installer root runs.
     tmpdir = tempfile.mkdtemp(prefix="unbound-mdm-")
     try:
         path = os.path.join(tmpdir, "setup.py")
