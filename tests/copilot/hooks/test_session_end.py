@@ -133,6 +133,12 @@ class TestBothSessionIdSpellings(unittest.TestCase):
             self.assertIsNone(unbound.get_turn_start_timestamp_for_session(None))
 
 
+def _log_stop_hook_ran(path):
+    """What the CLI appends to events.jsonl once a Stop hook finishes."""
+    with open(path, "a", encoding="utf-8") as transcript:
+        transcript.write(json.dumps({"type": "hook.end", "data": {"hookType": "agentStop", "success": True}}) + "\n")
+
+
 def _write_transcript(path, prompts):
     """A transcript holding one turn per (prompt, reply) pair, in the shape both surfaces write."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -333,6 +339,7 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         a_path = self.cli_transcript(SESSION, [("first", "first reply")])
         self.prompt_logged(SESSION, a_path)
         self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        _log_stop_hook_ran(a_path)
         for index in range(unbound.KEPT_SESSION_MARKERS + 2):
             self._busy_other_session(session="o%d" % index, stops=1)
         self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
@@ -347,6 +354,7 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         ]), encoding="utf-8")
         self.prompt_logged(SESSION, a_path)
         self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        _log_stop_hook_ran(a_path)
         for index in range(unbound.KEPT_SESSION_MARKERS + 2):
             self._busy_other_session(session="o%d" % index, stops=1)
         # The CLI logs the SessionEnd hook and its shutdown in events.jsonl before the hook runs.
@@ -354,6 +362,19 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         with open(a_path, "a", encoding="utf-8") as transcript:
             for kind in ("hook.start", "session.shutdown"):
                 transcript.write(json.dumps({"type": kind, "timestamp": later, "data": {}}) + "\n")
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.assertEqual(self.sent_replies().count("first reply"), 1)
+
+    def test_a_turn_with_no_stop_is_sent_though_other_sessions_sent_after_it(self):
+        now = datetime.now(timezone.utc).isoformat()
+        a_path = self.cli_transcript(SESSION, [])
+        Path(a_path).write_text("".join(json.dumps(line) + "\n" for line in [
+            {"type": "user.message", "id": "u0", "timestamp": now, "data": {"content": "first"}},
+            {"type": "assistant.message", "timestamp": now, "data": {"content": "first reply"}},
+        ]), encoding="utf-8")
+        self.prompt_logged(SESSION, a_path)
+        for index in range(unbound.KEPT_SESSION_MARKERS + 2):
+            self._busy_other_session(session="o%d" % index, stops=1)
         self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
         self.assertEqual(self.sent_replies().count("first reply"), 1)
 

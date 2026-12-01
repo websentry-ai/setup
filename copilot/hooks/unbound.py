@@ -1606,26 +1606,34 @@ def build_turn_request_id(session_id, turn_id):
         uuid.NAMESPACE_OID, 'turn:copilot:%s:%s' % (session_id, turn_id)))
 
 
-def _last_turn_time(transcript_path):
-    """Time of the transcript's last user or assistant entry, else its last write: the CLI
-    logs hook runs and the shutdown in the same file, after the turn."""
+def _last_turn_and_stop(transcript_path):
+    """(time of the last user or assistant entry, whether a Stop hook finished after it).
+    The CLI logs each hook run in the transcript; with no timestamped turn entries, the
+    time is the file's last write."""
     with open(transcript_path, 'r', encoding='utf-8', errors='replace') as handle:
         lines = handle.readlines()
+    stop_after = False
     for raw in reversed(lines):
         try:
             entry = json.loads(raw)
         except ValueError:
             continue
-        if isinstance(entry, dict) and str(entry.get('type', '')).startswith(('user.', 'assistant.')):
+        if not isinstance(entry, dict):
+            continue
+        kind = str(entry.get('type', ''))
+        data = entry.get('data') if isinstance(entry.get('data'), dict) else {}
+        if kind == 'hook.end' and data.get('hookType') == 'agentStop':
+            stop_after = True
+        elif kind.startswith(('user.', 'assistant.')):
             stamp = _epoch(entry.get('timestamp'))
             if stamp is not None:
-                return stamp
-    return os.path.getmtime(transcript_path)
+                return stamp, stop_after
+    return os.path.getmtime(transcript_path), stop_after
 
 
 def _forwarded_marker_may_be_evicted(session_key, transcript_path):
-    """True when this session has no marker, the marker cap is full and every kept marker is
-    newer than the transcript's last turn: a send of that turn would have been evicted."""
+    """True when this session has no marker, a Stop hook ran after its last turn, the marker
+    cap is full and every kept marker is newer than that turn: the Stop's send was evicted."""
     try:
         if get_session_marker(session_key):
             return False
@@ -1633,9 +1641,12 @@ def _forwarded_marker_may_be_evicted(session_key, transcript_path):
                   if log.get('event', {}).get('hook_event_name') == FORWARDED_TOOLS_EVENT]
         if len(stamps) < KEPT_SESSION_MARKERS:
             return False
+        turn_time, stop_after = _last_turn_and_stop(transcript_path)
+        if not stop_after:
+            return False
         oldest = min(datetime.fromisoformat(str(stamp).replace('Z', '+00:00')).timestamp()
                      for stamp in stamps)
-        return oldest > _last_turn_time(transcript_path)
+        return oldest > turn_time
     except Exception as exc:
         log_error(f"copilot forwarded marker check failed: {exc}", 'transcript')
         return False
