@@ -91,7 +91,7 @@ test("only a shell tool is named, and an MCP call's body never carries a shell",
   assert.equal("shell" in buildPretoolPayload(input).pre_tool_use_data, false);
 });
 
-test("the turn log names the shell on shell calls only", () => {
+test("the turn log never names the shell; the pre-tool check carries it", () => {
   withEnv({ HOME: home() }, "linux", () => {
     const call = (tool_name: string, tool_use_id: string) =>
       ({ tool_name, tool_use_id, decision: "allow", ts: 1, tool_input: {} });
