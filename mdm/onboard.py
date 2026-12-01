@@ -252,7 +252,7 @@ def fetch_script(url: str) -> bytes:
     when curl fails (`$(…)` returns empty, `python3 -c ""` exits 0)."""
     # -q first: this download is executed as root, so it must not inherit
     # TLS-weakening defaults (e.g. `insecure`) from an ambient curlrc.
-    cmd = ["curl", "-q", "-fsSL", "--max-time", "30",
+    cmd = ["curl", "-q", "-fsSL", "--proto-redir", "=https", "--max-time", "30",
            "-H", "User-Agent: unbound-mdm-onboard/1.1", "--", url]
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=45)
@@ -283,7 +283,9 @@ def run_tool(name: str, url: str, args: list) -> bool:
     tmp_dir = tempfile.mkdtemp(prefix=f"unbound-mdm-{name.lower().replace(' ', '-')}-")
     tmp_path = os.path.join(tmp_dir, "setup.py")
     try:
-        with open(tmp_path, "wb") as f:
+        # O_EXCL: Windows mkdtemp before Python 3.12.4 doesn't restrict the folder.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(tmp_path, flags, 0o600), "wb") as f:
             f.write(script)
         # Use sys.executable so we run with the same Python that's executing
         # this wrapper — avoids `python3` vs `python` vs `py` PATH issues
