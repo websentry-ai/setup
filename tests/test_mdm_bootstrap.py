@@ -23,7 +23,8 @@ ARGV_SCRIPT_LIMIT = 120 * 1024
 BOOTSTRAP_LIMIT = 10 * 1024
 RAW_LINE = '_RAW_SETUP = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main"'
 
-INSTALLERS = sorted(REPO.glob("*/**/mdm/setup.py"))
+# binary/ holds build output with vendored copies of the installers.
+INSTALLERS = sorted(p for p in REPO.glob("*/**/mdm/setup.py") if p.relative_to(REPO).parts[0] != "binary")
 TOOL_PATHS = [str(p.parent.parent.relative_to(REPO)) for p in INSTALLERS]
 TEMPLATE = (REPO / "claude-code/hooks/mdm/bootstrap.py").read_text(encoding="utf-8")
 
@@ -155,10 +156,11 @@ def test_missing_installer_fails_loudly(form, server, tmp_path):
     assert "/copilot/hooks/mdm/setup.py" in result.stderr
 
 
+@pytest.mark.parametrize("body", ["", "  \n"])
 @pytest.mark.parametrize("form", FORMS)
-def test_empty_installer_fails_loudly(form, server, tmp_path):
+def test_empty_installer_fails_loudly(form, body, server, tmp_path):
     root, base = server
-    _serve(root, "pi", "  \n")
+    _serve(root, "pi", body)
     result = _run(form, _local_bootstrap("pi", base), ["--clear"], tmp_path)
     assert result.returncode != 0
     assert "empty response" in result.stderr

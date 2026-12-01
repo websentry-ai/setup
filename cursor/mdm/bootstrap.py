@@ -1,7 +1,8 @@
 """Small launcher for this tool's MDM installer, served at getunbound.ai/setup/<tool>/mdm-install.
 
-The installer is too big for `python3 -c "$(curl ...)"` on Linux (128 KiB per argument), so this
-downloads it, runs it with every argument passed through, and exits with its exit code.
+The installer is too big for the dashboard's `python3 -c "$(curl ...)"` on Linux (128 KiB per
+argument; piping into `python3 -I -` has no limit), so this downloads it, runs it with every
+argument passed through, and exits with its exit code.
 Every <tool>/mdm/bootstrap.py is this file with only TOOL_PATH changed.
 """
 
@@ -50,9 +51,13 @@ def fetch(url, path):
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError("curl exited %d: %s" % (result.returncode, detail or "no output"))
-    with open(path, "rb") as f:
-        if not f.read().strip():
-            raise RuntimeError("empty response")
+    try:
+        with open(path, "rb") as f:
+            empty = not f.read().strip()
+    except OSError:
+        empty = True  # curl creates no file for an empty body
+    if empty:
+        raise RuntimeError("empty response")
 
 
 def main(argv):
