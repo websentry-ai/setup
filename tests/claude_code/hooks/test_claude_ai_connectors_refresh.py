@@ -29,6 +29,9 @@ import json, os, sys
 mode = os.environ.get("FAKE_CLAUDE_MODE", "none")
 for line in sys.stdin:
     req = json.loads(line)
+    if mode == "slow":
+        import time
+        time.sleep(30)
     rid = req["request_id"]
     if mode == "garbage":
         print("not json", flush=True)
@@ -125,22 +128,38 @@ class TestRefreshDispatchGate(_RefreshCase):
         self.ever_connected(["claude.ai Linear"])
         self.assertEqual(len(self.session_start_spawns()), 1)
 
+    def test_skipped_refresh_stores_an_empty_map_for_the_session(self):
+        self.ever_connected([])
+        self.session_start_spawns()
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+
     def test_skipped_refresh_still_drops_resumed_sessions_old_map(self):
         self.cache_dir.mkdir(parents=True)
         (self.cache_dir / ("%s.json" % SESSION)).write_text(json.dumps({"claude.ai Old": "https://old"}))
         self.ever_connected([])
         self.session_start_spawns()
-        self.assertFalse((self.cache_dir / ("%s.json" % SESSION)).exists())
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
 
 
 class TestRefreshRun(_RefreshCase):
-    def test_no_connector_within_timeout_stops_quietly(self):
+    def test_no_connector_within_timeout_stores_an_empty_map_and_records_why(self):
+        # Ever-connected but the list never filled: an empty map for the session, and one line that tells a
+        # slow startup apart from a list that never loaded, with no broken pipe.
         self.ever_connected(["claude.ai Linear"])
         elapsed = self.run_refresh("none")
-        self.assertEqual(self.errors(), "")
-        self.assertEqual(self.reports, [])
-        self.assertFalse((self.cache_dir / ("%s.json" % SESSION)).exists())
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+        self.assertNotIn("failed", self.errors())
+        self.assertIn("claude.ai connector refresh timed out after 2s: startup answered, no connector listed",
+                      self.errors())
         self.assertLess(elapsed, 10)
+
+    def test_slow_startup_is_recorded_as_such(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("slow")
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+        self.assertNotIn("failed", self.errors())
+        self.assertIn("claude.ai connector refresh timed out after 2s: claude did not answer startup",
+                      self.errors())
 
     def test_connector_present_writes_session_map(self):
         self.ever_connected(["claude.ai Linear"])
