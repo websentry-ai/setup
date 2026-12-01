@@ -2986,6 +2986,7 @@ REMOVAL_DIRS = {"darwin": "/Library/Application Support/Unbound/removals",
                 "windows": "%ProgramData%\\Unbound\\removals"}
 REMOVALS_DIR = None  # tests point this at a sandbox; None is this OS's entry above
 REMOVAL_EVENT_SECONDS = 5
+REMOVAL_USER_SECONDS = 5  # a home's config read runs as its user, who can pause it
 REMOVAL_MAX_BYTES = 64 * 1024
 REMOVAL_DEFAULT_BACKEND = "https://backend.getunbound.ai"
 # SYSTEM and Administrators: the only owners a Windows receipt is trusted from.
@@ -3129,7 +3130,8 @@ def send_removal_events(context: dict) -> int:
         return 0
     seen = set()
     for username, home_dir in get_all_user_homes():
-        found = _run_as_user(username, _removal_home_config, Path(home_dir)) if home_dir is not None else None
+        found = (_run_as_user(username, _removal_home_config, Path(home_dir), _timeout=REMOVAL_USER_SECONDS)
+                 if home_dir is not None else None)
         if not found or found[0] in seen:
             continue
         key, base_url = found

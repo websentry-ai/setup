@@ -256,6 +256,32 @@ def test_an_answer_of_any_status_is_not_offline(device):
     assert "UNBOUND_REMOVAL_OFFLINE" not in os.environ
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the read forks only on POSIX")
+@pytest.mark.parametrize("tool", TOOLS)
+def test_a_home_whose_user_stops_the_read_is_skipped(device, monkeypatch, tool):
+    """The config read runs as the home's user, who can SIGSTOP it: the clear gives up on that home only."""
+    import signal
+    import time
+    real_run_as_user = load_module(MODULES[tool])._run_as_user  # before the fixture replaces it
+    m, curl, removals = device(tool)
+    me = __import__("getpass").getuser()
+    homes = m.get_all_user_homes()
+    monkeypatch.setattr(m, "get_all_user_homes", lambda: [(me, home) for _, home in homes])
+    monkeypatch.setattr(m, "_run_as_user", real_run_as_user)
+    monkeypatch.setattr(os, "setgroups", lambda groups: None)  # the drop itself needs root
+    monkeypatch.setattr(m, "REMOVAL_USER_SECONDS", 0.5)
+    real_read = m._removal_home_config
+    # In the forked child for alice's home only: the user stops it mid-read.
+    monkeypatch.setattr(m, "_removal_home_config", lambda home: (
+        os.kill(os.getpid(), signal.SIGSTOP) if home.name == "alice" else None) or real_read(home))
+    started = time.monotonic()
+    m.record_removal(TOOL_TYPES[tool], MDM)
+    assert time.monotonic() - started < 10
+    assert [e["headers"]["X-API-KEY"] for e in curl.removed()] == ["key-shared", "key-carol"], \
+        "alice's home was skipped; bob's copy of the shared key and carol's still went"
+    assert (removals / f"{TOOL_TYPES[tool]}.json").exists()
+
+
 # --- The receipt -------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("tool", TOOLS)
@@ -444,7 +470,7 @@ SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", 
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
           "read_removal_receipt", "report_with_removal_receipt",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
-          "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV")
+          "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV", "REMOVAL_USER_SECONDS")
 
 
 @pytest.mark.parametrize("name", SHARED)

@@ -68,7 +68,9 @@ import json
 import os
 import platform
 import random
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -209,7 +211,7 @@ def curl_with_auth(auth_headers, curl_args, *, input=None, text: bool = False,
             pass
 
 
-def _run_as_user(username, fn, *args, **kwargs):
+def _run_as_user(username, fn, *args, _timeout=None, **kwargs):
     """Fork and execute fn(*args, **kwargs) as the unprivileged user `username`.
     Returns whatever fn returns on success, or None on failure.
 
@@ -219,7 +221,8 @@ def _run_as_user(username, fn, *args, **kwargs):
     EACCES on its own. setgroups/setgid come BEFORE setuid -- the other order leaves the
     child in root's supplementary groups because setuid drops the ability to change them.
 
-    On Windows (no fork, single-user MDM context) executes fn directly.
+    On Windows (no fork, single-user MDM context) executes fn directly. _timeout bounds the wait
+    for the child, which runs as the user and can be paused by them; past it the child is killed.
     """
     if platform.system().lower() == "windows":
         try:
@@ -268,7 +271,15 @@ def _run_as_user(username, fn, *args, **kwargs):
     else:
         os.close(w_fd)
         data = b''
+        deadline = None if _timeout is None else time.monotonic() + _timeout
         while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and (remaining <= 0 or not select.select([r_fd], [], [], remaining)[0]):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                break
             try:
                 chunk = os.read(r_fd, 65536)
             except OSError:
@@ -278,7 +289,18 @@ def _run_as_user(username, fn, *args, **kwargs):
             data += chunk
         os.close(r_fd)
         try:
-            _, status = os.waitpid(pid, 0)
+            if deadline is None:
+                _, status = os.waitpid(pid, 0)
+            else:  # paused after closing the pipe, it would still hold the wait
+                while True:
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                    if done:
+                        break
+                    if time.monotonic() > deadline:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                        return None
+                    time.sleep(0.05)
         except OSError:
             return None
         if os.WEXITSTATUS(status) != 0:
@@ -1446,6 +1468,7 @@ REMOVAL_DIRS = {"darwin": "/Library/Application Support/Unbound/removals",
                 "windows": "%ProgramData%\\Unbound\\removals"}
 REMOVALS_DIR = None  # tests point this at a sandbox; None is this OS's entry above
 REMOVAL_EVENT_SECONDS = 5
+REMOVAL_USER_SECONDS = 5  # a home's config read runs as its user, who can pause it
 REMOVAL_MAX_BYTES = 64 * 1024
 REMOVAL_DEFAULT_BACKEND = "https://backend.getunbound.ai"
 # SYSTEM and Administrators: the only owners a Windows receipt is trusted from.
@@ -1589,7 +1612,8 @@ def send_removal_events(context: dict) -> int:
         return 0
     seen = set()
     for username, home_dir in get_all_user_homes():
-        found = _run_as_user(username, _removal_home_config, Path(home_dir)) if home_dir is not None else None
+        found = (_run_as_user(username, _removal_home_config, Path(home_dir), _timeout=REMOVAL_USER_SECONDS)
+                 if home_dir is not None else None)
         if not found or found[0] in seen:
             continue
         key, base_url = found

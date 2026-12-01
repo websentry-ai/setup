@@ -55,7 +55,7 @@ def device(pi_mdm_setup, monkeypatch, fake_fetch, tmp_path):
     monkeypatch.setattr(mod, "get_device_identifier", lambda: "C02ABC123DEF")
     monkeypatch.setattr(mod, "get_all_user_homes", lambda: list(homes))
     monkeypatch.setattr(mod, "_run_as_user",
-                        lambda username, fn, *a, **k: fn(*a, **k))
+                        lambda username, fn, *a, _timeout=None, **k: fn(*a, **k))
     monkeypatch.setattr(mod.random, "uniform", lambda a, b: 0)
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     fake_fetch({mod.ARTIFACT_URL: PAYLOAD, mod.SHA_URL: f"{digest}  pi/index.js\n"},
