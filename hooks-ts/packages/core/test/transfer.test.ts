@@ -11,7 +11,7 @@ import test from "node:test";
 
 import { defaultExecFile, type ExecFileLike } from "../src/accountIdentity.ts";
 import {
-  ipv4Mapped, platform, resolveTransfers, routeArgv, routeKind, transferCommand, type LookupLike, type ResolveOptions, type Transfer,
+  ipv4Mapped, platform, resolveTransfers, transferCommand, type LookupLike, type ResolveOptions, type Transfer,
 } from "../src/transfer.ts";
 
 interface Fixture {
@@ -555,7 +555,7 @@ test("a hanging lookup is cut off, the turn ends on time, and a spent budget run
   assert.deepEqual([calls.length, lookups], [0, 0]);
 });
 
-test("only ssh -G and a route lookup are ever run, a call that never ran is not resolved, and errors return what resolved", async () => {
+test("only ssh -G is ever run, a call that never ran is not resolved, and errors return what resolved", async () => {
   const calls: string[][] = [];
   const found = await resolveTransfers(
     [
@@ -567,9 +567,7 @@ test("only ssh -G and a route lookup are ever run, a call that never ran is not 
     "/", options({ execFile: fakeSsh(calls) }),
   );
   assert.deepEqual([...found.keys()], ["a"]);
-  // prod is 10.0.4.12, so its route is looked up too.
-  assert.ok(calls.length > 0 && calls.every((c) => c[0] === "ssh" && c[1] === "-G" ||
-    JSON.stringify(c.slice(0, -1)) === JSON.stringify(routeArgv("10.0.4.12", process.platform).slice(0, -1))), JSON.stringify(calls));
+  assert.ok(calls.length > 0 && calls.every((c) => c[0] === "ssh" && c[1] === "-G"), JSON.stringify(calls));
   const throwing = await resolveTransfers([{ tool_name: "bash", tool_use_id: "x", tool_input: { command: "curl https://example.com" } }], "/",
     options({ lookup: () => { throw new Error("boom"); } }));
   assert.equal(throwing.get("x")?.endpoints[0]?.address, "unresolved");
@@ -1064,136 +1062,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((done) => setTimeout(done, ms));
 }
 
-/** ssh -G as fakeSsh answers it, and every route lookup printing `out`. */
-function fakeRoute(out: string | undefined, calls: string[][] = []): ExecFileLike {
-  const ssh = fakeSsh(calls);
-  return async (file, args, opts) => (file === "ssh" ? ssh(file, args, opts) : (calls.push([file, ...args]), out));
-}
-
-async function routeOf(out: string | undefined, platform: string, command = "curl -T f https://files.acme-infra.net/up") {
-  return (await transfer(command, "/", { execFile: fakeRoute(out), platform, containerFiles: [] }))?.endpoints[0]?.route;
-}
-
-const macRoute = (iface: string, flags: string): string =>
-  `   route to: 10.20.30.40\ndestination: 10.20.30.40\n  interface: ${iface}\n      flags: <UP,${flags}DONE>\n`;
-
-test("macOS, Linux and Windows routes are read as vpn, local, routed or machine", async () => {
-  const cases: [string, string, string | undefined][] = [
-    ["darwin", macRoute("utun4", "GATEWAY,"), "vpn"],
-    ["darwin", macRoute("ipsec0", ""), "vpn"],
-    ["darwin", macRoute("en0", ""), "local"],
-    ["darwin", macRoute("en0", "GATEWAY,"), "routed"],
-    ["darwin", macRoute("bridge0", ""), "local"], // a Thunderbolt link to another computer
-    ["darwin", macRoute("bridge100", ""), "machine"],
-    ["darwin", macRoute("utun0", "HOST,LOCAL,"), "machine"],
-    ["darwin", macRoute("", "GATEWAY,"), undefined],
-    ["darwin", macRoute("ppp0", ""), undefined], // an L2TP VPN or a dial-up uplink
-    ["linux", "10.20.30.40 dev wireguard0 src 10.66.0.2 uid 1000", "vpn"],
-    ["linux", "10.20.30.40 dev ppp0 src 100.70.1.2 uid 1000", undefined],
-    ["linux", "10.20.30.40 dev tap0 src 10.20.0.1 uid 1000", undefined],
-    ["linux", "10.20.30.40 dev tailscale0 table 52 src 100.101.1.2 uid 1000 \\    cache", "vpn"],
-    ["linux", "10.20.30.40 via 10.8.0.1 dev tun0 src 10.8.0.6 uid 1000 \\    cache", "vpn"],
-    ["linux", "10.20.30.40 dev wlp2s0 src 10.20.30.5 uid 1000 \\    cache", "local"],
-    ["linux", "10.20.30.40 via 192.168.1.1 dev eth0 src 192.168.1.5 uid 1000 \\    cache", "routed"],
-    ["linux", "10.20.30.40 dev docker0 src 10.20.0.1 uid 1000", "machine"],
-    ["linux", "local 10.20.30.40 dev lo table local src 10.20.30.40 uid 1000", "machine"],
-    ["linux", "unreachable 10.20.30.40 uid 1000", undefined],
-    ["linux", "garbage", undefined],
-    ["win32", "0.0.0.0\tEthernet 3\tCisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64\t10.20.1.9\r\n", "vpn"],
-    ["win32", "10.20.0.1\tEthernet 2\tPANGP Virtual Ethernet Adapter Secure\t10.20.1.9\r\n", "vpn"],
-    ["win32", "0.0.0.0\tWi-Fi\tIntel(R) Wi-Fi 6 AX201 160MHz\t10.20.30.5\r\n", "local"],
-    ["win32", "192.168.1.1\tWi-Fi\tIntel(R) Wi-Fi 6 AX201 160MHz\t192.168.1.5\r\n", "routed"],
-    ["win32", "0.0.0.0\tvEthernet (WSL)\tHyper-V Virtual Ethernet Adapter\t10.20.0.1\r\n", "machine"],
-    ["win32", "0.0.0.0\tLocal Area Connection* 2\tWAN Miniport (IKEv2)\t10.20.1.9\r\n", "vpn"],
-    ["win32", "0.0.0.0\tLocal Area Connection* 5\tWAN Miniport (PPPOE)\t100.70.1.2\r\n", undefined],
-    // As a Windows VM in the cloud reports its own network card.
-    ["win32", "0.0.0.0\tEthernet\tMicrosoft Hyper-V Network Adapter\t10.20.30.7\r\n", "local"],
-    ["win32", "10.0.0.1\tEthernet\tMicrosoft Hyper-V Network Adapter\t10.0.0.7\r\n", "routed"],
-    ["win32", "0.0.0.0\tvEthernet (nat)\tHyper-V Virtual Ethernet Adapter #2\t172.20.0.1\r\n", "machine"],
-    // A Hyper-V external switch carries the laptop's own Wi-Fi.
-    ["win32", "192.168.1.1\tvEthernet (External Switch)\tHyper-V Virtual Ethernet Adapter\t192.168.1.5\r\n", "routed"],
-    ["win32", "0.0.0.0\tWi-Fi\tIntel(R) Wi-Fi 6 AX201 160MHz\t10.20.30.40\r\n", "machine"],
-    ["win32", "\r\n", undefined],
-  ];
-  for (const [platform, out, expected] of cases) {
-    assert.equal(routeKind(out, "10.20.30.40", platform), expected, `${platform}: ${out}`);
-    assert.equal(await routeOf(out, platform), expected, `${platform}: ${out}`);
+test("a private or CGNAT host records its host and address kind, with no route and nothing run for it", async () => {
+  for (const [command, address] of [["curl -T f http://10.20.30.40/up", "private"], ["curl -T f http://100.64.1.2/up", "cgnat"]] as const) {
+    const calls: string[][] = [];
+    const found = await transfer(command, "/", { execFile: fakeSsh(calls), platform: "darwin" });
+    const [endpoint] = found?.endpoints ?? [];
+    assert.equal(endpoint?.address, address, command);
+    assert.ok(endpoint !== undefined && !("route" in endpoint), JSON.stringify(endpoint));
+    assert.deepEqual(calls, [], command);
   }
-});
-
-test("each platform runs its own lookup on the address only", () => {
-  assert.deepEqual(routeArgv("10.20.30.40", "darwin"), ["route", "-n", "get", "10.20.30.40"]);
-  assert.deepEqual(routeArgv("fd12:3456:789a::1", "darwin"), ["route", "-n", "get", "-inet6", "fd12:3456:789a::1"]);
-  assert.deepEqual(routeArgv("fd12:3456:789a::1", "linux"), ["ip", "-o", "route", "get", "fd12:3456:789a::1"]);
-  const windows = routeArgv("10.20.30.40", "win32");
-  assert.deepEqual(windows.slice(0, 4), ["powershell", "-NoProfile", "-NonInteractive", "-Command"]);
-  assert.ok(windows[4]?.includes("-RemoteIPAddress '10.20.30.40' "));
-  assert.ok(!windows[4]?.includes('"')); // nothing for Windows' command-line quoting to undo
-});
-
-test("only a private or CGNAT address that surely ran is routed, once per turn", async () => {
-  const out = macRoute("en0", "");
-  assert.equal(await routeOf(out, "darwin", "curl -T f https://vpn.acme.internal/up"), "local");
-  assert.equal(await routeOf(out, "darwin", "curl -T f https://cgnat.example/up"), "local");
-  for (const command of ["curl -T f https://example.com/up", "curl -T f https://split.example/up",
-    "curl -T f http://localhost:8080/up", "curl -T f https://metadata.example/up", "curl -T f https://nowhere.invalid/up",
-    "curl -x proxy.example:8080 -T f http://10.20.30.40/up", "scp -J jump.example f prod:/tmp"]) {
-    assert.equal(await routeOf(out, "darwin", command), undefined, command);
-  }
-  const calls: string[][] = [];
-  const found = await resolveTransfers([
-    { tool_name: "bash", tool_use_id: "a", tool_input: { command: "curl -T a http://10.20.30.40/a" } },
-    { tool_name: "bash", tool_use_id: "b", tool_input: { command: "scp b 10.20.30.40:/b" } },
-    { tool_name: "bash", tool_use_id: "c", ran: "maybe", tool_input: { command: "curl -T c http://10.9.9.9/c" } },
-  ], "/", options({ execFile: fakeRoute(out, calls), platform: "darwin", containerFiles: [] }));
-  assert.equal(found.get("a")?.endpoints[0]?.route, "local");
-  assert.equal(found.get("c")?.endpoints[0]?.route, undefined);
-  assert.deepEqual(calls.filter((c) => c[0] === "route"), [["route", "-n", "get", "10.20.30.40"]]);
-});
-
-test("nothing is routed on a server, in a container or in CI", async () => {
-  const out = macRoute("en0", "");
-  for (const name of ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CODESPACES", "GITPOD_WORKSPACE_ID", "CODER",
-    "CLOUD_SHELL", "REMOTE_CONTAINERS", "KUBERNETES_SERVICE_HOST", "CI", "CLAUDE_CODE_REMOTE", "WSL_DISTRO_NAME"]) {
-    const found = await transfer("curl -T f http://10.20.30.40/up", "/",
-      { execFile: fakeRoute(out), platform: "darwin", containerFiles: [], env: { [name]: "1" } });
-    assert.equal(found?.endpoints[0]?.route, undefined, name);
-  }
-  const marker = join(mkdtempSync(join(tmpdir(), "transfer-container-")), ".dockerenv");
-  writeFileSync(marker, "");
-  const calls: string[][] = [];
-  const found = await transfer("curl -T f http://10.20.30.40/up", "/",
-    { execFile: fakeRoute(out, calls), platform: "darwin", containerFiles: [marker] });
-  assert.equal(found?.endpoints[0]?.route, undefined);
-  assert.deepEqual(calls, []);
-});
-
-test("an IPv6 scope never reaches the lookup, and PowerShell starts from its system folder", async () => {
-  const calls: string[][] = [];
-  await transfer("curl -T f https://scoped.example/up", "/", {
-    execFile: fakeRoute("", calls), platform: "win32", containerFiles: [], env: { SystemRoot: "C:\\Windows" },
-    lookup: async (host) => (host === "scoped.example" ? ["fd12:3456:789a::1%x;calc"] : []),
-  });
-  const [run] = calls;
-  assert.equal(run?.[0], "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-  assert.ok(run?.at(-1)?.includes("-RemoteIPAddress 'fd12:3456:789a::1' "), JSON.stringify(run));
-  assert.ok(!run?.at(-1)?.includes("calc"));
-});
-
-test("route lookups leave the hosts their share of the turn", async () => {
-  const calls: string[][] = [];
-  let reads = 0;
-  // The turn starts at 0, and 6 of its 10 seconds are gone by the lookup.
-  const found = await transfer("curl -T f http://10.20.30.40/up", "/", {
-    execFile: fakeRoute(macRoute("en0", ""), calls), platform: "darwin", containerFiles: [], now: () => (reads++ === 0 ? 0 : 6_000),
-  });
-  assert.equal(found?.endpoints[0]?.route, undefined);
-  assert.deepEqual(calls, []);
-  // A shorter budget still routes within its first half.
-  const short = await transfer("curl -T f http://10.20.30.40/up", "/", {
-    execFile: fakeRoute(macRoute("en0", ""), calls), platform: "darwin", containerFiles: [], budgetMs: 3_000, now: () => 0,
-  });
-  assert.equal(short?.endpoints[0]?.route, "local");
 });
 
 test("PowerShell's own statements, script blocks and splats are read in its shape", async () => {
@@ -1290,7 +1167,7 @@ test("a name without a dot is recorded by the full name the resolver completed i
   ] as [string, ResolveOptions][]) {
     const seen: string[] = [];
     const found = await transfer("scp -o HostName=build-box f bb:/tmp; curl -T f http://build-box/up", "/", {
-      platform, containerFiles: [], lookup: shortLookup(seen), ...extra,
+      platform, lookup: shortLookup(seen), ...extra,
       execFile: extra.execFile ?? fakeSearch(undefined, undefined),
     });
     assert.deepEqual(found?.endpoints.map((e) => [e.host, e.resolved_host]), [["bb", "build-box.corp.acme.com"],
@@ -1299,12 +1176,23 @@ test("a name without a dot is recorded by the full name the resolver completed i
   }
 });
 
+test("on Windows the search list is read by PowerShell from its system folder, never from PATH", async () => {
+  const calls: string[][] = [];
+  await transfer("curl -T f http://build-box/up", "/", {
+    platform: "win32", env: { SystemRoot: "C:\\Windows" }, lookup: shortLookup(),
+    execFile: fakeSearch(undefined, "corp.acme.com\r\n", calls),
+  });
+  const shells = calls.filter((c) => /powershell/i.test(c[0] ?? ""));
+  assert.ok(shells.length > 0, JSON.stringify(calls));
+  assert.ok(shells.every((c) => c[0] === "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), JSON.stringify(shells));
+});
+
 test("a long search list is tried to its end", async () => {
   // glibc takes a search list of any length, so a name completed by its eighth suffix is still found.
   const resolvConf = join(mkdtempSync(join(tmpdir(), "resolv-")), "resolv.conf");
   writeFileSync(resolvConf, `search ${Array.from({ length: 7 }, (_, n) => `s${n}.example`).join(" ")} corp.acme.com\n`);
   const found = await transfer("scp f build-box:/tmp", "/", {
-    platform: "linux", containerFiles: [], lookup: shortLookup(), resolvConf, execFile: fakeSearch(undefined, undefined),
+    platform: "linux", lookup: shortLookup(), resolvConf, execFile: fakeSearch(undefined, undefined),
   });
   assert.deepEqual(found?.endpoints.map((e) => [e.host, e.resolved_host]), [["build-box", "build-box.corp.acme.com"]]);
 });
@@ -1322,14 +1210,14 @@ test("a suffix candidate is asked as an absolute name", async () => {
     return searched[name] as string[];
   };
   const found = await transfer("scp f build-box:/tmp", "/", {
-    platform: "darwin", containerFiles: [], lookup, execFile: fakeSearch(SCUTIL, undefined),
+    platform: "darwin", lookup, execFile: fakeSearch(SCUTIL, undefined),
   });
   assert.deepEqual(found?.endpoints.map((e) => [e.host, e.resolved_host]), [["build-box", "build-box.corp.acme.com"]]);
 });
 
 test("a dotted, local, pinned, unsure or unplaceable name stays as written", async () => {
   const seen: string[] = [];
-  const options: ResolveOptions = { platform: "darwin", containerFiles: [], lookup: shortLookup(seen), execFile: fakeSearch(SCUTIL, undefined) };
+  const options: ResolveOptions = { platform: "darwin", lookup: shortLookup(seen), execFile: fakeSearch(SCUTIL, undefined) };
   for (const [command, resolved] of [
     ["curl http://mymac:8080/x", "mymac"],
     ["curl --resolve build-box:443:10.20.30.41 https://build-box/x", "10.20.30.41"],
@@ -1358,7 +1246,7 @@ test("a failing or hanging completion stays within one DNS timeout", async () =>
     };
     const started = Date.now();
     const found = await transfer("curl -T f http://build-box/up", "/", {
-      platform: "darwin", containerFiles: [], lookup: slow, execFile: fakeSearch(SCUTIL, undefined),
+      platform: "darwin", lookup: slow, execFile: fakeSearch(SCUTIL, undefined),
     });
     assert.ok(Date.now() - started < 2_500, failure);
     assert.deepEqual(found?.endpoints, [{ direction: "out", host: "build-box", resolved_host: "build-box", address: "private" }]);
