@@ -4955,6 +4955,9 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
     """Per-call (project, branch, shell_dir) for a tool call, cached per repo root; (None, None, shell_dir) when nothing resolves."""
     try:
         candidates, shell_dir = _tool_use_path_candidates(tool_name, tool_input, shell_dir)
+        if shell_dir and tool_name in SHELL_TOOL_NAMES:
+            # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
+            candidates = [*candidates, shell_dir]
         for candidate in candidates:
             root = _find_git_root(candidate)
             if not root:
