@@ -1,10 +1,10 @@
-// Transfer resolution: where each shell transfer went, as host, address kind and route only, in parity with the Python
+// Transfer resolution: where each shell transfer went, as host and address kind only, in parity with the Python
 // hooks' transfer block. No `throw` escapes: a failed or slow lookup leaves the address `unresolved`, and every
 // lookup has a deadline within one turn budget, so the turn log is never held up long.
 
 import { lookup as dnsLookup } from "node:dns/promises";
 import {
-  closeSync, constants, existsSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync,
+  closeSync, constants, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync,
   writeFileSync,
 } from "node:fs";
 import { BlockList, isIP } from "node:net";
@@ -14,9 +14,6 @@ import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from "
 import { defaultExecFile, probeToolPath, type ExecFileLike } from "./accountIdentity.ts";
 
 export type AddressKind = "private" | "public" | "loopback" | "link_local" | "cgnat" | "unresolved";
-/** How this machine reaches a private address: through a tunnel, on its own network, through a gateway, or itself or a
- *  VM or container on it. */
-export type Route = "vpn" | "local" | "routed" | "machine";
 
 export interface TransferEndpoint {
   /** Absent when the tool doesn't say which way data moved, such as a bare `nc host port`. */
@@ -26,8 +23,6 @@ export interface TransferEndpoint {
   /** The host after ssh's own lookup of a nickname; the same as `host` otherwise. */
   resolved_host: string;
   address: AddressKind;
-  /** For a private or CGNAT address that surely ran, when the lookup could tell. */
-  route?: Route;
 }
 
 export interface Transfer {
@@ -37,7 +32,7 @@ export interface Transfer {
 
 /** Only these lookups are ever run; anything else is refused before it starts. DNS is a resolver call. */
 const ALLOWED_RUNS: readonly (readonly string[])[] = [
-  ["ssh", "-G"], ["route", "-n", "get"], ["ip", "-o", "route", "get"],
+  ["ssh", "-G"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"], ["scutil", "--dns"],
 ];
 const RUN_TIMEOUT_MS = 5_000;
@@ -306,32 +301,6 @@ const PS_ALIASES: Record<string, string> = {
   iv: "informationvariable", ov: "outvariable", ob: "outbuffer", pv: "pipelinevariable", cm: "custommethod",
   sv: "sessionvariable", rhv: "responseheadersvariable",
 };
-/** Interfaces, for macOS's route and Linux's ip: a tunnel is a VPN, a bridge to a VM or container stays on this
- *  machine, and a point-to-point link may be either a VPN or the internet uplink, so it gets no route. macOS's bridge0
- *  is a Thunderbolt link to another computer; its VM bridges start at bridge100. */
-const TUNNEL = /^(utun|ipsec|tun|wg|wireguard|tailscale|zt|cscotun|gpd|vti|nordlynx)/;
-const VM_BRIDGE = /^(bridge1\d\d|vmenet|vmnet|vboxnet|docker|br-|veth|virbr|lxcbr|lxdbr|cni|podman|incusbr)/;
-const POINT_TO_POINT = /^(ppp|tap)/;
-/** The same for a Windows adapter's alias and description. A guest VM's own network card is a Hyper-V adapter too, so
- *  only adapters that stay on this machine count as one. */
-const WINDOWS_TUNNEL = new RegExp(
-  "vpn|wintun|wireguard|tailscale|zerotier|anyconnect|globalprotect|pangp|fortinet|forticlient|juniper|" +
-  "pulse secure|ivanti|zscaler|netskope|openvpn|tap-windows|wan miniport \\((ikev2|l2tp|sstp|pptp)\\)|" +
-  "cloudflare warp|nordlynx|check point|sonicwall", "i");
-const WINDOWS_VM = /vethernet \((wsl|default switch|nat|internal)|host-only|vmnet|docker/i;
-const WINDOWS_POINT_TO_POINT = /wan miniport|teredo|isatap|ip-https/i;
-/** The route to one address, its next hop, interface alias and description, and the source address, tab-separated. */
-const WINDOWS_ROUTE = (address: string): string =>
-  `$s = @(Find-NetRoute -RemoteIPAddress '${address}' -ErrorAction Stop); $r = $s[-1]; ` +
-  "$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -IncludeHidden -ErrorAction SilentlyContinue; " +
-  "($r.NextHop, $r.InterfaceAlias, $a.InterfaceDescription, $s[0].IPAddress) -join [char]9";
-/** Set where the agent runs on a server, in a container, WSL, a cloud workspace or CI: a route there describes that
- *  machine's network, not the person's. */
-const REMOTE_ENV: readonly string[] = [
-  "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CODESPACES", "GITPOD_WORKSPACE_ID", "CODER", "CLOUD_SHELL",
-  "REMOTE_CONTAINERS", "KUBERNETES_SERVICE_HOST", "CI", "CLAUDE_CODE_REMOTE", "WSL_DISTRO_NAME",
-];
-const CONTAINER_FILES: readonly string[] = ["/.dockerenv", "/run/.containerenv"];
 
 /** Address kinds, checked in order; any other address is public. */
 const ADDRESS_KINDS: readonly [AddressKind, readonly string[]][] = [
@@ -354,8 +323,6 @@ export interface ResolveOptions {
   home?: string;
   /** `process.platform` by default, for a test. */
   platform?: string;
-  /** The files whose presence means a container, for a test. */
-  containerFiles?: readonly string[];
   /** Where Linux keeps its resolver's search suffixes, for a test. */
   resolvConf?: string;
 }
@@ -370,9 +337,7 @@ interface State {
   home: string;
   sshHosts: Map<string, [string, boolean]>;
   addresses: Map<string, readonly string[]>;
-  routes: Map<string, Route | undefined>;
   platform: string;
-  containerFiles: readonly string[];
   /** Every call's input in the turn, and the command being read, to tell whether any names an ssh config. */
   turnText: string;
   callText: string;
@@ -4318,67 +4283,9 @@ function sameAddress(a: string, b: string): boolean {
   return left !== undefined && left === canonical(b);
 }
 
-export function routeArgv(address: string, platform: string): string[] {
-  if (platform === "win32") return ["powershell", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ROUTE(address)];
-  if (platform === "darwin") return ["route", "-n", "get", ...(isIP(address) === 6 ? ["-inet6"] : []), address];
-  return ["ip", "-o", "route", "get", address];
-}
-
-/** The route read from the lookup's output on platform; undefined when it can't be read. */
-export function routeKind(out: string, address: string, platform: string): Route | undefined {
-  let iface: string;
-  let own: boolean;
-  let gateway: boolean;
-  if (platform === "win32") {
-    const parts = out.trim().split("\t");
-    if (parts.length !== 4 || parts[0] === "") return undefined;
-    const [hop = "", alias = "", description = "", source = ""] = parts;
-    const names = `${alias} ${description}`;
-    if (sameAddress(source, address) || WINDOWS_VM.test(names)) return "machine";
-    if (WINDOWS_TUNNEL.test(names)) return "vpn";
-    if (WINDOWS_POINT_TO_POINT.test(names)) return undefined;
-    return hop === "0.0.0.0" || hop === "::" ? "local" : "routed";
-  }
-  if (platform === "darwin") {
-    const fields = new Map(out.split(/\r?\n/).map((line) => {
-      const at = line.indexOf(":");
-      return at < 0 ? [line.trim(), ""] : [line.slice(0, at).trim(), line.slice(at + 1).trim()];
-    }));
-    const flags = (fields.get("flags") ?? "").replace(/^<|>$/g, "").split(",");
-    [iface, own, gateway] = [fields.get("interface") ?? "", flags.includes("LOCAL"), flags.includes("GATEWAY")];
-  } else {
-    const words = out.split(/\s+/).filter((w) => w !== "");
-    if (words.length === 0 || ["unreachable", "blackhole", "prohibit", "throw"].includes(words[0] as string)) return undefined;
-    const dev = words.slice(0, -1).indexOf("dev");
-    [iface, own, gateway] = [dev < 0 ? "" : (words[dev + 1] as string), words[0] === "local", words.includes("via")];
-  }
-  if (iface === "") return undefined;
-  if (own || VM_BRIDGE.test(iface)) return "machine";
-  if (TUNNEL.test(iface)) return "vpn";
-  if (POINT_TO_POINT.test(iface)) return undefined;
-  return gateway ? "routed" : "local";
-}
-
-/** How this machine reaches the first of a private host's addresses, looked up once per turn; undefined when unknown
- *  or when the agent runs on a server, in a container or in CI. */
-async function route(found: readonly string[], state: State): Promise<Route | undefined> {
-  if (found.length === 0 || REMOTE_ENV.some((name) => state.env[name]) || state.containerFiles.some((f) => existsSync(f))) {
-    return undefined;
-  }
-  // Without its IPv6 scope, which may hold any text and would otherwise reach PowerShell's script.
-  const address = ipv4Mapped((found[0] as string).split("%")[0] as string);
-  if (isIP(address) === 0) return undefined;
-  if (!state.routes.has(address)) {
-    // Route lookups use at most half the turn's budget, leaving the rest to the hosts' own lookups.
-    const out = await run(routeArgv(address, state.platform), state, state.budgetMs / 2);
-    state.routes.set(address, out === undefined ? undefined : routeKind(out, address, state.platform));
-  }
-  return state.routes.get(address);
-}
-
-/** One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial), its
- *  address kind and, for a private one, how this machine routes to it. Without lookup only a literal dialled address is
- *  classified and none is routed; an ssh, proxy or jump host's target never is. */
+/** One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial) and
+ *  its address kind. Without lookup only a literal dialled address is classified; an ssh, proxy or jump host's
+ *  target never is. */
 async function endpoint(raw: Raw, cwd: string | undefined, state: State, sure = true): Promise<TransferEndpoint | undefined> {
   const [direction, rawDestination, sshOptions, dial, proxied] = raw;
   let lookup = sure && proxied !== true;
@@ -4407,8 +4314,7 @@ async function endpoint(raw: Raw, cwd: string | undefined, state: State, sure = 
   if (lookup && found.length > 0 && !(dial !== undefined && dial[1].length > 0) && kind !== "loopback") {
     resolved = await completed(resolved, found, state);
   }
-  const via = lookup && (kind === "private" || kind === "cgnat") ? await route(found, state) : undefined;
-  const out: TransferEndpoint = { host, resolved_host: resolved, address: kind, ...(via === undefined ? {} : { route: via }) };
+  const out: TransferEndpoint = { host, resolved_host: resolved, address: kind };
   return direction === "out" || direction === "in" ? { direction, ...out } : out;
 }
 
@@ -4489,9 +4395,7 @@ export async function resolveTransfers(
       home: opts.home ?? accountHome(),
       sshHosts: new Map(),
       addresses: new Map(),
-      routes: new Map(),
       platform: opts.platform ?? process.platform,
-      containerFiles: opts.containerFiles ?? CONTAINER_FILES,
       // Every call's input, so a turn that names an ssh config makes no ssh lookups.
       turnText: calls.map((call) => {
         try {

@@ -100,9 +100,7 @@ test("the turn log names the shell on shell calls only", () => {
       { cwd: "/tmp/project", completedAtMs: 2 },
     );
     const uses = body.messages.flatMap((m) => m.tool_use ?? []);
-    assert.deepEqual(
-      uses.map((u) => [u.tool_name, u.shell, u.shell_source]),
-      [["bash", "bash", "tool"], ["read", undefined, undefined]],
-    );
+    // The shell rides on the pre-tool check only; the turn log's copy was never read.
+    assert.deepEqual(uses.map((u) => [u.tool_name, "shell" in u, "shell_source" in u]), [["bash", false, false], ["read", false, false]]);
   });
 });
