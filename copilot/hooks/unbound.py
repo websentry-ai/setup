@@ -156,6 +156,8 @@ AUDIT_LOG_TOTAL_LIMIT = 100
 # Cleanup keeps the newest Stop of this many other sessions: it is the only row naming a
 # session's transcript and the floor of its next usage window.
 KEPT_SESSION_STOPS = 20
+# Cleanup keeps the consolidated forwarded marker of this many sessions.
+KEPT_SESSION_MARKERS = 20
 # Sentinel hook_event_name for the agent-audit.log rows that record which toolCallIds
 # were already forwarded, so a later Stop sends only new tool calls. Not a real Copilot
 # event: every existing reader filters by its own event name and skips it, and
@@ -1425,7 +1427,7 @@ def cleanup_old_logs():
     kept.update(sorted(set(newest_stop.values()) - kept)[-KEPT_SESSION_STOPS:])
     # Always keep the watermark markers (one small consolidated row per session; the
     # active session's is always the newest), bounded to the most recent sessions.
-    save_logs([entries[index] for index in sorted(kept)] + markers[-20:])
+    save_logs([entries[index] for index in sorted(kept)] + markers[-KEPT_SESSION_MARKERS:])
 
 
 def get_forwarded_state(session_id):
@@ -1602,6 +1604,24 @@ def build_turn_request_id(session_id, turn_id):
     id and must accept this keying before a device running it reports a turn."""
     return str(uuid.uuid5(
         uuid.NAMESPACE_OID, 'turn:copilot:%s:%s' % (session_id, turn_id)))
+
+
+def _forwarded_marker_may_be_evicted(session_key, transcript_path):
+    """True when this session has no marker, the marker cap is full and every kept marker is
+    newer than the transcript's last write: a send of that transcript would have been evicted."""
+    try:
+        if get_session_marker(session_key):
+            return False
+        stamps = [log.get('timestamp') for log in load_existing_logs()
+                  if log.get('event', {}).get('hook_event_name') == FORWARDED_TOOLS_EVENT]
+        if len(stamps) < KEPT_SESSION_MARKERS:
+            return False
+        oldest = min(datetime.fromisoformat(str(stamp).replace('Z', '+00:00')).timestamp()
+                     for stamp in stamps)
+        return oldest > os.path.getmtime(transcript_path)
+    except Exception as exc:
+        log_error(f"copilot forwarded marker check failed: {exc}", 'transcript')
+        return False
 
 
 def get_session_marker(session_key):
@@ -14120,6 +14140,12 @@ def main():
                     _emit("{}")
                     return
                 event = dict(event, transcript_path=recovered)
+            if (event_name == 'SessionEnd'
+                    and _forwarded_marker_may_be_evicted(stop_session_key(event), event.get('transcript_path'))):
+                # Its last turn may already be reported; a re-send would add a second row.
+                cleanup_old_logs()
+                _emit("{}")
+                return
             # Watermark key mirrors the exchange's session fallback, so get/record stay
             # consistent even when the Stop payload omits session_id.
             wm_key = stop_session_key(event)

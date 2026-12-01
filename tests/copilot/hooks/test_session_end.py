@@ -327,3 +327,21 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         rows = [log for log in unbound.load_existing_logs()
                 if log["event"].get("hook_event_name") != unbound.FORWARDED_TOOLS_EVENT]
         self.assertLessEqual(len(rows), unbound.AUDIT_LOG_TOTAL_LIMIT + unbound.KEPT_SESSION_STOPS)
+
+    def test_a_turn_whose_marker_was_evicted_is_not_sent_again(self):
+        a_path = self.cli_transcript(SESSION, [("first", "first reply")])
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        for index in range(unbound.KEPT_SESSION_MARKERS + 2):
+            self._busy_other_session(session="o%d" % index, stops=1)
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.assertEqual(self.sent_replies().count("first reply"), 1)
+
+    def test_a_turn_written_after_other_sessions_sent_is_still_sent(self):
+        for index in range(unbound.KEPT_SESSION_MARKERS + 2):
+            self._busy_other_session(session="o%d" % index, stops=1)
+        a_path = self.cli_transcript(SESSION, [("first", "first reply")])
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.assertEqual(self.sent_replies().count("first reply"), 1)
+
