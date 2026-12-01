@@ -301,8 +301,9 @@ def test_an_admin_removal_with_the_mdm_key_is_one_event_with_that_key(device):
     m, curl, _ = device("claude-code")
     m.record_removal("claude-code", MDM, mdm_key="mdm-admin-key")
     events = curl.removed()
+    # The default backend, not alice's base_url: a home's config never steers the admin key.
     assert [(e["url"], e["headers"]["X-API-KEY"]) for e in events] == [
-        ("https://backend.test/api/v1/setup/removed/", "mdm-admin-key")], "the device keys are not needed"
+        ("https://backend.getunbound.ai/api/v1/setup/removed/", "mdm-admin-key")], "the device keys are not needed"
     assert events[0]["body"]["initiated_by"] == "mdm"
     assert not any("mdm-admin-key" in a for a in events[0]["argv"]), "the key never goes on curl's argv"
 
@@ -328,17 +329,59 @@ def test_the_mdm_key_never_vouches_for_a_user_removal(device, monkeypatch):
     assert [e["headers"]["X-API-KEY"] for e in curl.removed()] == ["key-shared", "key-carol"]
 
 
+@pytest.mark.parametrize("planted", ["https://evil.test", "http://127.0.0.1:9999", "http://localhost:9999"])
+def test_a_home_s_base_url_never_receives_the_mdm_key(device, tmp_path, monkeypatch, planted):
+    """A user owns their config.json: a base_url there must not pull the org's admin key to their listener."""
+    m, curl, _ = device("claude-code")
+    (tmp_path / "alice" / ".unbound" / "config.json").write_text(json.dumps({"api_key": "x", "base_url": planted}))
+    monkeypatch.setenv("UNBOUND_BACKEND_URL", planted)  # nor a variable a user's environment could carry
+    m.record_removal("claude-code", MDM, mdm_key="mdm-admin-key")
+    assert [(e["url"], e["headers"]["X-API-KEY"]) for e in curl.removed()] == [
+        ("https://backend.getunbound.ai/api/v1/setup/removed/", "mdm-admin-key")]
+
+
+def test_the_mdm_key_goes_to_the_backend_the_wrapper_named(device):
+    m, curl, _ = device("codex")
+    m.record_removal("codex", MDM, mdm_key="mdm-admin-key", mdm_backend="https://tenant.example")
+    assert [(e["url"], e["headers"]["X-API-KEY"]) for e in curl.removed()] == [
+        ("https://tenant.example/api/v1/setup/removed/", "mdm-admin-key")]
+
+
+@pytest.mark.parametrize("backend", ["http://tenant.example", "http://localhost:8080", "http://127.0.0.1:8080"])
+def test_the_mdm_key_is_never_sent_over_http(device, backend):
+    """A local listener is exactly the attack, so not even localhost gets the admin key in the clear."""
+    m, curl, _ = device("cursor")
+    m.record_removal("cursor", MDM, mdm_key="mdm-admin-key", mdm_backend=backend)
+    assert [e["headers"]["X-API-KEY"] for e in curl.removed()] == ["key-shared", "key-carol"], \
+        "refused, so the device keys report it instead"
+
+
+def test_each_device_key_still_goes_to_its_own_home_s_url(device, tmp_path):
+    """A user's key only ever reaches the URL that same user wrote, so the device-key posts may keep it."""
+    m, curl, _ = device("copilot")
+    (tmp_path / "carol" / ".unbound" / "config.json").write_text(json.dumps(
+        {"api_key": "key-carol", "base_url": "https://carol.example"}))
+    curl.status = 403
+    m.record_removal("copilot", MDM, mdm_key="mdm-admin-key")
+    assert [(e["url"], e["headers"]["X-API-KEY"]) for e in curl.removed()] == [
+        ("https://backend.getunbound.ai/api/v1/setup/removed/", "mdm-admin-key"),
+        ("https://backend.test/api/v1/setup/removed/", "key-shared"),
+        ("https://carol.example/api/v1/setup/removed/", "key-carol")]
+
+
 @pytest.mark.parametrize("tool", TOOLS)
 def test_each_main_takes_the_mdm_key_out_of_its_env_before_clearing(monkeypatch, tool):
     """main() reads UNBOUND_MDM_KEY once and drops it, so no child it starts (curl, a user's fork) inherits it."""
     m = load_module(MODULES[tool])
     seen = {}
     monkeypatch.setenv("UNBOUND_MDM_KEY", "mdm-admin-key")
+    monkeypatch.setenv("UNBOUND_MDM_BACKEND_URL", "tenant.example/")
     monkeypatch.setattr(m.sys, "argv", ["setup.py", "--clear", "--initiated-by", "mdm"])
-    monkeypatch.setattr(m, "clear_setup", lambda argv=None, mdm_key=None: seen.update(
-        key=mdm_key, env=os.environ.get("UNBOUND_MDM_KEY")) or True)
+    monkeypatch.setattr(m, "clear_setup", lambda argv=None, mdm_key=None, mdm_backend=None: seen.update(
+        key=mdm_key, backend=mdm_backend, env=[os.environ.get(v) for v in ("UNBOUND_MDM_KEY",
+                                                                           "UNBOUND_MDM_BACKEND_URL")]) or True)
     assert m.main() is True
-    assert seen == {"key": "mdm-admin-key", "env": None}
+    assert seen == {"key": "mdm-admin-key", "backend": "https://tenant.example", "env": [None, None]}
 
 
 # --- The receipt -------------------------------------------------------------------------------------
@@ -439,11 +482,12 @@ def _plant(removals, tool_type, **extra):
 @pytest.fixture
 def setup_run(tmp_path, monkeypatch):
     """A tool's real main() with root and network stubbed (test_mdm_setup_status's Run), a sandboxed
-    receipt folder, and notify_setup_complete answering `answer`."""
+    receipt folder, curl faked at subprocess.run, and notify_setup_complete answering `answer`."""
     def make(tool, answer):
         r = Run(tool, tmp_path, monkeypatch)
         r.removals = tmp_path / "removals"
         monkeypatch.setattr(r.m, "REMOVALS_DIR", str(r.removals))
+        r.curl = Curl(monkeypatch, r.m)  # an admin receipt's re-post never leaves the machine
         monkeypatch.setattr(r.m, "notify_setup_complete", lambda key, tool_type, **k: r.reports.append(
             dict(k, api_key=key, tool_type=tool_type)) or answer)
         return r
@@ -688,6 +732,45 @@ def test_the_next_setup_re_posts_an_admin_receipt_with_the_mdm_key_first(setup_r
 
 
 @pytest.mark.parametrize("tool", SETUP_TOOLS)
+def test_an_admin_receipt_the_mdm_key_could_not_re_post_waits_for_the_next_run(setup_run, monkeypatch, tool):
+    """setup/complete carries a device key, which reads as a user removal: it must not consume an admin receipt."""
+    r = setup_run(tool, True)
+    path, receipt = _plant(r.removals, TOOL_TYPES[tool])
+    curl = Curl(monkeypatch, r.m)
+    curl.status = 503
+    assert r() is True
+    assert [e["headers"]["X-API-KEY"] for e in curl.removed()] == ["admin-key"]
+    assert "removal" not in r.report
+    assert json.loads(path.read_text()) == receipt
+    _only(r.removals, TOOL_TYPES[tool])
+
+
+@pytest.mark.parametrize("folder", ["a junction", "user-owned", "a junctioned parent"])
+def test_on_windows_a_receipt_folder_an_admin_does_not_hold_is_left_alone(setup_run, monkeypatch, folder):
+    """SYSTEM renames and deletes in this folder: one a standard user made or linked is never touched."""
+    import time
+    r = setup_run("cursor", True)
+    path, receipt = _plant(r.removals, "cursor")
+    stale = r.removals / f"cursor.json.sending-{int(time.time()) - 2 * 86400}-1-a"
+    stale.write_text("{}")
+    curl = Curl(monkeypatch, r.m)
+    user = "S-1-5-21-1-2-3-1001"
+    owners = {str(r.removals): user} if folder == "user-owned" else {}
+    curl.others["powershell"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=next(
+        (sid for p, sid in owners.items() if f"'{p}'" in cmd[-1]), "S-1-5-18") + "\n", stderr="")
+    monkeypatch.setattr(r.m, "_removal_is_windows", lambda: True)
+    if folder == "a junction":
+        _reparse_points(monkeypatch, r.removals)
+    elif folder == "a junctioned parent":
+        _reparse_points(monkeypatch, r.removals.parent)
+    assert r() is True
+    assert "removal" not in r.report
+    assert curl.removed() == [], "no re-post with the admin key"
+    assert json.loads(path.read_text()) == receipt, "not renamed"
+    assert stale.exists(), "the stale-claim cleanup did not run either"
+
+
+@pytest.mark.parametrize("tool", SETUP_TOOLS)
 def test_a_user_receipt_is_not_re_posted(setup_run, monkeypatch, tool):
     r = setup_run(tool, True)
     _, receipt = _plant(r.removals, TOOL_TYPES[tool], initiated_by="user")
@@ -732,6 +815,7 @@ SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", 
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
           "read_removal_receipt", "report_with_removal_receipt", "_drop_stale_claims", "_claim_receipt",
           "_return_claim", "take_mdm_key", "_removal_url", "_removal_home_keys", "_post_removal",
+          "_post_mdm_removal", "_windows_removals_dir_trusted",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
           "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV", "REMOVAL_USER_SECONDS",
           "REMOVAL_CLAIM_MAX_AGE_SECONDS")

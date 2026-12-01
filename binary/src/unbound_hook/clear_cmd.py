@@ -50,15 +50,15 @@ def _set_removal_env() -> None:
 
 
 def run(argv) -> int:
-    # The MDM admin key a wrapper handed over, out of env before anything forks or runs.
-    mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None) or None
+    m0 = load_mdm_setup_module("claude-code")
+    # The MDM admin key and its backend a wrapper handed over, out of env before anything forks or runs.
+    mdm_key, mdm_backend = m0.take_mdm_key()
     bad = _bad_argument(argv)
     if bad is not None:
         print(f"Unknown argument: {bad}", file=sys.stderr)
         print(USAGE, file=sys.stderr)
         return 2
 
-    m0 = load_mdm_setup_module("claude-code")
     if not m0.check_admin_privileges():
         print("unbound-hook clear requires administrator/root privileges. Re-run with sudo.",
               file=sys.stderr)
@@ -71,7 +71,7 @@ def run(argv) -> int:
         try:
             m = load_mdm_setup_module(tool)
             m.DEBUG = True
-            m.clear_setup(argv=argv, mdm_key=mdm_key)
+            m.clear_setup(argv=argv, mdm_key=mdm_key, mdm_backend=mdm_backend)
         except SystemExit:
             failures.append(tool)
         except Exception as e:

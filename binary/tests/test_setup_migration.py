@@ -2093,19 +2093,23 @@ def test_clear_takes_the_mdm_key_out_of_env_before_anything_runs(env, monkeypatc
     assert setup_cmd.run(["--api-key", "admin-key"]) == 0
     _as_mdm(monkeypatch)
     monkeypatch.setenv("UNBOUND_MDM_KEY", "mdm-admin-key")
+    monkeypatch.setenv("UNBOUND_MDM_BACKEND_URL", "https://tenant.example/")
+    handed = ("UNBOUND_MDM_KEY", "UNBOUND_MDM_BACKEND_URL")
     leaks = []
     real_run = subprocess.run
-    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: (leaks.append(("subprocess", cmd[:1])) if (
-        "UNBOUND_MDM_KEY" in (k.get("env") or os.environ)) else None) or real_run(cmd, *a, **k))
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: (leaks.append(("subprocess", cmd[:1])) if any(
+        v in (k.get("env") or os.environ) for v in handed) else None) or real_run(cmd, *a, **k))
     for m in env["modules"].values():
         real_as_user = m._run_as_user
         monkeypatch.setattr(m, "_run_as_user", lambda u, fn, *a, _f=real_as_user, **k: (
-            leaks.append(("as user", fn.__name__)) if "UNBOUND_MDM_KEY" in os.environ else None) or _f(u, fn, *a, **k))
+            leaks.append(("as user", fn.__name__)) if any(v in os.environ for v in handed) else None)
+            or _f(u, fn, *a, **k))
     assert clear_cmd.run(["--initiated-by", "mdm"]) == 0
     assert leaks == []
     events = env["removal_events"]
-    assert [(tool, key) for tool, _, _, key in events] == [(t, "mdm-admin-key") for t in env["modules"]], \
-        "each tool's module got the key, and one event each with it"
+    assert [(tool, url, key) for tool, url, _, key in events] == [
+        (t, "https://tenant.example/api/v1/setup/removed/", "mdm-admin-key") for t in env["modules"]], \
+        "each tool's module got the key and the admin's backend, and one event each with them"
 
 
 def test_binary_setup_re_posts_an_admin_receipt_with_the_mdm_key_first(env, monkeypatch):

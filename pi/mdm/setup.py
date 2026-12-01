@@ -1607,9 +1607,12 @@ def _removal_post(url: str, body: dict, api_key: str) -> int:
                 pass
 
 
-def take_mdm_key() -> Optional[str]:
-    """The MDM admin key a wrapper handed this clear in env, taken out of env before anything forks or runs."""
-    return os.environ.pop("UNBOUND_MDM_KEY", None) or None
+def take_mdm_key() -> Tuple[Optional[str], Optional[str]]:
+    """(the MDM admin key, its backend) a wrapper handed this run in env, taken out of env before anything forks
+    or runs. Only the admin sets these; a home's config.json is its user's, so the key never goes where it says."""
+    key = os.environ.pop("UNBOUND_MDM_KEY", None) or None
+    backend = os.environ.pop("UNBOUND_MDM_BACKEND_URL", None) or None
+    return key, normalize_url(backend) if backend else None
 
 
 def _removal_url(base_url: Optional[str]) -> str:
@@ -1638,7 +1641,17 @@ def _post_removal(url: str, context: dict, key: str, who: str) -> int:
     return code
 
 
-def send_removal_events(context: dict, mdm_key: Optional[str] = None) -> int:
+def _post_mdm_removal(body: dict, mdm_key: str, backend: Optional[str], who: str) -> int:
+    """The admin key goes only to the admin's own backend, and only over https: a local listener is the attack.
+    -1 when it is refused, which callers treat as an answer that is not a 2xx."""
+    url = (backend or REMOVAL_DEFAULT_BACKEND).rstrip("/") + "/api/v1/setup/removed/"
+    if not url.lower().startswith("https://"):
+        print(f"[removal] {body.get('tool_type')} uninstall event {who} refused: {url} is not https")
+        return -1
+    return _post_removal(url, body, mdm_key, who)
+
+
+def send_removal_events(context: dict, mdm_key: Optional[str] = None, mdm_backend: Optional[str] = None) -> int:
     """POST the removal. When the MDM itself removed it and handed over its admin key, once with that key, the
     only one the backend takes as an admin removal. Otherwise, or when that is refused, once per distinct device
     key the homes hold. Returns how many went out. Once one gets no answer the backend is taken as down for
@@ -1649,8 +1662,7 @@ def send_removal_events(context: dict, mdm_key: Optional[str] = None) -> int:
     homes = _removal_home_keys()
     sent = 0
     if mdm_key and context["initiated_by"] == "mdm":
-        base_url = next((b for _, _, b in homes if b), None)
-        code = _post_removal(_removal_url(base_url), context, mdm_key, "with the MDM key")
+        code = _post_mdm_removal(context, mdm_key, mdm_backend, "with the MDM key")
         sent += 1
         if not code or 200 <= code < 300:
             return sent
@@ -1716,16 +1728,16 @@ def write_removal_receipt(context: dict) -> Path:
     return path
 
 
-def record_removal(tool_type: str, argv, mdm_key: Optional[str] = None) -> None:
+def record_removal(tool_type: str, argv, mdm_key: Optional[str] = None, mdm_backend: Optional[str] = None) -> None:
     """Before a clear deletes anything: the uninstall event, then the receipt. Never raises, never fails the clear.
-    mdm_key is the MDM admin key the wrapper handed over, if any."""
+    mdm_key and mdm_backend are the MDM admin key and its backend the wrapper handed over, if any."""
     try:
         context = removal_context(tool_type, argv)
     except Exception as e:
         print(f"[removal] {tool_type}: not recorded: {e}")
         return
     try:
-        send_removal_events(context, mdm_key)
+        send_removal_events(context, mdm_key, mdm_backend)
     except Exception as e:
         print(f"[removal] {tool_type}: uninstall event not sent: {e}")
     try:
@@ -1779,10 +1791,29 @@ def _drop_stale_claims(directory: Path, tool_type: str) -> None:
                 pass
 
 
+def _windows_removals_dir_trusted(directory: Path) -> bool:
+    """SYSTEM renames and deletes in this folder, so on Windows it must not be a link, nor sit under one, and
+    only SYSTEM or Administrators may own it and its parent: a standard user can make folders in ProgramData."""
+    if not os.path.isdir(directory):
+        return False
+    try:
+        _refuse_windows_links(directory)
+    except OSError as e:
+        print(f"[removal] receipts not read: {e}")
+        return False
+    for path in (directory, directory.parent):
+        if _windows_owner_sid(path) not in REMOVAL_WINDOWS_OWNERS:
+            print(f"[removal] receipts not read: {path} is not owned by SYSTEM or Administrators")
+            return False
+    return True
+
+
 def _claim_receipt(tool_type: str) -> Optional[Path]:
     """Rename <tool_type>.json to a name only this run uses, before reading it. A clear during the report then
     writes a fresh <tool_type>.json, which nothing here touches. None when there is no receipt."""
     directory = _removals_dir()
+    if _removal_is_windows() and not _windows_removals_dir_trusted(directory):
+        return None
     _drop_stale_claims(directory, tool_type)
     claim = directory / f"{tool_type}.json.sending-{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex}"
     try:
@@ -1852,8 +1883,12 @@ def report_with_removal_receipt(tool_type: str, notify, mdm_key: Optional[str] =
         print(f"[removal] {tool_type}: receipt not read: {e}")
         found = None
     if found and mdm_key and found[1].get("initiated_by") == "mdm":
-        url = (backend_url or REMOVAL_DEFAULT_BACKEND).rstrip("/") + "/api/v1/setup/removed/"
-        _post_removal(url, found[1], mdm_key, "sent again with the MDM key")
+        code = _post_mdm_removal(found[1], mdm_key, backend_url, "sent again with the MDM key")
+        if not code or not 200 <= code < 300:
+            # setup/complete's device key would read it as a user removal: keep it for a run that gets through.
+            print(f"[removal] the {tool_type} admin receipt waits for the next run")
+            _return_claim(found[0], tool_type)
+            found = None
     result = None
     try:
         result = notify(**({"removal": found[1]} if found else {}))
@@ -1941,7 +1976,7 @@ def _clear_in_home(extdir: Path) -> List[str]:
     return [_clear_path(extdir / name, name) for name in INSTALLED_NAMES]
 
 
-def clear_setup(argv=None, mdm_key=None) -> bool:
+def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
     """Undo this installer across every home: our two files, and our export line.
 
     Never touches ~/.unbound/config.json -- its api_key is shared with five other tools, so
@@ -1958,7 +1993,8 @@ def clear_setup(argv=None, mdm_key=None) -> bool:
         return False
 
     # Before anything is deleted: who removed it, for the backend and the next setup run.
-    record_removal("pi", sys.argv if argv is None else argv, mdm_key=mdm_key)
+    record_removal("pi", sys.argv if argv is None else argv, mdm_key=mdm_key,
+                   mdm_backend=mdm_backend)
 
     user_homes = get_all_user_homes()
     if platform.system().lower() == "windows" and not user_homes:
@@ -2043,7 +2079,7 @@ def _print_summary(rows) -> None:
 
 def main() -> bool:
     _stdout_never_raises()
-    mdm_key = take_mdm_key()  # before anything forks or runs: no child may inherit it
+    mdm_key, mdm_backend = take_mdm_key()  # before anything forks or runs: no child may inherit them
     global DEBUG
 
     args = parse_args(sys.argv)
@@ -2053,7 +2089,7 @@ def main() -> bool:
 
     # --clear is answered first: it needs no admin key, only each home's device key for the uninstall event.
     if args["clear"]:
-        return clear_setup(mdm_key=mdm_key)
+        return clear_setup(mdm_key=mdm_key, mdm_backend=mdm_backend)
 
     print("=" * 60)
     print("Pi Coding Agent Extension - MDM Setup")
