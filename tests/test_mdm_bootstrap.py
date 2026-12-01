@@ -98,7 +98,9 @@ def _run(form, source, args, tmp_path, **kwargs):
         script = tmp_path / "bootstrap.py"
         script.write_text(source, encoding="utf-8")
         cmd, stdin = [sys.executable, str(script)] + args, None
-    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=60, **kwargs)
+    # The local test server must not go through a developer's proxy.
+    env = dict(kwargs.pop("env", os.environ), no_proxy="127.0.0.1,localhost", NO_PROXY="127.0.0.1,localhost")
+    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=60, env=env, **kwargs)
 
 
 FAKE_INSTALLER = """\

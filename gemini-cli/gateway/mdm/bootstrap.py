@@ -40,7 +40,8 @@ def fetch(url, path):
     """Downloads `url` to `path`, raising on a network error, a non-2xx status or an empty body."""
     # -q first: this runs as root, so it must not pick up options such as `insecure` from a curlrc.
     # -o, not stdout: curl can truncate a file between retries but not a pipe.
-    cmd = ["curl", "-q", "-fsSL", "--proto-redir", "=https", "--retry", "2", "--max-time", "60",
+    cmd = ["curl", "-q", "-fsSL", "--proto-redir", "=https",
+           "--retry", "2", "--retry-max-time", "120", "--max-time", "60",
            "-H", "User-Agent: unbound-mdm-bootstrap/1.0", "-o", path, "--", url]
     try:
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=200)
