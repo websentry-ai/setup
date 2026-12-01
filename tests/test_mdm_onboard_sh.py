@@ -86,6 +86,19 @@ HOOK_STUB = (
 )
 
 
+# A runtime released before clear took --initiated-by: it refuses any clear argument but --debug.
+OLD_CLEAR_HOOK_STUB = (
+    '#!/bin/bash\n'
+    'printf \'%s\\0\' "$@" >> "$SANDBOX/hook-argv.log"\n'
+    'printf \'\\n\' >> "$SANDBOX/hook-argv.log"\n'
+    'if [[ "$1" == clear ]]; then\n'
+    '  for a in "${@:2}"; do [[ "$a" == --debug ]] || { echo "Unknown argument: $a" >&2; exit 2; }; done\n'
+    '  echo "old clear ran" > "$SANDBOX/old-clear-ran"\n'
+    'fi\n'
+    'exit 0\n'
+)
+
+
 def _write_exec(path: Path, body: str):
     path.write_text(body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -116,7 +129,7 @@ def _render(prefix: Path, download_root: Path) -> str:
 
 
 class Sandbox:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, hook_body=HOOK_STUB):
         self.root = root
         self.prefix = root / "prefix"
         self.bin = root / "bin"
@@ -125,7 +138,7 @@ class Sandbox:
             _write_exec(self.bin / name, f"#!/bin/bash\n{body}\n")
         hook_dir = self.prefix / VERSION / "unbound-hook"
         hook_dir.mkdir(parents=True)
-        _write_exec(hook_dir / "unbound-hook", HOOK_STUB)
+        _write_exec(hook_dir / "unbound-hook", hook_body)
         (self.prefix / "current").symlink_to(self.prefix / VERSION)
         self.script = root / "onboard.sh"
         self.downloads = root / "downloads"
@@ -279,6 +292,17 @@ def test_clear_ignores_the_frontend_url(sandbox):
     assert "UNBOUND_CLEAR_OK" in result.stdout
     assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]]
     assert not sandbox.prefix.exists()
+
+
+def test_clear_falls_back_to_a_plain_clear_on_an_older_runtime(tmp_path):
+    """A runtime from before --initiated-by exits 2 on it; the teardown must still run."""
+    sandbox = Sandbox(tmp_path, hook_body=OLD_CLEAR_HOOK_STUB)
+    result = sandbox.run("--clear")
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"], ["clear"]]
+    assert (tmp_path / "old-clear-ran").exists()
+    assert "binary teardown complete" in result.stdout
+    assert "UNBOUND_CLEAR_OK" in result.stdout
 
 
 def test_jamf_clear_ignores_parameter_11(sandbox):

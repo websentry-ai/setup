@@ -15,6 +15,7 @@ from tests.test_mdm_onboard_sh import (
     BASELINE_ARGV,
     BASH,
     HOOK_STUB,
+    OLD_CLEAR_HOOK_STUB,
     STUBS,
     TENANT_FRONTEND,
     VERSION,
@@ -183,6 +184,17 @@ def test_clear_marks_the_removal_as_the_mdm_s_and_sends_nothing_itself(sandbox, 
     assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]]
     assert not sandbox.prefix.exists()
     assert sandbox.curl_calls() == []
+
+
+def test_clear_falls_back_to_a_plain_clear_on_an_older_runtime(tmp_path):
+    """A runtime from before --initiated-by exits 2 on it; the teardown must still run."""
+    sandbox = Sandbox(tmp_path, hook_body=OLD_CLEAR_HOOK_STUB)
+    result = sandbox.run(*jamf("K", "", "", "", "clear"))
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"], ["clear"]]
+    assert (tmp_path / "old-clear-ran").exists()
+    assert "binary teardown complete" in result.stdout
+    assert "UNBOUND_CLEAR_OK" in result.stdout
 
 
 @pytest.mark.parametrize("backend, expected", [
