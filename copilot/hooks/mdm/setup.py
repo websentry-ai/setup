@@ -2796,20 +2796,41 @@ def send_removal_events(context: dict) -> int:
     return len(seen)
 
 
+def _removal_reparse_point(path: Path) -> bool:
+    """A Windows junction or link, which a user who made the folder in ProgramData could point anywhere."""
+    try:
+        attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _refuse_windows_links(directory: Path) -> None:
+    for path in (directory.parent, directory):
+        if _removal_reparse_point(path):
+            raise OSError(f"{path} is a link")
+
+
 def _lock_windows_removals_dir(directory: Path) -> None:
     """Only SYSTEM and Administrators may write here; users may read. The reset drops any ACE a user added
-    to a folder they made beforehand."""
+    to a folder they made beforehand; /L acts on a link itself, never on where it points."""
     for args in (["/reset"], ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
                   "*S-1-5-32-545:(OI)(CI)RX"], ["/setowner", "*S-1-5-32-544"]):
-        subprocess.run(["icacls", str(directory), *args], capture_output=True, timeout=30, check=True)
+        subprocess.run(["icacls", str(directory), *args, "/L"], capture_output=True, timeout=30, check=True)
 
 
 def write_removal_receipt(context: dict) -> Path:
     """<removals dir>/<tool_type>.json, root-owned 0644 in a 0755 dir. Raises when it can't be written."""
     directory = _removals_dir()
+    windows = _removal_is_windows()
+    if windows:
+        _refuse_windows_links(directory)
     directory.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if _removal_is_windows():
+    if windows:
+        _refuse_windows_links(directory)
         _lock_windows_removals_dir(directory)
+        if _windows_owner_sid(directory) not in REMOVAL_WINDOWS_OWNERS:
+            raise OSError(f"{directory} is not owned by SYSTEM or Administrators")
     else:
         if not stat.S_ISDIR(os.lstat(directory).st_mode):
             raise OSError(f"{directory} is not a directory")
@@ -2865,7 +2886,8 @@ def _receipt_is_trusted(path: Path, info) -> bool:
     if not stat.S_ISREG(info.st_mode):
         return False
     if _removal_is_windows():
-        return _windows_owner_sid(path) in REMOVAL_WINDOWS_OWNERS
+        return (not _removal_reparse_point(path) and not _removal_reparse_point(path.parent)
+                and _windows_owner_sid(path) in REMOVAL_WINDOWS_OWNERS)
     folder = os.lstat(path.parent)
     return (info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022 and info.st_nlink == 1
             and stat.S_ISDIR(folder.st_mode) and folder.st_uid in (0, os.geteuid())

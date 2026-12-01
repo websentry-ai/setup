@@ -305,18 +305,61 @@ def test_a_receipt_is_not_written_through_a_link(device, tmp_path):
     assert len(curl.removed()) == 2, "the event still went"
 
 
-def test_windows_locks_the_folder_to_system_and_administrators(device, monkeypatch):
-    m, curl, removals = device("claude-code")
+def _windows(m, curl, monkeypatch, owner="S-1-5-32-544"):
+    """Windows at the subprocess boundary: whoami says SYSTEM, icacls is recorded, Get-Acl answers owner."""
     monkeypatch.setattr(m.platform, "system", lambda: "Windows")
     calls = []
     curl.others["whoami"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout='"x","S-1-5-18"\n', stderr="")
     curl.others["icacls"] = lambda cmd: calls.append(cmd[2:]) or subprocess.CompletedProcess(cmd, 0, b"", b"")
+    curl.others["powershell"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=owner + "\n", stderr="")
+    return calls
+
+
+def _reparse_points(monkeypatch, *paths):
+    """os.lstat reports these paths as junctions, as Windows would for a user-made link."""
+    real = os.lstat
+    links = {str(p) for p in paths}
+
+    def lstat(path, *a, **k):
+        info = real(path, *a, **k)
+        if str(path) in links:
+            return __import__("types").SimpleNamespace(
+                st_mode=info.st_mode, st_uid=info.st_uid, st_nlink=info.st_nlink, st_dev=info.st_dev,
+                st_ino=info.st_ino, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def test_windows_locks_the_folder_to_system_and_administrators(device, monkeypatch):
+    m, curl, removals = device("claude-code")
+    calls = _windows(m, curl, monkeypatch)
     m.record_removal("claude-code", MDM)
     # The reset first: it drops any ACE a user added to a folder they made in ProgramData beforehand.
-    assert calls == [["/reset"],
+    # /L acts on a link itself, never on where it points.
+    assert calls == [["/reset", "/L"],
                      ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
-                      "*S-1-5-32-545:(OI)(CI)RX"], ["/setowner", "*S-1-5-32-544"]]
+                      "*S-1-5-32-545:(OI)(CI)RX", "/L"], ["/setowner", "*S-1-5-32-544", "/L"]]
     assert (removals / "claude-code.json").exists()
+
+
+def test_windows_writes_nothing_into_a_folder_that_did_not_end_up_admin_owned(device, monkeypatch):
+    m, curl, removals = device("claude-code")
+    _windows(m, curl, monkeypatch, owner="S-1-5-21-1-2-3-1001")
+    m.record_removal("claude-code", MDM)
+    assert list(removals.iterdir()) == []
+    assert len(curl.removed()) == 2, "the event still went"
+
+
+@pytest.mark.parametrize("linked", ["removals", "its parent"])
+def test_windows_refuses_a_junctioned_folder_before_touching_it(device, monkeypatch, linked):
+    m, curl, removals = device("claude-code")
+    calls = _windows(m, curl, monkeypatch)
+    removals.mkdir()
+    _reparse_points(monkeypatch, removals if linked == "removals" else removals.parent)
+    m.record_removal("claude-code", MDM)
+    assert calls == [], "no icacls on a link: it would act on the target"
+    assert list(removals.iterdir()) == []
+    assert len(curl.removed()) == 2, "the event still went"
 
 
 # --- The next setup run reports it -------------------------------------------------------------------
@@ -433,6 +476,18 @@ def test_on_windows_a_receipt_is_trusted_only_from_system_or_administrators(setu
     assert r.report.get("removal") == (receipt if trusted else None)
 
 
+@pytest.mark.parametrize("linked", ["the receipt", "its folder"])
+def test_on_windows_a_receipt_through_a_junction_is_ignored(setup_run, monkeypatch, linked):
+    r = setup_run("cursor", True)
+    path, _ = _plant(r.removals, "cursor")
+    curl = Curl(monkeypatch, r.m)
+    curl.others["powershell"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="S-1-5-18\n", stderr="")
+    monkeypatch.setattr(r.m, "_removal_is_windows", lambda: True)
+    _reparse_points(monkeypatch, path if linked == "the receipt" else r.removals)
+    assert r() is True
+    assert "removal" not in r.report
+
+
 @pytest.mark.parametrize("tool", TOOLS)
 @pytest.mark.parametrize("status, kept", [(200, False), (201, False), (500, True), (403, True)])
 def test_setup_complete_carries_the_receipt_and_says_whether_it_landed(device, monkeypatch, tool, status, kept):
@@ -484,6 +539,7 @@ def test_pi_clear_tells_the_backend_before_it_removes_the_extension(device, monk
 SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", "_stdin_is_a_terminal",
           "_removal_initiated_by", "_console_user", "_removal_local_user", "_removal_id", "removal_context",
           "_removal_home_config", "_removal_post", "send_removal_events", "_lock_windows_removals_dir",
+          "_removal_reparse_point", "_refuse_windows_links",
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
           "read_removal_receipt", "report_with_removal_receipt", "_drop_reported_receipt",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
