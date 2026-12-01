@@ -12043,7 +12043,7 @@ def get_turn_usage(transcript_path, conversation_id, previous_stop, turn_end, us
 
 def build_exchange_from_transcript(transcript_path, fallback_session_id, session_start_model=None,
                                    cwd=None, already_forwarded=None, already_prompted=None,
-                                   expect_turn=True):
+                                   expect_turn=True, unrecorded=False):
     """Parse a Copilot JSONL transcript into a cursor-style LLM exchange.
 
     `cwd` (the hook event's working directory) seeds shell-dir tracking for
@@ -12059,7 +12059,8 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
     toolCallIds included this time and text_sig fingerprints the turn's text — the caller
     records them only after a successful send, so a failed send simply retries.
     `expect_turn` is False at session end, where every turn already being reported is the
-    usual case rather than an error."""
+    usual case rather than an error. `unrecorded` means nothing records what this session
+    sent, so a prompt that a Stop hook the CLI logged here already saw counts as reported."""
     already_forwarded = already_forwarded or set()
     already_prompted = already_prompted or set()
     if not transcript_path or not os.path.exists(transcript_path):
@@ -12095,6 +12096,14 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
     turn_start_index = -1
     turn_prompts = []
     turn_prompt_ids = set()
+    # The CLI logs each hook run in this file before the hook reads it; VS Code logs none.
+    last_stop_index = -1
+    if unrecorded:
+        for i, entry in enumerate(entries):
+            if (isinstance(entry, dict) and entry.get('type') == 'hook.start'
+                    and isinstance(entry.get('data'), dict)
+                    and entry['data'].get('hookType') == 'agentStop'):
+                last_stop_index = i
     # The turn is every prompt not yet reported. Position in the transcript cannot decide
     # this: a prompt typed mid-turn lands inside the open agent turn in the CLI and outside
     # it in VS Code, and Copilot narrates progress as assistant text, so neither the agent
@@ -12123,7 +12132,7 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
             # Stop re-selects it and re-uploads its text with the current turn. Keyed the
             # same way turn_id is when its id is missing.
             message_id = turn_prompt_id(entry, conversation_id, i, content)
-            if message_id in already_prompted:
+            if message_id in already_prompted or i < last_stop_index:
                 continue
             if turn_start_index < 0:
                 turn_start_index = i
@@ -14133,6 +14142,9 @@ def main():
                 already_forwarded=already_forwarded,
                 already_prompted=already_prompted,
                 expect_turn=(event_name == 'Stop'),
+                # Cleanup evicts a long-idle session's marker; the rebuild must still be
+                # only the turn its Stop never sent, keyed as that Stop would have.
+                unrecorded=(event_name == 'SessionEnd' and not get_session_marker(wm_key)),
             )
             # Resolved before the send gate so a turn whose tokens landed too late for its
             # own Stop can ride this one. A Stop with nothing new builds no exchange at all,
@@ -14162,9 +14174,8 @@ def main():
             # or usage carried over from an earlier turn -- so a pure replay Stop is a
             # no-op, but a Stop that appended new text (even with no new tools) is sent.
             # The same gate makes SessionEnd a no-op unless the session ended with a turn
-            # that no Stop ever reported; a turn already sent is left alone, because usage
-            # is part of the backend's request id and re-sending would add a row, not
-            # complete the existing one.
+            # that no Stop ever reported. A re-send carries the same turn_request_id, which
+            # the backend treats as the row it already has.
             # Earlier turns whose numbers arrived after their own Stop are completed here,
             # before this turn is handled, so each turn carries its own tokens.
             was_pending = get_session_marker(wm_key).get('pending_turns') or []

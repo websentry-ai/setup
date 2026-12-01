@@ -2,9 +2,8 @@
 Tests for the SessionEnd hook in copilot/hooks/unbound.py and both installers.
 
 A session can end before a final Stop fires, leaving its last turn unreported. SessionEnd
-runs the same flush so that turn still lands. A turn already sent is deliberately left
-alone: usage is part of the backend's request id, so re-sending would add a second row
-rather than complete the first.
+runs the same flush so that turn still lands. A turn already sent is left alone, and a
+re-send carries the same turn_request_id, which the backend treats as the existing row.
 """
 
 import json
@@ -341,6 +340,50 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
                  if any(m.get("content") == "first reply" for m in exchange["messages"])]
         self.assertEqual(len(sends), 2)
         self.assertEqual(len(set(sends)), 1)
+
+    def _cli_turns(self, turns):
+        """A CLI transcript as the CLI writes it: each (prompt, reply, stopped) turn, with the
+        agentStop hook run the CLI logs before the Stop hook itself reads the file."""
+        path = self.copilot_home / "session-state" / SESSION / "events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for index, (prompt, reply, stopped) in enumerate(turns):
+            lines.append({"type": "user.message", "id": "u%d" % index, "data": {"content": prompt}})
+            lines.append({"type": "assistant.message", "data": {"content": reply}})
+            lines.append({"type": "assistant.turn_end", "data": {}})
+            if stopped:
+                lines.append({"type": "hook.start", "data": {"hookType": "agentStop"}})
+                lines.append({"type": "hook.end", "data": {"hookType": "agentStop"}})
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        return str(path)
+
+    def _evict_markers(self):
+        for index in range(unbound.KEPT_SESSION_MARKERS + 2):
+            self._busy_other_session(session="o%d" % index, stops=1)
+
+    def test_an_evicted_session_s_stopped_turns_are_not_rebuilt_as_one(self):
+        a_path = self._cli_turns([("first", "first reply", True)])
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        self._cli_turns([("first", "first reply", True), ("second", "second reply", True)])
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        self._evict_markers()
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        sends = [e for e in self.sent if e.get("conversation_id") == SESSION]
+        self.assertEqual(len(sends), 2)
+
+    def test_an_evicted_session_sends_only_its_unstopped_last_turn(self):
+        a_path = self._cli_turns([("first", "first reply", True)])
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        self._evict_markers()
+        self._cli_turns([("first", "first reply", True), ("second", "second reply", False)])
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        last = self.sent[-1]
+        self.assertEqual([m["content"] for m in last["messages"] if m.get("role") == "user"],
+                         ["second"])
+        self.assertEqual(last["turn_request_id"], unbound.build_turn_request_id(SESSION, "u1"))
+        self.assertEqual(self.sent_replies().count("first reply"), 1)
 
     def test_a_turn_with_no_stop_is_sent_though_other_sessions_sent_after_it(self):
         now = datetime.now(timezone.utc).isoformat()
