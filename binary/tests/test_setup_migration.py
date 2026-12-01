@@ -1961,3 +1961,23 @@ def test_clear_command_removes_the_shared_token(env, monkeypatch):
                             lambda u, h, name: removed.append(name) or "cleared", raising=False)
     assert clear_cmd.run([]) == 0
     assert "UNBOUND_DEVICE_TOKEN" in removed
+
+
+@pytest.mark.parametrize("tool,module_attr", [
+    ("claude-code", "remove_user_level_hooks_for_user"),
+    ("cursor", "remove_user_level_hooks"),
+    ("codex", None),
+    ("augment", "remove_user_level_hooks_for_user"),
+])
+def test_a_failed_device_token_write_leaves_the_user_hooks_in_place(env, monkeypatch, tool, module_attr):
+    m = env["modules"][tool]
+    monkeypatch.setattr(m, "set_device_token_env_on_windows", lambda key: False)
+    stripped = []
+    if module_attr:
+        monkeypatch.setattr(m, module_attr, lambda *a, **k: stripped.append(a))
+    else:
+        monkeypatch.setattr(setup_cmd, "_strip_codex_user_hooks", lambda *a, **k: stripped.append(a))
+    # The python-era sweep strips its own hooks whatever happens to the token.
+    monkeypatch.setattr(migration, "run_sweep", lambda tools=None: ("configured", None))
+    setup_cmd.run(["--api-key", "admin-key", "--tools", tool])
+    assert stripped == []
