@@ -9,6 +9,8 @@ import shutil
 import shlex
 import subprocess
 import hashlib
+import getpass
+import uuid
 import json
 import re
 import tempfile
@@ -1096,7 +1098,7 @@ def device_token_in_use(home_dir: Optional[Path]) -> bool:
     return False
 
 
-def clear_setup() -> bool:
+def clear_setup(argv=None) -> bool:
     """Remove hooks and environment variables set by the setup script."""
     print("=" * 60)
     print("Unbound Cursor Hooks - Clearing Setup")
@@ -1107,6 +1109,9 @@ def clear_setup() -> bool:
         print("❌ This script requires administrator/root privileges")
         print("   Please re-run with sudo.")
         return False
+
+    # Before anything is deleted: who removed it, for the backend and the next setup run.
+    record_removal("cursor", sys.argv if argv is None else argv)
 
     teardown_failed = False
     # Remove enterprise hooks files (NOT the entire Cursor directory)
@@ -1865,11 +1870,281 @@ def forward_hook_errors(user_homes, gateway_url, hook_path) -> list:
     return unsent
 
 
+# --- Removal record: who removed this tool, told to the backend before a clear deletes anything ---------
+
+# Where an MDM clear leaves its receipt for the next managed setup run. Root-only, so a user can't forge one.
+REMOVAL_DIRS = {"darwin": "/Library/Application Support/Unbound/removals",
+                "linux": "/var/lib/unbound/removals",
+                "windows": "%ProgramData%\\Unbound\\removals"}
+REMOVALS_DIR = None  # tests point this at a sandbox; None is this OS's entry above
+REMOVAL_EVENT_SECONDS = 5
+REMOVAL_MAX_BYTES = 64 * 1024
+REMOVAL_DEFAULT_BACKEND = "https://backend.getunbound.ai"
+# SYSTEM and Administrators: the only owners a Windows receipt is trusted from.
+REMOVAL_WINDOWS_OWNERS = ("S-1-5-18", "S-1-5-32-544")
+
+
+def _removals_dir() -> Path:
+    if REMOVALS_DIR is not None:
+        return Path(REMOVALS_DIR)
+    system = platform.system().lower()
+    return Path(os.path.expandvars(REMOVAL_DIRS.get(system, REMOVAL_DIRS["linux"])))
+
+
+def _removal_is_windows() -> bool:
+    return platform.system().lower() == "windows"
+
+
+def _running_as_windows_system() -> bool:
+    try:
+        result = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
+                                capture_output=True, text=True, timeout=10)
+    except Exception:
+        return False
+    return result.returncode == 0 and '"S-1-5-18"' in result.stdout
+
+
+def _stdin_is_a_terminal() -> bool:
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _removal_initiated_by(argv) -> str:
+    """mdm only for an unattended root run that asks for it: sudo or a terminal means a person ran it."""
+    argv = [str(a) for a in (argv or [])]
+    asked = any(a == "--initiated-by" and argv[i + 1:i + 2] == ["mdm"] for i, a in enumerate(argv))
+    if not asked or os.environ.get("SUDO_USER") or _stdin_is_a_terminal():
+        return "user"
+    if _removal_is_windows():
+        return "mdm" if _running_as_windows_system() else "user"
+    return "mdm" if os.geteuid() == 0 else "user"
+
+
+def _console_user() -> Optional[str]:
+    if platform.system().lower() != "darwin" or pwd is None:
+        return None
+    try:
+        uid = os.stat("/dev/console").st_uid
+        return pwd.getpwuid(uid).pw_name if uid != 0 else None
+    except (OSError, KeyError):
+        return None
+
+
+def _removal_local_user() -> str:
+    user = os.environ.get("SUDO_USER") or _console_user()
+    if not user:
+        try:
+            user = getpass.getuser()
+        except Exception:
+            user = ""
+    return user[:100]
+
+
+def _removal_id() -> str:
+    try:
+        return str(uuid.UUID(os.environ.get("UNBOUND_REMOVAL_ID", "")))
+    except ValueError:
+        return str(uuid.uuid4())
+
+
+def removal_context(tool_type: str, argv) -> dict:
+    """The body of the uninstall event and of the receipt: who removed tool_type from this device, and how."""
+    source = os.environ.get("UNBOUND_CLEAR_SOURCE")
+    if source not in ("unbound_cli", "unbound_hook"):
+        source = "setup_script"
+    command = os.environ.get("UNBOUND_CLEAR_COMMAND") or (
+        "unbound-hook clear" if source == "unbound_hook" else "setup.py --clear")
+    return {
+        "tool_type": tool_type,
+        "serial_number": get_device_identifier(),
+        "managed": True,
+        "initiated_by": _removal_initiated_by(argv),
+        "source": source,
+        "command": command[:200],
+        "local_user": _removal_local_user(),
+        "removal_id": _removal_id(),
+        "cleared_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def _removal_home_config(home):
+    """Runs as the home's user: (device key, base_url) from ~/.unbound/config.json, or None."""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(str(Path(home) / ".unbound" / "config.json"), flags), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            config = json.loads(f.read(REMOVAL_MAX_BYTES).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    key = config.get("api_key") or config.get("device_token")
+    base_url = config.get("base_url")
+    if not isinstance(key, str) or not key or "\n" in key or "\r" in key:
+        return None
+    return key, base_url if isinstance(base_url, str) else None
+
+
+def _removal_post(url: str, body: dict, api_key: str) -> int:
+    """POST body with curl; the HTTP status, 0 when none came back. Never raises. The key goes in a 0600
+    header file, since any local user can read a process's arguments."""
+    header_file = None
+    try:
+        fd, header_file = tempfile.mkstemp(prefix=".unbound-removal.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"Content-Type: application/json\nX-API-KEY: {api_key}\n")
+        cmd = ["curl", "-q", "-sS", "--proto", "=http,https", "-m", str(REMOVAL_EVENT_SECONDS),
+               "-X", "POST", "-w", "\n%{http_code}", "-H", f"@{header_file}", "--data-binary", "@-", "--", url]
+        result = subprocess.run(cmd, input=json.dumps(body).encode("utf-8"),
+                                capture_output=True, timeout=REMOVAL_EVENT_SECONDS + 3)
+        return int((result.stdout or b"").rpartition(b"\n")[2].strip() or 0)
+    except Exception:
+        return 0
+    finally:
+        if header_file:
+            try:
+                os.unlink(header_file)
+            except OSError:
+                pass
+
+
+def send_removal_events(context: dict) -> int:
+    """POST the removal once per distinct device key the homes hold. Returns how many went out."""
+    seen = set()
+    for username, home_dir in get_all_user_homes():
+        found = _run_as_user(username, _removal_home_config, Path(home_dir)) if home_dir is not None else None
+        if not found or found[0] in seen:
+            continue
+        key, base_url = found
+        seen.add(key)
+        backend = os.environ.get("UNBOUND_BACKEND_URL") or base_url or REMOVAL_DEFAULT_BACKEND
+        code = _removal_post(backend.rstrip("/") + "/api/v1/setup/removed/", context, key)
+        print(f"[removal] {context['tool_type']} uninstall event for {username}: HTTP {code or 'no answer'}")
+    return len(seen)
+
+
+def _lock_windows_removals_dir(directory: Path) -> None:
+    """Only SYSTEM and Administrators may write here; users may read."""
+    for args in (["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
+                  "*S-1-5-32-545:(OI)(CI)RX"], ["/setowner", "*S-1-5-32-544"]):
+        subprocess.run(["icacls", str(directory), *args], capture_output=True, timeout=30, check=True)
+
+
+def write_removal_receipt(context: dict) -> Path:
+    """<removals dir>/<tool_type>.json, root-owned 0644 in a 0755 dir. Raises when it can't be written."""
+    directory = _removals_dir()
+    directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if _removal_is_windows():
+        _lock_windows_removals_dir(directory)
+    else:
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
+            raise OSError(f"{directory} is not a directory")
+        os.chmod(directory, 0o755)
+    fd, tmp = tempfile.mkstemp(dir=str(directory), prefix=".receipt.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(context, f)
+        os.chmod(tmp, 0o644)
+        path = directory / f"{context['tool_type']}.json"
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def record_removal(tool_type: str, argv) -> None:
+    """Before a clear deletes anything: the uninstall event, then the receipt. Never raises, never fails the clear."""
+    try:
+        context = removal_context(tool_type, argv)
+    except Exception as e:
+        print(f"[removal] {tool_type}: not recorded: {e}")
+        return
+    try:
+        send_removal_events(context)
+    except Exception as e:
+        print(f"[removal] {tool_type}: uninstall event not sent: {e}")
+    try:
+        print(f"[removal] receipt written to {write_removal_receipt(context)}")
+    except Exception as e:
+        print(f"[removal] {tool_type}: receipt not written: {e}")
+
+
+def _windows_owner_sid(path: Path) -> Optional[str]:
+    quoted = str(path).replace("'", "''")
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"(Get-Acl -LiteralPath '{quoted}').GetOwner([System.Security.Principal.SecurityIdentifier]).Value"],
+            capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _receipt_is_trusted(path: Path, info) -> bool:
+    """Only an admin could have written it: a plain file owned by root (Windows: SYSTEM or Administrators)
+    that nobody else can write, in a folder nobody else can write."""
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if _removal_is_windows():
+        return _windows_owner_sid(path) in REMOVAL_WINDOWS_OWNERS
+    folder = os.lstat(path.parent)
+    return (info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022 and info.st_nlink == 1
+            and stat.S_ISDIR(folder.st_mode) and folder.st_uid in (0, os.geteuid())
+            and not folder.st_mode & 0o022)
+
+
+def read_removal_receipt(tool_type: str) -> Optional[Tuple[Path, dict]]:
+    """(path, receipt) an earlier MDM clear left for tool_type, or None when there is none to trust."""
+    path = _removals_dir() / f"{tool_type}.json"
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(str(path), flags), "rb") as f:
+            if not _receipt_is_trusted(path, os.fstat(f.fileno())):
+                print(f"[removal] ignored {path}: not written by an admin")
+                return None
+            receipt = json.loads(f.read(REMOVAL_MAX_BYTES).decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        print(f"[removal] ignored {path}: {e}")
+        return None
+    if not isinstance(receipt, dict) or receipt.get("tool_type") != tool_type:
+        print(f"[removal] ignored {path}: not a {tool_type} receipt")
+        return None
+    return path, receipt
+
+
+def report_with_removal_receipt(tool_type: str, notify):
+    """notify(**extra) sends this run's setup/complete and returns True on a 2xx. A receipt an earlier MDM
+    clear left goes along as extra removal=..., and is deleted only once the backend has taken it."""
+    try:
+        found = read_removal_receipt(tool_type)
+    except Exception as e:
+        print(f"[removal] {tool_type}: receipt not read: {e}")
+        found = None
+    result = notify(**({"removal": found[1]} if found else {}))
+    if found and result is True:
+        try:
+            os.unlink(found[0])
+            print(f"[removal] reported and removed {found[0]}")
+        except OSError as e:
+            print(f"[removal] reported, but {found[0]} stays: {e}")
+    return result
+
+
 def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = "https://backend.getunbound.ai", install_state: Optional[str] = None, serial_number: Optional[str] = None,
                           hook_hash: Optional[str] = None, install_mode: Optional[str] = None,
                           status: Optional[str] = None, reason: Optional[str] = None,
-                          written_to: Optional[str] = None):
-    """Notify backend how tool setup ended. Never fails the setup. status is configured, skipped or
+                          written_to: Optional[str] = None, removal: Optional[dict] = None):
+    """Notify backend how tool setup ended; True on a 2xx. Never fails the setup. status is configured, skipped or
     deferred; left out, the backend reads configured, as from older installers."""
     try:
         url = f"{backend_url.rstrip('/')}/api/v1/setup/complete/"
@@ -1885,11 +2160,15 @@ def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = "http
         for key, value in (("status", status), ("reason", reason), ("written_to", written_to)):
             if value is not None:
                 body[key] = str(value)[:500]  # the backend's limit
+        if removal is not None:
+            body["removal"] = removal  # the receipt an earlier MDM clear left
         # The key goes to curl in a 0600 header file: any local user can read a process's arguments.
-        _post_hook_json(url, body, {"X-API-KEY": api_key}, seconds=10)
+        code, _ = _post_hook_json(url, body, {"X-API-KEY": api_key}, seconds=10)
         debug_print("Setup completion notification sent")
+        return 200 <= code < 300
     except Exception as e:
         debug_print(f"Could not notify backend: {e}")
+        return False
 
 
 def _stdout_never_raises() -> None:
@@ -1999,8 +2278,9 @@ def main():
         without the tool reads skipped: its config is written all the same."""
         if status == "configured" and not tool_present:
             status, reason = "skipped", f"{TOOL_NAME} is not installed"
-        notify_setup_complete(cursor_api_key, "cursor", backend_url=base_url, serial_number=serial_number,
-                              install_mode="mdm", status=status, reason=reason, **fields)
+        report_with_removal_receipt("cursor", lambda **removal: notify_setup_complete(
+            cursor_api_key, "cursor", backend_url=base_url, serial_number=serial_number,
+            install_mode="mdm", status=status, reason=reason, **fields, **removal))
 
     url_ok, _, url_message = set_env_var("UNBOUND_BACKEND_URL", base_url)
     if not url_ok:

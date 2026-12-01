@@ -292,12 +292,13 @@ def test_clear_removes_our_two_files_and_the_export_from_every_home(
         assert "UNBOUND_PI_API_KEY" not in (home / ".zprofile").read_text()
         assert "UNBOUND_PI_API_KEY" not in (home / ".bash_profile").read_text()
 
-    assert device.reports == [], "the clear posted something"
-    assert len(device.urls) == before, "the clear made a network call"
+    assert device.reports == [], "the clear sent a setup report"
+    # Its one call is the uninstall event, once for the device key both homes share.
+    assert device.urls[before:] == ["https://backend.test/api/v1/setup/removed/"]
     assert "was NOT touched" in capsys.readouterr().out
 
 
-def test_clear_never_opens_the_shared_config(pi_mdm_setup, device, monkeypatch):
+def test_clear_never_changes_the_shared_config(pi_mdm_setup, device, monkeypatch):
     """~/.unbound/config.json's api_key is shared with five other tools, so removing it
     would log the user out of all of them. Asserted by byte-comparison, not by absence."""
     mod = pi_mdm_setup
