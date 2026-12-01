@@ -1,0 +1,166 @@
+"""getunbound.ai/setup/<tool>/mdm-install serves <tool>/mdm/bootstrap.py.
+
+Admins deploy `sudo python3 -c "$(curl -fsSL .../mdm-install)" --api-key KEY`, which hands
+the whole served file to python as one argument. Linux refuses any single argument over
+128 KiB with "Argument list too long", and the claude-code, codex and copilot installers are
+past that. The bootstrap stays small and fetches the installer itself, so these tests pin:
+every installer has a bootstrap, the copies match, they stay small, and a bootstrap run in
+each documented form forwards arguments, propagates the exit code and fails loudly when the
+download fails.
+"""
+
+import functools
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import REPO
+
+# Linux MAX_ARG_STRLEN is 131,072 bytes; leave headroom for the code around it.
+ARGV_SCRIPT_LIMIT = 120 * 1024
+BOOTSTRAP_LIMIT = 10 * 1024
+RAW_LINE = '_RAW_SETUP = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main"'
+
+INSTALLERS = sorted(REPO.glob("*/**/mdm/setup.py"))
+TOOL_PATHS = [str(p.parent.parent.relative_to(REPO)) for p in INSTALLERS]
+TEMPLATE = (REPO / "claude-code/hooks/mdm/bootstrap.py").read_text(encoding="utf-8")
+
+
+def _bootstrap(tool_path):
+    return REPO / tool_path / "mdm" / "bootstrap.py"
+
+
+def test_every_mdm_installer_is_found():
+    """A glob that matched nothing would make every check below vacuous."""
+    assert {"claude-code/hooks", "codex/hooks", "copilot/hooks", "cursor", "pi"} <= set(TOOL_PATHS)
+
+
+@pytest.mark.parametrize("tool_path", TOOL_PATHS)
+def test_bootstrap_matches_the_template_for_its_tool(tool_path):
+    path = _bootstrap(tool_path)
+    assert path.exists(), "%s has an MDM installer but no mdm/bootstrap.py" % tool_path
+    expected = TEMPLATE.replace('TOOL_PATH = "claude-code/hooks"', 'TOOL_PATH = "%s"' % tool_path)
+    assert path.read_text(encoding="utf-8") == expected
+
+
+@pytest.mark.parametrize("tool_path", TOOL_PATHS)
+def test_bootstrap_stays_small(tool_path):
+    assert _bootstrap(tool_path).stat().st_size < BOOTSTRAP_LIMIT
+
+
+def test_onboard_still_fits_one_argument():
+    """/setup/mdm/onboard serves onboard.py itself, also run through `python3 -c`."""
+    assert (REPO / "mdm/onboard.py").stat().st_size < ARGV_SCRIPT_LIMIT
+
+
+# ---------------------------------------------------------------------------
+# Running a bootstrap against a local server that stands in for raw GitHub.
+# ---------------------------------------------------------------------------
+class _Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture
+def server(tmp_path):
+    root = tmp_path / "raw"
+    root.mkdir()
+    handler = functools.partial(_Quiet, directory=str(root))
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield root, "http://127.0.0.1:%d" % httpd.server_address[1]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _local_bootstrap(tool_path, base):
+    source = _bootstrap(tool_path).read_text(encoding="utf-8")
+    assert RAW_LINE in source
+    return source.replace(RAW_LINE, '_RAW_SETUP = "%s"' % base)
+
+
+def _run(form, source, args, tmp_path):
+    if form == "-c":
+        cmd, stdin = [sys.executable, "-c", source] + args, None
+    elif form == "stdin":
+        cmd, stdin = [sys.executable, "-"] + args, source
+    else:
+        script = tmp_path / "bootstrap.py"
+        script.write_text(source, encoding="utf-8")
+        cmd, stdin = [sys.executable, str(script)] + args, None
+    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=60)
+
+
+FAKE_INSTALLER = """\
+import json, os, sys
+print(json.dumps({"argv": sys.argv[1:], "path": os.path.abspath(sys.argv[0])}))
+sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
+"""
+ARGS = ["--api-key", "ubnd_ak_x", "--frontend-url", "https://app.acme.example.com",
+        "two words", "--", "--clear"]
+FORMS = ["-c", "stdin", "file"]
+
+
+def _serve(root, tool_path, body):
+    target = root / tool_path / "mdm" / "setup.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body, encoding="utf-8")
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_forwards_every_argument_and_cleans_up(form, server, tmp_path):
+    root, base = server
+    _serve(root, "codex/hooks", FAKE_INSTALLER)
+    result = _run(form, _local_bootstrap("codex/hooks", base), ARGS, tmp_path)
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout.strip().splitlines()[-1])
+    assert seen["argv"] == ARGS
+    assert not os.path.exists(seen["path"]), "temp copy of the installer was left behind"
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_propagates_the_installer_exit_code(form, server, tmp_path, monkeypatch):
+    root, base = server
+    _serve(root, "cursor", FAKE_INSTALLER)
+    monkeypatch.setenv("FAKE_EXIT", "7")
+    result = _run(form, _local_bootstrap("cursor", base), ["--clear"], tmp_path)
+    assert result.returncode == 7
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_missing_installer_fails_loudly(form, server, tmp_path):
+    _root, base = server
+    result = _run(form, _local_bootstrap("copilot/hooks", base), ["--clear"], tmp_path)
+    assert result.returncode != 0
+    assert "Could not download the Unbound copilot/hooks installer" in result.stderr
+    assert "/copilot/hooks/mdm/setup.py" in result.stderr
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_empty_installer_fails_loudly(form, server, tmp_path):
+    root, base = server
+    _serve(root, "pi", "  \n")
+    result = _run(form, _local_bootstrap("pi", base), ["--clear"], tmp_path)
+    assert result.returncode != 0
+    assert "empty response" in result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="as root the real installer would set up this machine")
+def test_runs_the_real_installer_to_its_root_check(server, tmp_path):
+    """End to end with the real 200 KB claude-code installer, as a non-root user."""
+    root, base = server
+    _serve(root, "claude-code/hooks",
+           (REPO / "claude-code/hooks/mdm/setup.py").read_text(encoding="utf-8"))
+    result = _run("-c", _local_bootstrap("claude-code/hooks", base),
+                  ["--api-key", "ubnd_ak_x"], tmp_path)
+    assert result.returncode == 1
+    assert "requires administrator/root privileges" in result.stdout

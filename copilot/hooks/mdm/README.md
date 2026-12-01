@@ -1,11 +1,11 @@
 # Copilot Hooks - MDM Setup
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/copilot/hooks/mdm-install)" --api-key YOUR_ADMIN_API_KEY
+curl -fsSL https://getunbound.ai/setup/copilot/hooks/mdm-install | sudo python3 - --api-key YOUR_ADMIN_API_KEY
 ```
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/copilot/hooks/mdm/setup.py)" --api-key YOUR_ADMIN_API_KEY
+curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/copilot/hooks/mdm/setup.py | sudo python3 - --api-key YOUR_ADMIN_API_KEY
 ```
 
 Optional overrides for tenant deployments: `--backend-url <url>`, `--gateway-url <url>` (defaults: `https://backend.getunbound.ai`, `https://api.getunbound.ai`).
@@ -13,9 +13,9 @@ Optional overrides for tenant deployments: `--backend-url <url>`, `--gateway-url
 ### Clearing Setup
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/copilot/hooks/mdm-install)" --clear
+curl -fsSL https://getunbound.ai/setup/copilot/hooks/mdm-install | sudo python3 - --clear
 ```
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/copilot/hooks/mdm/setup.py)" --clear
+curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/copilot/hooks/mdm/setup.py | sudo python3 - --clear
 ```
