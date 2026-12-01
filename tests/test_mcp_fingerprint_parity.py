@@ -60,6 +60,15 @@ class TestMcpFingerprintParity(unittest.TestCase):
                     )
                 )
 
+    def test_claude_desktop_turn_server_is_a_builtin(self):
+        for hook in HOOKS:
+            for name in ('ccd_turn', 'ccd-turn', 'CCD Turn'):
+                with self.subTest(hook=hook.__file__, name=name):
+                    self.assertEqual(
+                        hook.compute_mcp_cache_key(name, None, None, []),
+                        'claude-builtin:ccd-turn',
+                    )
+
     def test_cached_vscode_provider_keeps_launch_identity(self):
         additional_data = {
             'scope': 'vscode-provider-cache',

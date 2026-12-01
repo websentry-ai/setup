@@ -8,14 +8,18 @@ with zero source changes.
 
 PyInstaller's bootloader sets sys.frozen and sys._MEIPASS, which
 unbound_hook._resources.resource_root() uses to locate the vendored hook /
-MDM setup sources. Nuitka 2.8 sets neither, so this shim provides both
-before unbound_hook is imported:
+MDM setup sources, and points sys.executable at the bundle's own binary.
+Nuitka 2.8 does none of this, so this shim provides all three before
+unbound_hook is imported:
 
   * sys.frozen = True  -> the vendored modules' frozen-mode gates engage
     (discovery via the local binary), identical to the PyInstaller artifact.
   * sys._MEIPASS = <dist dir>  -> resource_root() resolves to
     <dist>/vendored/, where build-nuitka.sh places the same data files the
     .spec's VENDORED list places under PyInstaller's _MEIPASS.
+  * sys.executable = <dist>/unbound-hook  -> the hooks' detached re-launches
+    (sync-skills, mcp-diagnostic, refresh-claude-ai-connectors) start this
+    binary. Nuitka leaves it at <dist>/python, which does not exist.
 
 Under Nuitka --standalone the main module's __file__ lives in the dist
 folder, so its dirname IS the bundle root. Run directly with python for a
@@ -29,6 +33,8 @@ import sys
 if "__compiled__" in globals():  # Nuitka build only; inert under plain python
     sys.frozen = True
     sys._MEIPASS = os.path.dirname(os.path.abspath(__file__))
+    # Nuitka leaves sys.executable at <dist>/python; the hooks re-launch this binary through it.
+    sys.executable = os.path.join(sys._MEIPASS, "unbound-hook")
 else:
     # Dev fallback mirrors binary/src/entry.py: make unbound_hook importable
     # from a plain repo checkout.

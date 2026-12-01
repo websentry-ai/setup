@@ -82,6 +82,7 @@ def test_frozen_discovery_exec_contract(frozen_module, monkeypatch):
     assert cmd == [m.FROZEN_DISCOVERY_BIN, "--domain", "https://backend.example"]
     env = kwargs.get("env") or {}
     assert env.get("UNBOUND_API_KEY") == "contract-key"
+    assert env.get("UNBOUND_SCAN_SOURCE") == "session_start"
     assert "--api-key" not in cmd, "key must travel via env, never argv"
 
 
@@ -202,6 +203,22 @@ def test_entry_in_a_nuitka_build_is_frozen_and_points_at_its_own_binary(monkeypa
     _load_discovery_entry(compiled=True)
     assert sys.frozen is True
     assert sys.executable == os.path.join(os.path.abspath(REPO / "packaging"), "unbound-discovery")
+
+
+def test_hook_entry_in_a_nuitka_build_points_at_its_own_binary(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", None, raising=False)
+    monkeypatch.setattr(sys, "executable", sys.executable)
+    spec = importlib.util.spec_from_file_location(
+        "unbound_hook_entry", REPO / "packaging" / "nuitka" / "unbound_hook_entry.py"
+    )
+    entry = importlib.util.module_from_spec(spec)
+    entry.__compiled__ = object()  # what Nuitka defines in a compiled module
+    spec.loader.exec_module(entry)
+    bundle = os.path.abspath(REPO / "packaging" / "nuitka")
+    assert sys.frozen is True
+    assert sys._MEIPASS == bundle
+    assert sys.executable == os.path.join(bundle, "unbound-hook")
 
 
 @pytest.mark.parametrize("supported, exit_code", [(True, 0), (False, 1)])
