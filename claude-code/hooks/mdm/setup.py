@@ -3943,6 +3943,7 @@ REMOVAL_DIRS = {"darwin": "/Library/Application Support/Unbound/removals",
 REMOVALS_DIR = None  # tests point this at a sandbox; None is this OS's entry above
 REMOVAL_EVENT_SECONDS = 5
 REMOVAL_USER_SECONDS = 5  # a home's config read runs as its user, who can pause it
+REMOVAL_CLAIM_MAX_AGE_SECONDS = 24 * 3600  # a claim older than this is a crashed run's
 REMOVAL_MAX_BYTES = 64 * 1024
 REMOVAL_DEFAULT_BACKEND = "https://backend.getunbound.ai"
 # SYSTEM and Administrators: the only owners a Windows receipt is trusted from.
@@ -4199,27 +4200,84 @@ def _receipt_is_trusted(path: Path, info) -> bool:
             and not folder.st_mode & 0o022)
 
 
-def read_removal_receipt(tool_type: str) -> Optional[Tuple[Path, dict, tuple]]:
-    """(path, receipt, the file's (st_dev, st_ino)) an earlier MDM clear left for tool_type, or None when
-    there is none to trust."""
-    path = _removals_dir() / f"{tool_type}.json"
+def _drop_stale_claims(directory: Path, tool_type: str) -> None:
+    """A claim a crashed run left behind is dropped after a day; a younger one may belong to a run in flight."""
+    prefix = f"{tool_type}.json.sending-"
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(str(path), flags), "rb") as f:
-            info = os.fstat(f.fileno())
-            if not _receipt_is_trusted(path, info):
-                print(f"[removal] ignored {path}: not written by an admin")
-                return None
-            receipt = json.loads(f.read(REMOVAL_MAX_BYTES).decode("utf-8"))
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        try:
+            claimed_at = int(name[len(prefix):].split("-", 1)[0]) if name.startswith(prefix) else None
+        except ValueError:
+            continue
+        if claimed_at is not None and time.time() - claimed_at > REMOVAL_CLAIM_MAX_AGE_SECONDS:
+            try:
+                os.unlink(directory / name)
+            except OSError:
+                pass
+
+
+def _claim_receipt(tool_type: str) -> Optional[Path]:
+    """Rename <tool_type>.json to a name only this run uses, before reading it. A clear during the report then
+    writes a fresh <tool_type>.json, which nothing here touches. None when there is no receipt."""
+    directory = _removals_dir()
+    _drop_stale_claims(directory, tool_type)
+    claim = directory / f"{tool_type}.json.sending-{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        os.rename(directory / f"{tool_type}.json", claim)
     except FileNotFoundError:
         return None
+    return claim
+
+
+def _return_claim(claim: Path, tool_type: str) -> None:
+    """Put an unsent claim back as <tool_type>.json, unless a clear has written a newer one, which supersedes it.
+    Both moves refuse an existing target, so a newer receipt is never overwritten."""
+    path = claim.parent / f"{tool_type}.json"
+    try:
+        if _removal_is_windows():
+            os.rename(claim, path)
+        else:
+            os.link(claim, path, follow_symlinks=False)
+            os.unlink(claim)
+        return
+    except FileExistsError:
+        pass
+    except (OSError, NotImplementedError) as e:
+        print(f"[removal] {claim} not put back: {e}")
+        return
+    try:
+        os.unlink(claim)
+        print(f"[removal] {path} is newer; dropped {claim.name}")
+    except OSError:
+        pass
+
+
+def read_removal_receipt(tool_type: str) -> Optional[Tuple[Path, dict]]:
+    """(claimed path, receipt) for the receipt an earlier MDM clear left for tool_type, or None when there is
+    none to trust. A receipt that is there but untrusted is put back as it was."""
+    claim = _claim_receipt(tool_type)
+    if claim is None:
+        return None
+    receipt = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(str(claim), flags), "rb") as f:
+            if _receipt_is_trusted(claim, os.fstat(f.fileno())):
+                receipt = json.loads(f.read(REMOVAL_MAX_BYTES).decode("utf-8"))
+            else:
+                print(f"[removal] ignored the {tool_type} receipt: not written by an admin")
     except (OSError, ValueError) as e:
-        print(f"[removal] ignored {path}: {e}")
+        print(f"[removal] ignored the {tool_type} receipt: {e}")
+    if receipt is not None and (not isinstance(receipt, dict) or receipt.get("tool_type") != tool_type):
+        print(f"[removal] ignored the {tool_type} receipt: not a {tool_type} receipt")
+        receipt = None
+    if receipt is None:
+        _return_claim(claim, tool_type)
         return None
-    if not isinstance(receipt, dict) or receipt.get("tool_type") != tool_type:
-        print(f"[removal] ignored {path}: not a {tool_type} receipt")
-        return None
-    return path, receipt, (info.st_dev, info.st_ino)
+    return claim, receipt
 
 
 def report_with_removal_receipt(tool_type: str, notify):
@@ -4230,23 +4288,19 @@ def report_with_removal_receipt(tool_type: str, notify):
     except Exception as e:
         print(f"[removal] {tool_type}: receipt not read: {e}")
         found = None
-    result = notify(**({"removal": found[1]} if found else {}))
-    if found and result is True:
-        _drop_reported_receipt(*found)
-    return result
-
-
-def _drop_reported_receipt(path: Path, receipt: dict, identity: tuple) -> None:
-    """Delete the receipt just reported, unless a clear has replaced it since: that one waits for the next run."""
+    result = None
     try:
-        now = os.lstat(path)
-        if (now.st_dev, now.st_ino) != identity:
-            print(f"[removal] reported; {path} was replaced since, so it stays for the next run")
-            return
-        os.unlink(path)
-        print(f"[removal] reported and removed {path}")
-    except OSError as e:
-        print(f"[removal] reported, but {path} stays: {e}")
+        result = notify(**({"removal": found[1]} if found else {}))
+    finally:
+        if found and result is True:
+            try:
+                os.unlink(found[0])
+                print(f"[removal] reported the {tool_type} receipt")
+            except OSError as e:
+                print(f"[removal] reported, but {found[0]} stays: {e}")
+        elif found:
+            _return_claim(found[0], tool_type)
+    return result
 
 
 def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = "https://backend.getunbound.ai", install_state: Optional[str] = None, serial_number: Optional[str] = None,

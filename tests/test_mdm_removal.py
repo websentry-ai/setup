@@ -316,13 +316,14 @@ def _windows(m, curl, monkeypatch, owner="S-1-5-32-544"):
 
 
 def _reparse_points(monkeypatch, *paths):
-    """os.lstat reports these paths as junctions, as Windows would for a user-made link."""
+    """os.lstat reports these as junctions, as Windows would for a user-made link. It follows the file, not
+    the name, since a rename moves a reparse point along with it."""
     real = os.lstat
-    links = {str(p) for p in paths}
+    links = {(real(p).st_dev, real(p).st_ino) for p in paths}
 
     def lstat(path, *a, **k):
         info = real(path, *a, **k)
-        if str(path) in links:
+        if (info.st_dev, info.st_ino) in links:
             return __import__("types").SimpleNamespace(
                 st_mode=info.st_mode, st_uid=info.st_uid, st_nlink=info.st_nlink, st_dev=info.st_dev,
                 st_ino=info.st_ino, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
@@ -502,23 +503,108 @@ def test_setup_complete_carries_the_receipt_and_says_whether_it_landed(device, m
     assert post["url"] == "https://backend.test/api/v1/setup/complete/"
     assert post["body"]["removal"] == receipt
     assert path.exists() is kept
+    assert [p.name for p in removals.iterdir()] == ([path.name] if kept else []), "no claim left behind"
+
+
+def _only(removals, tool_type):
+    """The folder holds just <tool_type>.json: no claim was left behind."""
+    assert sorted(p.name for p in removals.iterdir()) == [f"{tool_type}.json"]
 
 
 @pytest.mark.parametrize("tool", TOOLS)
-def test_a_receipt_replaced_while_the_report_is_in_flight_survives(device, monkeypatch, tool):
-    """A clear that overlaps this setup replaces the receipt; the older one's 2xx must not delete the newer."""
+@pytest.mark.parametrize("when", ["before the request", "after the request", "just before a delete"])
+@pytest.mark.parametrize("answer", [200, 500])
+def test_a_receipt_replaced_at_any_point_of_the_report_survives(device, monkeypatch, tool, when, answer):
+    """A clear that overlaps this setup writes a newer receipt; nothing the older one's report does touches it."""
     m, curl, removals = device(tool)
     monkeypatch.setattr(m.os, "geteuid", lambda: ME)  # the planted receipt is the test user's
     path, older = _plant(removals, TOOL_TYPES[tool])
     newer = dict(older, removal_id=str(uuid.uuid4()))
+    curl.status = answer
+    if when == "just before a delete":
+        real_unlink, landed = os.unlink, []
+
+        def unlink(target, *a, **k):  # the clear lands between any check and the delete it guards
+            if Path(target).parent == removals and not landed:
+                landed.append(m.write_removal_receipt(newer))
+            return real_unlink(target, *a, **k)
+        monkeypatch.setattr(os, "unlink", unlink)
 
     def notify(**extra):
-        m.write_removal_receipt(newer)  # the overlapping clear lands mid-request
-        return m.notify_setup_complete("device-key", TOOL_TYPES[tool], backend_url="https://backend.test", **extra)
+        if when == "before the request":
+            m.write_removal_receipt(newer)
+        result = m.notify_setup_complete("device-key", TOOL_TYPES[tool], backend_url="https://backend.test", **extra)
+        if when == "after the request":
+            m.write_removal_receipt(newer)
+        return result
 
     m.report_with_removal_receipt(TOOL_TYPES[tool], notify)
     assert curl.posts[0]["body"]["removal"] == older
     assert json.loads(path.read_text()) == newer, "the newer receipt waits for the next run"
+    _only(removals, TOOL_TYPES[tool])
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_a_failed_report_puts_the_receipt_back(device, monkeypatch, tool):
+    m, curl, removals = device(tool)
+    monkeypatch.setattr(m.os, "geteuid", lambda: ME)
+    path, receipt = _plant(removals, TOOL_TYPES[tool])
+    curl.status = 500
+    m.report_with_removal_receipt(TOOL_TYPES[tool], lambda **extra: m.notify_setup_complete(
+        "device-key", TOOL_TYPES[tool], backend_url="https://backend.test", **extra))
+    assert json.loads(path.read_text()) == receipt
+    assert path.stat().st_nlink == 1, "a put-back receipt still passes the next run's trust check"
+    _only(removals, TOOL_TYPES[tool])
+
+
+def _windows_rename(monkeypatch):
+    """os.rename as on Windows: it refuses an existing target instead of replacing it."""
+    real = os.rename
+
+    def rename(src, dst, *a, **k):
+        if os.path.lexists(dst):
+            raise FileExistsError(17, "Cannot create a file when that file already exists", str(dst))
+        return real(src, dst, *a, **k)
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(os, "link", lambda *a, **k: pytest.fail("Windows puts a claim back by rename"))
+
+
+@pytest.mark.parametrize("newer_lands", [False, True])
+def test_on_windows_a_failed_report_puts_the_receipt_back_by_rename(device, monkeypatch, newer_lands):
+    m, curl, removals = device("claude-code")
+    monkeypatch.setattr(m.os, "geteuid", lambda: ME)
+    path, older = _plant(removals, "claude-code")
+    newer = dict(older, removal_id=str(uuid.uuid4()))
+    curl.others["powershell"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="S-1-5-18\n", stderr="")
+    monkeypatch.setattr(m, "_removal_is_windows", lambda: True)
+    _windows_rename(monkeypatch)
+    curl.status = 500
+
+    def notify(**extra):
+        if newer_lands:  # written as the clear does, minus the Windows ACL calls
+            path.write_text(json.dumps(newer))
+        return m.notify_setup_complete("device-key", "claude-code", backend_url="https://backend.test", **extra)
+
+    m.report_with_removal_receipt("claude-code", notify)
+    assert curl.posts[0]["body"]["removal"] == older
+    assert json.loads(path.read_text()) == (newer if newer_lands else older)
+    _only(removals, "claude-code")
+
+
+def test_a_claim_a_crashed_run_left_is_dropped_after_a_day(device, monkeypatch):
+    import time
+    m, curl, removals = device("codex")
+    monkeypatch.setattr(m.os, "geteuid", lambda: ME)
+    removals.mkdir(mode=0o755)
+    old = removals / f"codex.json.sending-{int(time.time()) - 2 * 86400}-123-abc"
+    recent = removals / f"codex.json.sending-{int(time.time()) - 60}-456-def"
+    other_tool = removals / f"cursor.json.sending-{int(time.time()) - 2 * 86400}-789-ghi"
+    for leftover in (old, recent, other_tool):
+        leftover.write_text("{}")
+    m.report_with_removal_receipt("codex", lambda **extra: True)
+    assert not old.exists()
+    assert recent.exists(), "a claim under a day old may still belong to a run in flight"
+    assert other_tool.exists(), "each tool's run cleans only its own claims"
 
 
 # --- pi's clear and setup, end to end ---------------------------------------------------------------
@@ -541,9 +627,11 @@ SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", 
           "_removal_home_config", "_removal_post", "send_removal_events", "_lock_windows_removals_dir",
           "_removal_reparse_point", "_refuse_windows_links",
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
-          "read_removal_receipt", "report_with_removal_receipt", "_drop_reported_receipt",
+          "read_removal_receipt", "report_with_removal_receipt", "_drop_stale_claims", "_claim_receipt",
+          "_return_claim",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
-          "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV", "REMOVAL_USER_SECONDS")
+          "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV", "REMOVAL_USER_SECONDS",
+          "REMOVAL_CLAIM_MAX_AGE_SECONDS")
 
 
 @pytest.mark.parametrize("name", SHARED)
