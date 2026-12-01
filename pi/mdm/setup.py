@@ -1590,7 +1590,9 @@ def _removal_post(url: str, body: dict, api_key: str) -> int:
         fd, header_file = tempfile.mkstemp(prefix=".unbound-removal.")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(f"Content-Type: application/json\nX-API-KEY: {api_key}\n")
-        cmd = ["curl", "-q", "-sS", "--proto", "=http,https", "-m", str(REMOVAL_EVENT_SECONDS),
+        host = url.split("://", 1)[-1].split("/", 1)[0].rsplit("@", 1)[-1].split(":", 1)[0]
+        proto = "=http,https" if host in ("localhost", "127.0.0.1") else "=https"  # the key is in the header
+        cmd = ["curl", "-q", "-sS", "--proto", proto, "-m", str(REMOVAL_EVENT_SECONDS),
                "-X", "POST", "-w", "\n%{http_code}", "-H", f"@{header_file}", "--data-binary", "@-", "--", url]
         result = subprocess.run(cmd, input=json.dumps(body).encode("utf-8"),
                                 capture_output=True, timeout=REMOVAL_EVENT_SECONDS + 3)

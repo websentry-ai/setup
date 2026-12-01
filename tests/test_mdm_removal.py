@@ -165,6 +165,19 @@ def test_the_event_goes_once_per_device_key_with_the_removal_context(device, mon
     assert not any("key-shared" in a for a in argv), "the key never goes on curl's argv"
 
 
+@pytest.mark.parametrize("backend, proto", [("http://backend.test", "=https"),
+                                            ("https://backend.test", "=https"),
+                                            ("http://localhost:8080", "=http,https"),
+                                            ("http://127.0.0.1:8080", "=http,https")])
+def test_the_event_goes_over_https_except_to_this_machine(device, monkeypatch, backend, proto):
+    """The device key rides in the header, so only a local dev backend may take it over plain http."""
+    m, curl, _ = device("codex")
+    monkeypatch.setenv("UNBOUND_BACKEND_URL", backend)
+    m.record_removal("codex", MDM)
+    argv = curl.removed()[0]["argv"]
+    assert argv[argv.index("--proto") + 1] == proto
+
+
 def test_the_machine_backend_url_wins_over_config(device, monkeypatch):
     m, curl, _ = device("codex")
     monkeypatch.setenv("UNBOUND_BACKEND_URL", "https://tenant.example/")
