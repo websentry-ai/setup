@@ -188,7 +188,8 @@ class _HookRun(unittest.TestCase):
         event = {"hook_event_name": "UserPromptSubmit", "session_id": session}
         if path:
             event["transcript_path"] = path
-        unbound.append_to_audit_log({"timestamp": "2026-12-01T10:00:00Z", "event": event})
+        with patch.object(unbound, "process_user_prompt_submit", return_value=None):
+            self.hook(event)
 
     def cli_transcript(self, session, prompts):
         return _write_transcript(
@@ -217,6 +218,7 @@ class TestSessionEndWithoutTranscriptPath(_HookRun):
         _write_transcript(self.home / ".config" / "Code" / "User" / "workspaceStorage" / "abc"
                           / "GitHub.copilot-chat" / "transcripts" / (SESSION + ".jsonl"),
                           [("rename it", "renamed")])
+        self.prompt_logged(SESSION)
         self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
         self.assertEqual(self.sent_replies(), ["renamed"])
         self.assertEqual(self.errors(), [])
@@ -427,6 +429,32 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         self._evict_markers()
         self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
         self.assertEqual(len([e for e in self.sent if e.get("conversation_id") == SESSION]), 2)
+
+    def test_a_session_past_cleanup_s_bounds_sends_nothing_at_session_end(self):
+        a_path = self._cli_turns([("first", "first reply", True)])
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        self._cli_turns([("first", "first reply", True), ("second", "second reply", True)])
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        with patch.object(unbound, "KEPT_OPEN_SESSION_MARKERS", 3):
+            for index in range(5):
+                self._busy_other_session(session="o%d" % index, stops=1)
+        self.assertNotIn(SESSION, [marker["session_id"] for marker in self._markers()])
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.assertEqual(len([e for e in self.sent if e.get("conversation_id") == SESSION]), 2)
+        self.assertEqual(self.errors(), [])
+
+    def test_a_prompt_in_a_resumed_session_opens_its_marker_again(self):
+        path = self.cli_transcript(SESSION, [("first", "first reply")])
+        self.prompt_logged(SESSION, path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": path})
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.prompt_logged(SESSION, path)
+        markers = [m for m in self._markers() if m["session_id"] == SESSION]
+        self.assertEqual(len(markers), 1)
+        self.assertFalse(markers[0].get("session_ended"))
+        self.assertEqual(markers[0]["forwarded_prompt_ids"], ["u0"])
 
     def test_a_turn_with_no_stop_is_sent_though_other_sessions_sent_after_it(self):
         now = datetime.now(timezone.utc).isoformat()

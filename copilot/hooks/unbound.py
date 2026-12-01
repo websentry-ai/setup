@@ -1540,6 +1540,32 @@ def record_forwarded_tool_ids(session_id, tool_ids, text_sig=None, prompt_ids=No
     save_logs(kept)
 
 
+def open_session_marker(session_id):
+    """Give a session its marker at its first prompt, so a session with none at SessionEnd
+    is one cleanup let go of, never one that has not sent yet. A resumed session's marker
+    is opened again."""
+    if not session_id:
+        return
+    marker = get_session_marker(session_id)
+    if marker and not marker.get('session_ended'):
+        return
+    if marker:
+        record_forwarded_tool_ids(session_id, set())
+        return
+    append_to_audit_log({
+        'timestamp': datetime.now().astimezone().isoformat().replace('+00:00', 'Z'),
+        'event': {
+            'hook_event_name': FORWARDED_TOOLS_EVENT,
+            'session_id': session_id,
+            'forwarded_tool_ids': [],
+            'forwarded_prompt_ids': [],
+            'text_sig': None,
+            'usage_request_index': 0,
+            'pending_turns': [],
+        },
+    })
+
+
 def mark_session_ended(session_id):
     """Flag this session's marker as ended, so cleanup may let it go. A later Stop on a
     resumed session rewrites the marker without the flag."""
@@ -14134,6 +14160,10 @@ def main():
                 'timestamp': datetime.now().astimezone().isoformat().replace('+00:00', 'Z'),
                 'event': event,
             })
+            try:
+                open_session_marker(stop_session_key(event))
+            except Exception as exc:
+                log_error(f"copilot session marker not opened: {type(exc).__name__}", 'general')
             # No repo gate here: conversation is never gated, but this call refreshes the policy cache so the session's first gated TOOL call is enforceable.
             response = process_user_prompt_submit(event, api_key)
             _emit(json.dumps(response) if response else "{}")
@@ -14165,6 +14195,12 @@ def main():
             # Watermark key mirrors the exchange's session fallback, so get/record stay
             # consistent even when the Stop payload omits session_id.
             wm_key = stop_session_key(event)
+            if event_name == 'SessionEnd' and not get_session_marker(wm_key):
+                # Every session that prompted has a marker, so this one is past cleanup's
+                # bounds: what it sent is no longer known, and a rebuild would resend it.
+                cleanup_old_logs()
+                _emit("{}")
+                return
             already_forwarded, last_text_sig, already_prompted, usage_index = get_forwarded_state(wm_key)
             exchange, forwarded_now, text_sig, prompts_now, turn_id = build_exchange_from_transcript(
                 event.get('transcript_path'), session_id,
