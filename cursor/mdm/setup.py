@@ -2113,12 +2113,15 @@ def write_removal_receipt(context: dict) -> Path:
     windows = _removal_is_windows()
     if windows:
         _refuse_windows_links(directory)
+        # A user who made the parent could swap a locked folder for a junction before the write below.
+        if os.path.isdir(directory.parent) and _windows_owner_sid(directory.parent) not in REMOVAL_WINDOWS_OWNERS:
+            raise OSError(f"{directory.parent} is not owned by SYSTEM or Administrators")
     directory.mkdir(mode=0o755, parents=True, exist_ok=True)
     if windows:
         _refuse_windows_links(directory)
         _lock_windows_removals_dir(directory)
-        if _windows_owner_sid(directory) not in REMOVAL_WINDOWS_OWNERS:
-            raise OSError(f"{directory} is not owned by SYSTEM or Administrators")
+        if not _windows_removals_dir_trusted(directory):
+            raise OSError(f"{directory} failed its check after locking")
     else:
         if not stat.S_ISDIR(os.lstat(directory).st_mode):
             raise OSError(f"{directory} is not a directory")
@@ -2183,8 +2186,9 @@ def _receipt_is_trusted(path: Path, info) -> bool:
             and not folder.st_mode & 0o022)
 
 
-def _drop_stale_claims(directory: Path, tool_type: str) -> None:
-    """A claim a crashed run left behind is dropped after a day; a younger one may belong to a run in flight."""
+def _return_stale_claims(directory: Path, tool_type: str) -> None:
+    """A claim a killed run left behind goes back as <tool_type>.json after a day, unless a newer receipt is there;
+    a younger one may belong to a run in flight."""
     prefix = f"{tool_type}.json.sending-"
     try:
         names = os.listdir(directory)
@@ -2196,10 +2200,7 @@ def _drop_stale_claims(directory: Path, tool_type: str) -> None:
         except ValueError:
             continue
         if claimed_at is not None and time.time() - claimed_at > REMOVAL_CLAIM_MAX_AGE_SECONDS:
-            try:
-                os.unlink(directory / name)
-            except OSError:
-                pass
+            _return_claim(directory / name, tool_type)
 
 
 def _windows_removals_dir_trusted(directory: Path) -> bool:
@@ -2225,7 +2226,7 @@ def _claim_receipt(tool_type: str) -> Optional[Path]:
     directory = _removals_dir()
     if _removal_is_windows() and not _windows_removals_dir_trusted(directory):
         return None
-    _drop_stale_claims(directory, tool_type)
+    _return_stale_claims(directory, tool_type)
     claim = directory / f"{tool_type}.json.sending-{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex}"
     try:
         os.rename(directory / f"{tool_type}.json", claim)
@@ -2295,6 +2296,10 @@ def report_with_removal_receipt(tool_type: str, notify, mdm_key: Optional[str] =
         found = None
     if found and mdm_key and found[1].get("initiated_by") == "mdm":
         code = _post_mdm_removal(found[1], mdm_key, backend_url, "sent again with the MDM key")
+        if code == -1 or 400 <= code < 500:
+            why = (f"{backend_url} is not https" if code == -1
+                   else f"the backend refused the MDM key (HTTP {code})")
+            print(f"[removal] the {tool_type} removal can't show as Removed by Admin: {why}")
         if not code or not 200 <= code < 300:
             # setup/complete's device key would read it as a user removal: keep it for a run that gets through.
             print(f"[removal] the {tool_type} admin receipt waits for the next run")

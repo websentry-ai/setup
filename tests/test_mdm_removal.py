@@ -407,13 +407,16 @@ def test_a_receipt_is_not_written_through_a_link(device, tmp_path):
     assert len(curl.removed()) == 2, "the event still went"
 
 
-def _windows(m, curl, monkeypatch, owner="S-1-5-32-544"):
-    """Windows at the subprocess boundary: whoami says SYSTEM, icacls is recorded, Get-Acl answers owner."""
+def _windows(m, curl, monkeypatch, owner="S-1-5-32-544", owners=None):
+    """Windows at the subprocess boundary: whoami says SYSTEM, icacls is recorded, Get-Acl answers owner, or the
+    owner `owners` names for that path."""
     monkeypatch.setattr(m.platform, "system", lambda: "Windows")
     calls = []
+    owners = {str(p): sid for p, sid in (owners or {}).items()}
     curl.others["whoami"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout='"x","S-1-5-18"\n', stderr="")
     curl.others["icacls"] = lambda cmd: calls.append(cmd[2:]) or subprocess.CompletedProcess(cmd, 0, b"", b"")
-    curl.others["powershell"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=owner + "\n", stderr="")
+    curl.others["powershell"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=next(
+        (sid for p, sid in owners.items() if f"'{p}'" in cmd[-1]), owner) + "\n", stderr="")
     return calls
 
 
@@ -447,8 +450,33 @@ def test_windows_locks_the_folder_to_system_and_administrators(device, monkeypat
 
 def test_windows_writes_nothing_into_a_folder_that_did_not_end_up_admin_owned(device, monkeypatch):
     m, curl, removals = device("claude-code")
-    _windows(m, curl, monkeypatch, owner="S-1-5-21-1-2-3-1001")
+    _windows(m, curl, monkeypatch, owners={removals: "S-1-5-21-1-2-3-1001"})  # the parent is an admin's
     m.record_removal("claude-code", MDM)
+    assert list(removals.iterdir()) == []
+    assert len(curl.removed()) == 2, "the event still went"
+
+
+def test_windows_writes_nothing_under_a_parent_a_user_owns(device, monkeypatch):
+    """A user who made %ProgramData%\\Unbound could swap a locked removals for a junction before the write."""
+    m, curl, removals = device("claude-code")
+    calls = _windows(m, curl, monkeypatch, owners={removals.parent: "S-1-5-21-1-2-3-1001"})
+    m.record_removal("claude-code", MDM)
+    assert calls == [], "not even created and locked under that parent"
+    assert not removals.exists()
+    assert len(curl.removed()) == 2, "the event still went"
+
+
+def test_windows_writes_nothing_into_a_folder_that_fails_the_check_after_locking(device, monkeypatch):
+    m, curl, removals = device("claude-code")
+    calls = _windows(m, curl, monkeypatch)
+    real_lock = m._lock_windows_removals_dir
+
+    def lock_then_swap(directory):  # the folder is replaced by a junction right after it is locked
+        real_lock(directory)
+        _reparse_points(monkeypatch, directory)
+    monkeypatch.setattr(m, "_lock_windows_removals_dir", lock_then_swap)
+    m.record_removal("claude-code", MDM)
+    assert len(calls) == 3
     assert list(removals.iterdir()) == []
     assert len(curl.removed()) == 2, "the event still went"
 
@@ -694,20 +722,38 @@ def test_on_windows_a_failed_report_puts_the_receipt_back_by_rename(device, monk
     _only(removals, "claude-code")
 
 
-def test_a_claim_a_crashed_run_left_is_dropped_after_a_day(device, monkeypatch):
+def test_a_claim_a_killed_run_left_is_reported_after_a_day(device, monkeypatch):
+    """A run killed mid-report (a wrapper's timeout) strands its claim; after a day it goes back and is sent."""
     import time
     m, curl, removals = device("codex")
     monkeypatch.setattr(m.os, "geteuid", lambda: ME)
-    removals.mkdir(mode=0o755)
+    _, receipt = _plant(removals, "codex")
     old = removals / f"codex.json.sending-{int(time.time()) - 2 * 86400}-123-abc"
+    os.rename(removals / "codex.json", old)
     recent = removals / f"codex.json.sending-{int(time.time()) - 60}-456-def"
     other_tool = removals / f"cursor.json.sending-{int(time.time()) - 2 * 86400}-789-ghi"
-    for leftover in (old, recent, other_tool):
+    for leftover in (recent, other_tool):
         leftover.write_text("{}")
-    m.report_with_removal_receipt("codex", lambda **extra: True)
-    assert not old.exists()
+    m.report_with_removal_receipt("codex", lambda **extra: m.notify_setup_complete(
+        "device-key", "codex", backend_url="https://backend.test", **extra))
+    assert curl.posts[0]["body"]["removal"] == receipt
+    assert not old.exists() and not (removals / "codex.json").exists(), "reported, then deleted"
     assert recent.exists(), "a claim under a day old may still belong to a run in flight"
-    assert other_tool.exists(), "each tool's run cleans only its own claims"
+    assert other_tool.exists(), "each tool's run returns only its own claims"
+
+
+def test_a_stale_claim_loses_to_a_newer_receipt(device, monkeypatch):
+    import time
+    m, curl, removals = device("codex")
+    monkeypatch.setattr(m.os, "geteuid", lambda: ME)
+    path, older = _plant(removals, "codex")
+    old = removals / f"codex.json.sending-{int(time.time()) - 2 * 86400}-123-abc"
+    os.rename(path, old)
+    _, newer = _plant(removals, "codex")
+    m.report_with_removal_receipt("codex", lambda **extra: m.notify_setup_complete(
+        "device-key", "codex", backend_url="https://backend.test", **extra))
+    assert curl.posts[0]["body"]["removal"] == newer
+    assert list(removals.iterdir()) == []
 
 
 @pytest.mark.parametrize("tool", SETUP_TOOLS)
@@ -745,7 +791,22 @@ def test_an_admin_receipt_the_mdm_key_could_not_re_post_waits_for_the_next_run(s
     _only(r.removals, TOOL_TYPES[tool])
 
 
-@pytest.mark.parametrize("folder", ["a junction", "user-owned", "a junctioned parent"])
+@pytest.mark.parametrize("backend, status, says", [
+    ("http://onprem.example", 200, "http://onprem.example is not https"),
+    ("https://backend.test", 403, "the backend refused the MDM key (HTTP 403)"),
+])
+def test_a_re_post_that_can_never_land_says_why(device, monkeypatch, capsys, backend, status, says):
+    """An on-prem http tenant, or a key that isn't the org's MDM key, never shows grey: the log says why."""
+    m, curl, removals = device("antigravity")
+    monkeypatch.setattr(m.os, "geteuid", lambda: ME)
+    _plant(removals, "antigravity")
+    curl.status = status
+    m.report_with_removal_receipt("antigravity", lambda **extra: True, mdm_key="mdm-admin-key", backend_url=backend)
+    lines = [line for line in capsys.readouterr().out.splitlines() if "Removed by Admin" in line]
+    assert len(lines) == 1 and says in lines[0], lines
+
+
+@pytest.mark.parametrize("folder", ["a junction", "user-owned", "a junctioned parent", "a user-owned parent"])
 def test_on_windows_a_receipt_folder_an_admin_does_not_hold_is_left_alone(setup_run, monkeypatch, folder):
     """SYSTEM renames and deletes in this folder: one a standard user made or linked is never touched."""
     import time
@@ -755,7 +816,8 @@ def test_on_windows_a_receipt_folder_an_admin_does_not_hold_is_left_alone(setup_
     stale.write_text("{}")
     curl = Curl(monkeypatch, r.m)
     user = "S-1-5-21-1-2-3-1001"
-    owners = {str(r.removals): user} if folder == "user-owned" else {}
+    owners = {"user-owned": {str(r.removals): user},
+              "a user-owned parent": {str(r.removals.parent): user}}.get(folder, {})
     curl.others["powershell"] = lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=next(
         (sid for p, sid in owners.items() if f"'{p}'" in cmd[-1]), "S-1-5-18") + "\n", stderr="")
     monkeypatch.setattr(r.m, "_removal_is_windows", lambda: True)
@@ -813,7 +875,7 @@ SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", 
           "_removal_home_config", "_removal_post", "send_removal_events", "_lock_windows_removals_dir",
           "_removal_reparse_point", "_refuse_windows_links",
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
-          "read_removal_receipt", "report_with_removal_receipt", "_drop_stale_claims", "_claim_receipt",
+          "read_removal_receipt", "report_with_removal_receipt", "_return_stale_claims", "_claim_receipt",
           "_return_claim", "take_mdm_key", "_removal_url", "_removal_home_keys", "_post_removal",
           "_post_mdm_removal", "_windows_removals_dir_trusted",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
