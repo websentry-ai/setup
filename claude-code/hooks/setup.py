@@ -1313,8 +1313,12 @@ def _backfill_mark_repositories(entry) -> None:
     for block in content:
         if not (isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('input'), dict)):
             continue
+        tool_input, command = block['input'], block['input'].get('command')
+        # A PowerShell command is read in PowerShell's own shape first, as the live hook does.
+        if block.get('name') == 'PowerShell' and isinstance(command, str) and hasattr(hook, '_transfer_powershell_text'):
+            tool_input = {**tool_input, 'command': hook._transfer_powershell_text(command)}
         try:
-            project, _, shell_dir = hook._repo_for_tool_use(block.get('name'), block['input'], shell_dir, _BACKFILL_ROOTS)
+            project, _, shell_dir = hook._repo_for_tool_use(block.get('name'), tool_input, shell_dir, _BACKFILL_ROOTS)
         except Exception:
             project = None
         if project:

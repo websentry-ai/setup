@@ -155,6 +155,19 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
                 sessions, _ = self._run(up)
                 self.assertEqual(self._marks(sessions, "multi"), ["acme/other", "acme/other"])
 
+    def test_a_powershell_call_is_read_in_powershell_shape_as_the_live_hook_does(self):
+        # A ; inside an @{ } hashtable separates its entries, so that cd never runs; a real one still moves the call.
+        stored = _call(0, self.web, "PowerShell", {"command": f"$opts = @{{a=1; cd {self.other}; b=2}}; git push"})
+        stored["message"]["content"].append({"type": "tool_use", "id": "toolu_ps_push", "name": "PowerShell",
+                                             "input": {"command": "git push"}})
+        moved = _call(1, self.web, "PowerShell", {"command": f"cd {self.other}; git push"})
+        _transcript(self.home / ".claude" / "projects" / "p" / "ps.jsonl", "ps", [stored, moved])
+        self._install_hook()
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__):
+                sessions, _ = self._run(up)
+                self.assertEqual(self._marks(sessions, "ps"), ["acme/web", "acme/web", "acme/other"])
+
     def test_the_hook_is_never_loaded_as_root(self):
         self._install_hook()
         for up in (setup, mdm):
