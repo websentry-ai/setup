@@ -307,14 +307,46 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
                    and log["event"].get("session_id") == SESSION]
         self.assertEqual(len(prompts), 1, "the resumed session's prompt was evicted")
 
+    def _markers(self):
+        return [log["event"] for log in unbound.load_existing_logs()
+                if log["event"].get("hook_event_name") == unbound.FORWARDED_TOOLS_EVENT]
+
     def test_the_log_stays_bounded(self):
-        for index in range(30):
-            path = self.cli_transcript("s%d" % index, [("p", "r")])
-            self.hook({"hook_event_name": "Stop", "session_id": "s%d" % index,
-                       "transcript_path": path})
-        # The newest session's rows, plus one Stop and one marker for each of the 20 before it.
+        with patch.object(unbound, "KEPT_OPEN_SESSION_MARKERS", 5):
+            for index in range(30):
+                path = self.cli_transcript("s%d" % index, [("p", "r")])
+                self.hook({"hook_event_name": "Stop", "session_id": "s%d" % index,
+                           "transcript_path": path})
+        self.assertEqual(len(self._markers()), 5)
+        # The newest session's rows, plus one Stop for each of the 20 before it.
         self.assertLessEqual(len(unbound.load_existing_logs()),
-                             unbound.AUDIT_LOG_TOTAL_LIMIT + 40)
+                             unbound.AUDIT_LOG_TOTAL_LIMIT + 20 + 5)
+
+    def test_ended_sessions_keep_only_the_newest_markers(self):
+        for index in range(unbound.KEPT_SESSION_MARKERS + 5):
+            session = "s%d" % index
+            path = self.cli_transcript(session, [("p", "r")])
+            self.hook({"hook_event_name": "Stop", "session_id": session, "transcript_path": path})
+            self.hook({"hook_event_name": "SessionEnd", "sessionId": session})
+        markers = self._markers()
+        self.assertEqual(len(markers), unbound.KEPT_SESSION_MARKERS)
+        self.assertTrue(all(marker.get("session_ended") for marker in markers))
+
+    def test_an_open_session_marker_older_than_the_age_bound_is_dropped(self):
+        unbound.save_logs([{"timestamp": "2020-01-01T00:00:00Z", "event": {
+            "hook_event_name": unbound.FORWARDED_TOOLS_EVENT, "session_id": "old",
+            "forwarded_tool_ids": [], "forwarded_prompt_ids": ["u0"]}}])
+        self._busy_other_session(session="fresh", stops=8)
+        self.assertEqual([marker["session_id"] for marker in self._markers()], ["fresh"])
+
+    def test_a_resumed_session_s_marker_is_open_again(self):
+        path = self.cli_transcript(SESSION, [("first", "first reply")])
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": path})
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.assertTrue(self._markers()[-1].get("session_ended"))
+        self.cli_transcript(SESSION, [("first", "first reply"), ("second", "second reply")])
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": path})
+        self.assertFalse(self._markers()[-1].get("session_ended"))
 
     def test_the_active_session_stays_bounded_while_another_keeps_its_stop(self):
         # B's retained Stop keeps two sessions in the log, which must not exempt A from the limit.
@@ -328,18 +360,14 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
                 if log["event"].get("hook_event_name") != unbound.FORWARDED_TOOLS_EVENT]
         self.assertLessEqual(len(rows), unbound.AUDIT_LOG_TOTAL_LIMIT + unbound.KEPT_SESSION_STOPS)
 
-    def test_a_turn_whose_marker_was_evicted_is_resent_under_its_own_turn_id(self):
-        # The backend keys a turn on turn_request_id, so this re-send updates the first row.
-        a_path = self.cli_transcript(SESSION, [("first", "first reply")])
+    def test_a_failed_stop_send_is_sent_at_session_end(self):
+        a_path = self._cli_turns([("first", "first reply", True)])
         self.prompt_logged(SESSION, a_path)
-        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
-        for index in range(unbound.KEPT_SESSION_MARKERS + 2):
-            self._busy_other_session(session="o%d" % index, stops=1)
+        with patch.object(unbound, "send_to_api", return_value=False):
+            self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        self._evict_markers()
         self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
-        sends = [exchange["turn_request_id"] for exchange in self.sent
-                 if any(m.get("content") == "first reply" for m in exchange["messages"])]
-        self.assertEqual(len(sends), 2)
-        self.assertEqual(len(set(sends)), 1)
+        self.assertEqual(self.sent_replies().count("first reply"), 1)
 
     def _cli_turns(self, turns):
         """A CLI transcript as the CLI writes it: each (prompt, reply, stopped) turn, with the
@@ -358,10 +386,12 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         return str(path)
 
     def _evict_markers(self):
+        # More sessions than the ended-session marker bound, each of them ended.
         for index in range(unbound.KEPT_SESSION_MARKERS + 2):
             self._busy_other_session(session="o%d" % index, stops=1)
+            self.hook({"hook_event_name": "SessionEnd", "sessionId": "o%d" % index})
 
-    def test_an_evicted_session_s_stopped_turns_are_not_rebuilt_as_one(self):
+    def test_an_open_session_s_sent_turns_are_not_sent_again_after_other_sessions(self):
         a_path = self._cli_turns([("first", "first reply", True)])
         self.prompt_logged(SESSION, a_path)
         self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
@@ -372,7 +402,7 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         sends = [e for e in self.sent if e.get("conversation_id") == SESSION]
         self.assertEqual(len(sends), 2)
 
-    def test_an_evicted_session_sends_only_its_unstopped_last_turn(self):
+    def test_an_open_session_sends_only_its_unstopped_last_turn_after_other_sessions(self):
         a_path = self._cli_turns([("first", "first reply", True)])
         self.prompt_logged(SESSION, a_path)
         self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
@@ -384,6 +414,19 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
                          ["second"])
         self.assertEqual(last["turn_request_id"], unbound.build_turn_request_id(SESSION, "u1"))
         self.assertEqual(self.sent_replies().count("first reply"), 1)
+
+    def test_an_open_vscode_session_s_sent_turns_are_not_sent_again_after_other_sessions(self):
+        # VS Code's transcript logs no hook runs, so only the marker says what was sent.
+        transcript = (self.home / ".config" / "Code" / "User" / "workspaceStorage" / "h"
+                      / "GitHub.copilot-chat" / "transcripts" / (SESSION + ".jsonl"))
+        path = _write_transcript(transcript, [("first", "first reply")])
+        self.prompt_logged(SESSION, path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": path})
+        _write_transcript(transcript, [("first", "first reply"), ("second", "second reply")])
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": path})
+        self._evict_markers()
+        self.hook({"hook_event_name": "SessionEnd", "sessionId": SESSION})
+        self.assertEqual(len([e for e in self.sent if e.get("conversation_id") == SESSION]), 2)
 
     def test_a_turn_with_no_stop_is_sent_though_other_sessions_sent_after_it(self):
         now = datetime.now(timezone.utc).isoformat()

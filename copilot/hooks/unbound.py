@@ -15,7 +15,7 @@ import posixpath
 import stat
 import subprocess
 from pathlib import Path, PureWindowsPath
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import tempfile
 import time
 import hashlib
@@ -156,8 +156,12 @@ AUDIT_LOG_TOTAL_LIMIT = 100
 # Cleanup keeps the newest Stop of this many other sessions: it is the only row naming a
 # session's transcript and the floor of its next usage window.
 KEPT_SESSION_STOPS = 20
-# Cleanup keeps the consolidated forwarded marker of this many sessions.
+# Cleanup keeps the consolidated forwarded marker of this many ended sessions.
 KEPT_SESSION_MARKERS = 20
+# A session's marker is all that records which of its turns were sent, so an open session
+# keeps it until its SessionEnd, within these bounds for sessions that never end cleanly.
+KEPT_OPEN_SESSION_MARKERS = 100
+OPEN_SESSION_MARKER_MAX_AGE_DAYS = 7
 # Sentinel hook_event_name for the agent-audit.log rows that record which toolCallIds
 # were already forwarded, so a later Stop sends only new tool calls. Not a real Copilot
 # event: every existing reader filters by its own event name and skips it, and
@@ -1380,8 +1384,8 @@ def cleanup_old_logs():
     audit log exceeds AUDIT_LOG_TOTAL_LIMIT. The _unbound_forwarded watermark markers are
     handled separately: excluded from session grouping (their key is transcript-derived,
     not the payload session_id, so they must not be mistaken for a distinct session) and
-    always retained (last few sessions' consolidated markers), so a long session's dedup
-    state is never evicted. Each other session keeps its newest Stop for the same reason:
+    kept by _kept_markers: an open session's until it ends, so its dedup state is never
+    evicted while it can still send. Each other session keeps its newest Stop for the same reason:
     sessionEnd carries no transcript path, and that row is where it is recovered from."""
     logs = load_existing_logs()
 
@@ -1425,9 +1429,28 @@ def cleanup_old_logs():
         kept = set(range(len(entries)))
     # Every other session's newest Stop, bounded to the most recent sessions.
     kept.update(sorted(set(newest_stop.values()) - kept)[-KEPT_SESSION_STOPS:])
-    # Always keep the watermark markers (one small consolidated row per session; the
-    # active session's is always the newest), bounded to the most recent sessions.
-    save_logs([entries[index] for index in sorted(kept)] + markers[-KEPT_SESSION_MARKERS:])
+    # Watermark markers: an ended session's only matter for a resume, so the most recent
+    # few; an open session's until it ends, within an age and count bound.
+    save_logs([entries[index] for index in sorted(kept)] + _kept_markers(markers))
+
+
+def _kept_markers(markers):
+    cutoff = datetime.now(timezone.utc) - timedelta(days=OPEN_SESSION_MARKER_MAX_AGE_DAYS)
+    ended, open_ = [], []
+    for index, marker in enumerate(markers):
+        if marker.get('event', {}).get('session_ended'):
+            ended.append(index)
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(marker.get('timestamp')).replace('Z', '+00:00'))
+            if stamp.tzinfo is None:
+                stamp = stamp.astimezone()
+        except ValueError:
+            stamp = None
+        if stamp is None or stamp >= cutoff:
+            open_.append(index)
+    kept = set(ended[-KEPT_SESSION_MARKERS:]) | set(open_[-KEPT_OPEN_SESSION_MARKERS:])
+    return [markers[index] for index in sorted(kept)]
 
 
 def get_forwarded_state(session_id):
@@ -1515,6 +1538,23 @@ def record_forwarded_tool_ids(session_id, tool_ids, text_sig=None, prompt_ids=No
         },
     })
     save_logs(kept)
+
+
+def mark_session_ended(session_id):
+    """Flag this session's marker as ended, so cleanup may let it go. A later Stop on a
+    resumed session rewrites the marker without the flag."""
+    if not session_id:
+        return
+    logs = load_existing_logs()
+    for log in reversed(logs):
+        event = log.get('event', {})
+        if (event.get('hook_event_name') == FORWARDED_TOOLS_EVENT
+                and event.get('session_id') == session_id):
+            if event.get('session_ended'):
+                return
+            log['event'] = dict(event, session_ended=True)
+            save_logs(logs)
+            return
 
 
 def get_recent_user_prompts_for_session(session_id, n):
@@ -12043,7 +12083,7 @@ def get_turn_usage(transcript_path, conversation_id, previous_stop, turn_end, us
 
 def build_exchange_from_transcript(transcript_path, fallback_session_id, session_start_model=None,
                                    cwd=None, already_forwarded=None, already_prompted=None,
-                                   expect_turn=True, unrecorded=False):
+                                   expect_turn=True):
     """Parse a Copilot JSONL transcript into a cursor-style LLM exchange.
 
     `cwd` (the hook event's working directory) seeds shell-dir tracking for
@@ -12059,8 +12099,7 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
     toolCallIds included this time and text_sig fingerprints the turn's text — the caller
     records them only after a successful send, so a failed send simply retries.
     `expect_turn` is False at session end, where every turn already being reported is the
-    usual case rather than an error. `unrecorded` means nothing records what this session
-    sent, so a prompt that a Stop hook the CLI logged here already saw counts as reported."""
+    usual case rather than an error."""
     already_forwarded = already_forwarded or set()
     already_prompted = already_prompted or set()
     if not transcript_path or not os.path.exists(transcript_path):
@@ -12096,14 +12135,6 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
     turn_start_index = -1
     turn_prompts = []
     turn_prompt_ids = set()
-    # The CLI logs each hook run in this file before the hook reads it; VS Code logs none.
-    last_stop_index = -1
-    if unrecorded:
-        for i, entry in enumerate(entries):
-            if (isinstance(entry, dict) and entry.get('type') == 'hook.start'
-                    and isinstance(entry.get('data'), dict)
-                    and entry['data'].get('hookType') == 'agentStop'):
-                last_stop_index = i
     # The turn is every prompt not yet reported. Position in the transcript cannot decide
     # this: a prompt typed mid-turn lands inside the open agent turn in the CLI and outside
     # it in VS Code, and Copilot narrates progress as assistant text, so neither the agent
@@ -12132,7 +12163,7 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
             # Stop re-selects it and re-uploads its text with the current turn. Keyed the
             # same way turn_id is when its id is missing.
             message_id = turn_prompt_id(entry, conversation_id, i, content)
-            if message_id in already_prompted or i < last_stop_index:
+            if message_id in already_prompted:
                 continue
             if turn_start_index < 0:
                 turn_start_index = i
@@ -14142,9 +14173,6 @@ def main():
                 already_forwarded=already_forwarded,
                 already_prompted=already_prompted,
                 expect_turn=(event_name == 'Stop'),
-                # Cleanup evicts a long-idle session's marker; the rebuild must still be
-                # only the turn its Stop never sent, keyed as that Stop would have.
-                unrecorded=(event_name == 'SessionEnd' and not get_session_marker(wm_key)),
             )
             # Resolved before the send gate so a turn whose tokens landed too late for its
             # own Stop can ride this one. A Stop with nothing new builds no exchange at all,
@@ -14224,6 +14252,8 @@ def main():
             elif still_pending != was_pending:
                 # Nothing new this Stop, but some turns settled; drop just those.
                 record_forwarded_tool_ids(wm_key, set(), None, None, None, still_pending)
+            if event_name == 'SessionEnd':
+                mark_session_ended(wm_key)
             cleanup_old_logs()
 
         # Output required by Copilot hooks
