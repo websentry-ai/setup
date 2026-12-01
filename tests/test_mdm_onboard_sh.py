@@ -277,7 +277,7 @@ def test_clear_ignores_the_frontend_url(sandbox):
     result = sandbox.run("--clear", "--frontend-url", TENANT_FRONTEND)
     assert result.returncode == 0, result.stderr
     assert "UNBOUND_CLEAR_OK" in result.stdout
-    assert sandbox.hook_calls() == [["clear"]]
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]]
     assert not sandbox.prefix.exists()
 
 
@@ -285,7 +285,7 @@ def test_jamf_clear_ignores_parameter_11(sandbox):
     result = sandbox.run(*jamf("K", "", "", "", "clear", "", "", TENANT_FRONTEND))
     assert result.returncode == 0, result.stderr
     assert "UNBOUND_CLEAR_OK" in result.stdout
-    assert sandbox.hook_calls() == [["clear"]]
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]]
 
 
 @pytest.mark.parametrize("backend, expected", [

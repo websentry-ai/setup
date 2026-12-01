@@ -605,6 +605,9 @@ def parse_args(argv: list) -> tuple:
             is_clear = True
         mdm_args.append(token)
         i += 1
+    # Each installer reports an unattended root clear with this flag as an admin removal.
+    if is_clear and "--initiated-by" not in mdm_args:
+        mdm_args += ["--initiated-by", "mdm"]
     return api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings
 
 

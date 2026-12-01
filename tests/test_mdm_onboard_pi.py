@@ -399,7 +399,7 @@ def test_clear_always_runs_the_pi_step_without_asking_detection(monkeypatch, cap
 
     assert code == 0
     assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent"]
-    assert calls[-1][2] == ["--clear"]
+    assert calls[-1][2] == ["--clear", "--initiated-by", "mdm"]
     out = capsys.readouterr().out
     assert "Pi Coding Agent" in out
     assert "(skipped)" not in out

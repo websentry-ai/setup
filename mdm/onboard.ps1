@@ -184,6 +184,8 @@ function Main {
 
         if ($Clear) {
             $pythonArgs += "--clear"
+            $pythonArgs += "--initiated-by"
+            $pythonArgs += "mdm"
         } else {
             $pythonArgs += "--api-key"
             $pythonArgs += $ApiKey

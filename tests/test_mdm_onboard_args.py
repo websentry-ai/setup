@@ -37,7 +37,28 @@ def test_clear_still_works_with_a_stale_discovery_key():
         ["--clear", "--discovery-key", "STALE"])
     assert is_clear
     assert discovery_key == "STALE"
-    assert mdm_args == ["--clear"]
+    assert mdm_args == ["--clear", "--initiated-by", "mdm"]
+
+
+def test_every_tool_s_clear_is_marked_as_the_mdm_s(monkeypatch):
+    """Each installer reports an unattended root clear with this flag as an admin removal."""
+    calls = {}
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args: calls.setdefault(name, args) or True)
+    monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--clear"])
+    assert onboard.main() == 0
+    assert len(calls) == len(onboard.TOOLS) + 1  # pi's clear always runs
+    assert all(args == ["--clear", "--initiated-by", "mdm"] for args in calls.values()), calls
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (["--clear", "--initiated-by", "mdm"], ["--clear", "--initiated-by", "mdm"]),  # onboard.ps1 passes it
+    (["--clear", "--initiated-by", "user"], ["--clear", "--initiated-by", "user"]),
+    (["--api-key", "K"], ["--api-key", "K"]),  # only a clear is a removal
+])
+def test_the_flag_is_added_once_and_only_to_a_clear(argv, expected):
+    assert onboard.parse_args(argv)[2] == expected
 
 
 def test_api_key_and_backend_url_still_pass_through():

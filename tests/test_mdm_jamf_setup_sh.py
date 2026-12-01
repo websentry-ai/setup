@@ -175,11 +175,12 @@ def test_frontend_url_reaches_setup_as_one_unexpanded_argument(sandbox):
 
 
 @pytest.mark.parametrize("key", ["K", ""])
-def test_clear_tears_down_without_network(sandbox, key):
+def test_clear_marks_the_removal_as_the_mdm_s_and_sends_nothing_itself(sandbox, key):
+    """The binary's clear sends the uninstall event, with the device keys it finds; the script sends nothing."""
     result = sandbox.run(*jamf(key, "", "", "", "clear"))
     assert result.returncode == 0, result.stderr
     assert "UNBOUND_CLEAR_OK" in result.stdout
-    assert sandbox.hook_calls() == [["clear"]]
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]]
     assert not sandbox.prefix.exists()
     assert sandbox.curl_calls() == []
 

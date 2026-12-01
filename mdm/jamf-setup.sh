@@ -82,7 +82,7 @@ is_skip_managed_token() { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower
 
 if is_clear_token "${8:-}"; then
   CURRENT_STEP="clear"
-  if [[ -x "$HOOK" ]] && run_with_timeout 300 "$HOOK" clear; then
+  if [[ -x "$HOOK" ]] && run_with_timeout 300 "$HOOK" clear --initiated-by mdm; then
     echo "binary teardown complete"
   else
     echo "binary unavailable or failed; removing runtime files only"

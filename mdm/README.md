@@ -73,3 +73,5 @@ sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)" --clear
 ```bash
 sudo python3 -c "$(curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/mdm/onboard.py)" --clear
 ```
+
+A clear passes `--initiated-by mdm` to every tool. Each tool first tells the backend it was removed. A run by the MDM agent (root, no `sudo`, no terminal) shows on the dashboard as Removed by Admin. A run from a terminal, as above, shows as Uninstalled.
