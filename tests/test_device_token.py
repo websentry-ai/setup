@@ -351,3 +351,18 @@ def test_windows_mdm_reports_a_failed_device_token_env_write(tmp_path, monkeypat
     r = _windows_mdm_run(tool, tmp_path, monkeypatch, {}, set_ok=False)
     assert r() is False
     assert (r.report["status"], r.report["reason"]) == ("deferred", "Failed to set UNBOUND_DEVICE_TOKEN")
+
+
+@pytest.mark.parametrize("tool", sorted(MDM_SETUPS))
+def test_windows_mdm_reports_a_setx_that_exits_nonzero(monkeypatch, tool):
+    # setx can exit 1 without raising (access denied, value too long); that is a failed write, not a success.
+    mdm = _load(MDM_SETUPS[tool], f"token_mdm_setx_{tool.replace('-', '_')}")
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Windows")
+
+    def setx(argv, *a, check=False, **k):
+        if check:
+            raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 1, b"", b"ERROR: Access to the registry path is denied.")
+
+    monkeypatch.setattr(mdm.subprocess, "run", setx)
+    assert mdm.set_device_token_env_on_windows("k") is False

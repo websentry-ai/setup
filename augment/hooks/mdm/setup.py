@@ -475,10 +475,13 @@ def set_env_var_for_user(username: str, home_dir: Path, var_name: str, value: st
     if system == "windows":
         debug_print(f"Writing to system registry (Windows)")
         try:
-            subprocess.run(
+            result = subprocess.run(
                 ["setx", var_name, value, "/M"],
                 check=False, capture_output=True, timeout=10,
             )
+            if result.returncode != 0:
+                debug_print(f"setx exited {result.returncode} setting {var_name} on Windows")
+                return False, False
             debug_print(f"Set {var_name} system-wide on Windows")
             return True, True
         except Exception as e:
