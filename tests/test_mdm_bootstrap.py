@@ -23,8 +23,10 @@ ARGV_SCRIPT_LIMIT = 120 * 1024
 BOOTSTRAP_LIMIT = 10 * 1024
 RAW_LINE = '_RAW_SETUP = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main"'
 
-# binary/ holds build output with vendored copies of the installers.
-INSTALLERS = sorted(p for p in REPO.glob("*/**/mdm/setup.py") if p.relative_to(REPO).parts[0] != "binary")
+INSTALLERS = sorted(
+    p for p in REPO.glob("*/**/mdm/setup.py")
+    if not {"node_modules", "binary", "tests"} & set(p.relative_to(REPO).parts)
+)
 TOOL_PATHS = [str(p.parent.parent.relative_to(REPO)) for p in INSTALLERS]
 TEMPLATE = (REPO / "claude-code/hooks/mdm/bootstrap.py").read_text(encoding="utf-8")
 
