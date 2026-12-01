@@ -153,6 +153,9 @@ POLICY_CHECK_FAILURE_DEFAULT = 'allow'
 POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
+# Cleanup keeps the newest Stop of this many other sessions: it is the only row naming a
+# session's transcript and the floor of its next usage window.
+KEPT_SESSION_STOPS = 20
 # Sentinel hook_event_name for the agent-audit.log rows that record which toolCallIds
 # were already forwarded, so a later Stop sends only new tool calls. Not a real Copilot
 # event: every existing reader filters by its own event name and skips it, and
@@ -692,9 +695,32 @@ def _copilot_transcript_path(event):
         return None
     try:
         candidate = _copilot_home() / 'session-state' / session_id / 'events.jsonl'
-        return str(candidate) if candidate.is_file() else None
+        if candidate.is_file():
+            return str(candidate)
     except OSError:
         return None
+    return _vscode_transcript_on_disk(session_id)
+
+
+def _vscode_transcript_on_disk(session_id):
+    """VS Code Copilot Chat's transcript for this session, from the layout setup's backfill
+    reads: <user dir>/workspaceStorage/<workspace>/GitHub.copilot-chat/transcripts/<id>.jsonl."""
+    if not _safe_path_component(session_id):
+        return None
+    found = []
+    for user_dir in _vscode_user_dirs():
+        try:
+            workspaces = list((user_dir / 'workspaceStorage').iterdir())
+        except OSError:
+            continue
+        for workspace in workspaces:
+            candidate = workspace / 'GitHub.copilot-chat' / 'transcripts' / (session_id + '.jsonl')
+            if _is_regular_file(candidate):
+                try:
+                    found.append((candidate.stat().st_mtime_ns, str(candidate)))
+                except OSError:
+                    continue
+    return max(found)[1] if found else None
 
 
 def _skill_policy_loaded_facts(event):
@@ -1353,7 +1379,8 @@ def cleanup_old_logs():
     handled separately: excluded from session grouping (their key is transcript-derived,
     not the payload session_id, so they must not be mistaken for a distinct session) and
     always retained (last few sessions' consolidated markers), so a long session's dedup
-    state is never evicted."""
+    state is never evicted. Each other session keeps its newest Stop for the same reason:
+    sessionEnd carries no transcript path, and that row is where it is recovered from."""
     logs = load_existing_logs()
 
     if len(logs) <= AUDIT_LOG_TOTAL_LIMIT:
@@ -1370,25 +1397,35 @@ def cleanup_old_logs():
     # the next window would lose its lower bound and recount the session from the start.
     # The two agree whenever session_id is present: for both surfaces the transcript path
     # ends in the session id.
+    # A session that ended without a turn logs only its SessionEnd, so that row must not
+    # make it the most recent session and evict the one still running.
     session_order = []
     seen_sessions = set()
-    for log in entries:
-        session_id = stop_session_key(log.get('event', {}))
-        if session_id and session_id not in seen_sessions:
+    newest_stop = {}
+    for index, log in enumerate(entries):
+        event = log.get('event', {})
+        session_id = stop_session_key(event)
+        if not session_id:
+            continue
+        if event.get('hook_event_name') == 'Stop':
+            newest_stop[session_id] = index
+        if event.get('hook_event_name') != 'SessionEnd' and session_id not in seen_sessions:
             session_order.append(session_id)
             seen_sessions.add(session_id)
 
     if len(session_order) > 1:
         most_recent_session = session_order[-1]
-        kept = [log for log in entries
-                if stop_session_key(log.get('event', {})) == most_recent_session]
+        kept = {index for index, log in enumerate(entries)
+                if stop_session_key(log.get('event', {})) == most_recent_session}
     elif len(entries) > AUDIT_LOG_TOTAL_LIMIT:
-        kept = entries[-AUDIT_LOG_TOTAL_LIMIT:]
+        kept = set(range(len(entries) - AUDIT_LOG_TOTAL_LIMIT, len(entries)))
     else:
-        kept = entries
+        kept = set(range(len(entries)))
+    # Every other session's newest Stop, bounded to the most recent sessions.
+    kept.update(sorted(set(newest_stop.values()) - kept)[-KEPT_SESSION_STOPS:])
     # Always keep the watermark markers (one small consolidated row per session; the
     # active session's is always the newest), bounded to the most recent sessions.
-    save_logs(kept + markers[-20:])
+    save_logs([entries[index] for index in sorted(kept)] + markers[-20:])
 
 
 def get_forwarded_state(session_id):
@@ -12003,7 +12040,8 @@ def get_turn_usage(transcript_path, conversation_id, previous_stop, turn_end, us
 
 
 def build_exchange_from_transcript(transcript_path, fallback_session_id, session_start_model=None,
-                                   cwd=None, already_forwarded=None, already_prompted=None):
+                                   cwd=None, already_forwarded=None, already_prompted=None,
+                                   expect_turn=True):
     """Parse a Copilot JSONL transcript into a cursor-style LLM exchange.
 
     `cwd` (the hook event's working directory) seeds shell-dir tracking for
@@ -12017,7 +12055,9 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
     earlier Stops of this session (from the audit-log markers); tool calls in it are
     skipped so only NEW ones ride each request. Returns (exchange, forwarded_now, text_sig) where forwarded_now is the set of
     toolCallIds included this time and text_sig fingerprints the turn's text — the caller
-    records them only after a successful send, so a failed send simply retries."""
+    records them only after a successful send, so a failed send simply retries.
+    `expect_turn` is False at session end, where every turn already being reported is the
+    usual case rather than an error."""
     already_forwarded = already_forwarded or set()
     already_prompted = already_prompted or set()
     if not transcript_path or not os.path.exists(transcript_path):
@@ -12090,7 +12130,8 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
             turn_prompt_ids.add(message_id)
 
     if turn_start_index < 0:
-        log_error(f"transcript turn start not found in {len(entries)} entries", 'transcript')
+        if expect_turn:
+            log_error(f"transcript turn start not found in {len(entries)} entries", 'transcript')
         return None, set(), None, set(), None
 
     # One message, not one per prompt: the backend keeps only the last user message.
@@ -14071,9 +14112,14 @@ def main():
             # its model attribution.
             session_id = event.get('session_id') or event.get('sessionId')
             if event_name == 'SessionEnd' and not event.get('transcript_path'):
-                recovered = _transcript_path_for_session(event)
-                if recovered:
-                    event = dict(event, transcript_path=recovered)
+                recovered = _copilot_transcript_path(event)
+                if not recovered:
+                    # sessionEnd never carries a transcript path, and with none logged or
+                    # on disk the session had no turn to send.
+                    cleanup_old_logs()
+                    _emit("{}")
+                    return
+                event = dict(event, transcript_path=recovered)
             # Watermark key mirrors the exchange's session fallback, so get/record stay
             # consistent even when the Stop payload omits session_id.
             wm_key = stop_session_key(event)
@@ -14084,6 +14130,7 @@ def main():
                 cwd=event.get('cwd'),
                 already_forwarded=already_forwarded,
                 already_prompted=already_prompted,
+                expect_turn=(event_name == 'Stop'),
             )
             # Resolved before the send gate so a turn whose tokens landed too late for its
             # own Stop can ride this one. A Stop with nothing new builds no exchange at all,

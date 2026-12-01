@@ -722,14 +722,17 @@ class TestCleanupKeepsTheUsageFloor(unittest.TestCase):
         return {"timestamp": ts, "event": event}
 
     def test_a_stop_without_session_id_survives_cleanup(self):
-        logs = [self._stop("t0", "other-session", self.OTHER),
+        logs = [self._stop("t-1", "other-session", self.OTHER),
+                self._stop("t0", "other-session", self.OTHER),
                 self._stop("t1", SESSION, self.CLI),
                 self._stop("t2", None, self.CLI),
                 self._stop("t3", SESSION, self.CLI)]
         kept = self._run_cleanup(logs)
         stamps = [log["timestamp"] for log in kept]
         self.assertIn("t2", stamps)
-        self.assertNotIn("t0", stamps)
+        # The other session keeps only its newest Stop, which names its transcript.
+        self.assertNotIn("t-1", stamps)
+        self.assertIn("t0", stamps)
 
     def test_the_floor_still_resolves_after_cleanup(self):
         logs = [self._stop("t0", "other-session", self.OTHER),
