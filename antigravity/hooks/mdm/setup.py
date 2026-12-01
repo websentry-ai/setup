@@ -1535,13 +1535,15 @@ def _receipt_is_trusted(path: Path, info) -> bool:
             and not folder.st_mode & 0o022)
 
 
-def read_removal_receipt(tool_type: str) -> Optional[Tuple[Path, dict]]:
-    """(path, receipt) an earlier MDM clear left for tool_type, or None when there is none to trust."""
+def read_removal_receipt(tool_type: str) -> Optional[Tuple[Path, dict, tuple]]:
+    """(path, receipt, the file's (st_dev, st_ino)) an earlier MDM clear left for tool_type, or None when
+    there is none to trust."""
     path = _removals_dir() / f"{tool_type}.json"
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(str(path), flags), "rb") as f:
-            if not _receipt_is_trusted(path, os.fstat(f.fileno())):
+            info = os.fstat(f.fileno())
+            if not _receipt_is_trusted(path, info):
                 print(f"[removal] ignored {path}: not written by an admin")
                 return None
             receipt = json.loads(f.read(REMOVAL_MAX_BYTES).decode("utf-8"))
@@ -1553,7 +1555,7 @@ def read_removal_receipt(tool_type: str) -> Optional[Tuple[Path, dict]]:
     if not isinstance(receipt, dict) or receipt.get("tool_type") != tool_type:
         print(f"[removal] ignored {path}: not a {tool_type} receipt")
         return None
-    return path, receipt
+    return path, receipt, (info.st_dev, info.st_ino)
 
 
 def report_with_removal_receipt(tool_type: str, notify):
@@ -1566,12 +1568,21 @@ def report_with_removal_receipt(tool_type: str, notify):
         found = None
     result = notify(**({"removal": found[1]} if found else {}))
     if found and result is True:
-        try:
-            os.unlink(found[0])
-            print(f"[removal] reported and removed {found[0]}")
-        except OSError as e:
-            print(f"[removal] reported, but {found[0]} stays: {e}")
+        _drop_reported_receipt(*found)
     return result
+
+
+def _drop_reported_receipt(path: Path, receipt: dict, identity: tuple) -> None:
+    """Delete the receipt just reported, unless a clear has replaced it since: that one waits for the next run."""
+    try:
+        now = os.lstat(path)
+        if (now.st_dev, now.st_ino) != identity:
+            print(f"[removal] reported; {path} was replaced since, so it stays for the next run")
+            return
+        os.unlink(path)
+        print(f"[removal] reported and removed {path}")
+    except OSError as e:
+        print(f"[removal] reported, but {path} stays: {e}")
 
 
 def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = "https://backend.getunbound.ai", install_state: Optional[str] = None, serial_number: Optional[str] = None,

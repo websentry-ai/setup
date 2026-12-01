@@ -449,6 +449,23 @@ def test_setup_complete_carries_the_receipt_and_says_whether_it_landed(device, m
     assert path.exists() is kept
 
 
+@pytest.mark.parametrize("tool", TOOLS)
+def test_a_receipt_replaced_while_the_report_is_in_flight_survives(device, monkeypatch, tool):
+    """A clear that overlaps this setup replaces the receipt; the older one's 2xx must not delete the newer."""
+    m, curl, removals = device(tool)
+    monkeypatch.setattr(m.os, "geteuid", lambda: ME)  # the planted receipt is the test user's
+    path, older = _plant(removals, TOOL_TYPES[tool])
+    newer = dict(older, removal_id=str(uuid.uuid4()))
+
+    def notify(**extra):
+        m.write_removal_receipt(newer)  # the overlapping clear lands mid-request
+        return m.notify_setup_complete("device-key", TOOL_TYPES[tool], backend_url="https://backend.test", **extra)
+
+    m.report_with_removal_receipt(TOOL_TYPES[tool], notify)
+    assert curl.posts[0]["body"]["removal"] == older
+    assert json.loads(path.read_text()) == newer, "the newer receipt waits for the next run"
+
+
 # --- pi's clear and setup, end to end ---------------------------------------------------------------
 
 def test_pi_clear_tells_the_backend_before_it_removes_the_extension(device, monkeypatch, tmp_path):
@@ -468,7 +485,7 @@ SHARED = ("_removals_dir", "_removal_is_windows", "_running_as_windows_system", 
           "_removal_initiated_by", "_console_user", "_removal_local_user", "_removal_id", "removal_context",
           "_removal_home_config", "_removal_post", "send_removal_events", "_lock_windows_removals_dir",
           "write_removal_receipt", "record_removal", "_windows_owner_sid", "_receipt_is_trusted",
-          "read_removal_receipt", "report_with_removal_receipt",
+          "read_removal_receipt", "report_with_removal_receipt", "_drop_reported_receipt",
           "REMOVAL_DIRS", "REMOVAL_EVENT_SECONDS", "REMOVAL_MAX_BYTES", "REMOVAL_DEFAULT_BACKEND",
           "REMOVAL_WINDOWS_OWNERS", "REMOVAL_OFFLINE_ENV", "REMOVAL_USER_SECONDS")
 
