@@ -257,10 +257,11 @@ def _report_failed_setup(opts, tool, reason) -> tuple:
 def _report(m, tool, api_key, status, reason=None, installed=True, **fields):
     """This tool's setup/complete call for the run; returns the (status, reason) it sent. Configured on a Mac
     without the tool (installed False, from the run's one check) reads skipped: its config is still written,
-    so the hook works once the tool arrives."""
+    so the hook works once the tool arrives. A receipt an earlier MDM clear left goes along as removal."""
     if status == "configured" and not installed:
         status, reason = "skipped", f"{m.TOOL_NAME} is not installed"
-    m.notify_setup_complete(api_key, _TOOL_TYPES[tool], status=status, reason=reason, **fields)
+    m.report_with_removal_receipt(_TOOL_TYPES[tool], lambda **removal: m.notify_setup_complete(
+        api_key, _TOOL_TYPES[tool], status=status, reason=reason, **fields, **removal))
     return status, reason
 
 

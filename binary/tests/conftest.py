@@ -64,6 +64,27 @@ def run_binary(args, payload, home, extra_env=None, stdin_close=False):
     return _run([str(BUILT_BINARY)] + args, payload, home, extra_env, stdin_close)
 
 
+@pytest.fixture(autouse=True)
+def _removals_stay_in_the_sandbox(tmp_path_factory, monkeypatch):
+    """Every vendored module keeps its removal receipts in a sandbox, and no test inherits the clear's
+    removal variables."""
+    from unbound_hook import _loader
+    for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID"):
+        monkeypatch.delenv(name, raising=False)
+    removals = str(tmp_path_factory.mktemp("removals"))
+    for module in list(_loader._cache.values()):
+        if hasattr(module, "REMOVALS_DIR"):
+            monkeypatch.setattr(module, "REMOVALS_DIR", removals)
+    real_load = _loader._load
+
+    def load(path, module_name):
+        module = real_load(path, module_name)
+        if hasattr(module, "REMOVALS_DIR") and module.REMOVALS_DIR is None:
+            module.REMOVALS_DIR = removals  # first loaded during this test
+        return module
+    monkeypatch.setattr(_loader, "_load", load)
+
+
 @pytest.fixture
 def sandbox_home(tmp_path):
     home = tmp_path / "home"
