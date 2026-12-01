@@ -32,6 +32,8 @@ from tests.test_transfer_e2e import (  # noqa: F401  (gateway and sandbox are fi
 TOOLS = sorted(HOOKS)
 # The keys account resolution adds to a shell call's turn-log entry; nothing else may differ from the old hook.
 NEW_KEYS = frozenset({'accounts', 'pushed_repo', 'pushed_remote', 'pushed'})
+# What the older hook still sends on each tool call and this one no longer does: the shell rides on the policy check only.
+DROPPED_KEYS = frozenset({'shell', 'shell_source'})
 # The hook's own per-turn lookup budget (_ACCOUNT_TURN_BUDGET).
 TURN_BUDGET = 10.0
 
@@ -661,6 +663,13 @@ def _without_new_keys(body):
     return body
 
 
+def _without_dropped_keys(body):
+    for entry in tool_entries(body):
+        for key in DROPPED_KEYS:
+            entry.pop(key, None)
+    return body
+
+
 def _same_turn_twice(tool, tmp_path, gateway_factory, commands, pre=True):
     """The turn log and policy checks the PR hook and the staging hook send for one identical turn."""
     # One session for both, but each run's own clock: the hook drops transcript lines older than the prompt it saw.
@@ -708,7 +717,8 @@ def test_b9_a_turn_with_no_platform_command_is_sent_exactly_as_before(tool, tmp_
     assert pr['paths'] == staging['paths']
     for entry in tool_entries(pr['body']):
         assert not NEW_KEYS & set(entry), json.dumps(entry, indent=2)
-    assert pr['body'] == staging['body'], _diff(pr['body'], staging['body'])
+    before = _without_dropped_keys(staging['body'])
+    assert pr['body'] == before, _diff(pr['body'], before)
 
 
 @pytest.mark.parametrize('tool', TOOLS)
@@ -717,7 +727,8 @@ def test_b9_a_platform_turn_differs_from_before_only_in_the_account_keys(tool, t
     results = _same_turn_twice(tool, tmp_path, gateways, commands)
     pr, staging = results['pr'], results['staging']
     assert any(NEW_KEYS & set(entry) for entry in tool_entries(pr['body'])), 'the PR hook resolved nothing'
-    assert _without_new_keys(pr['body']) == staging['body'], _diff(pr['body'], staging['body'])
+    before = _without_dropped_keys(staging['body'])
+    assert _without_new_keys(pr['body']) == before, _diff(pr['body'], before)
 
 
 @pytest.mark.parametrize('tool', TOOLS)
