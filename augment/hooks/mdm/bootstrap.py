@@ -1,21 +1,12 @@
-"""Small launcher for this tool's MDM installer.
+"""Small launcher for this tool's MDM installer, served at getunbound.ai/setup/<tool>/mdm-install.
 
-getunbound.ai/setup/<tool>/mdm-install serves this file instead of the installer itself,
-so the MDM commands admins already deploy keep working on every platform:
-
-  sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/<tool>/mdm-install)" --api-key KEY
-  curl -fsSL https://getunbound.ai/setup/<tool>/mdm-install | sudo python3 - --api-key KEY
-
-The `-c` form passes the whole script as one command-line argument, which Linux caps at
-128 KiB. The installers are larger than that, so this launcher stays small: it downloads the
-installer to a temp file, runs it with every argument passed through, and exits with the
-installer's exit code. A failed or empty download exits non-zero with a message.
-
-Every <tool>/mdm/bootstrap.py is this file with only TOOL_PATH changed;
-tests/test_mdm_bootstrap.py keeps them identical and small.
+The installer is too big for `python3 -c "$(curl ...)"` on Linux (128 KiB per argument), so this
+downloads it, runs it with every argument passed through, and exits with its exit code.
+Every <tool>/mdm/bootstrap.py is this file with only TOOL_PATH changed.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,9 +47,11 @@ def main(argv):
               file=sys.stderr)
         return 1
 
-    fd, path = tempfile.mkstemp(prefix="unbound-mdm-%s-" % TOOL_PATH.replace("/", "-"), suffix=".py")
+    # A private directory, not the shared temp dir: Python imports from the script's directory.
+    tmpdir = tempfile.mkdtemp(prefix="unbound-mdm-")
     try:
-        with os.fdopen(fd, "wb") as f:
+        path = os.path.join(tmpdir, "setup.py")
+        with open(path, "wb") as f:
             f.write(script)
         try:
             code = subprocess.call([sys.executable, path] + list(argv))
@@ -67,10 +60,7 @@ def main(argv):
         # A child killed by a signal reports -N; exit as a shell would, with 128 + N.
         return 128 - code if code < 0 else code
     finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

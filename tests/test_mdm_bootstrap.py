@@ -1,12 +1,6 @@
-"""getunbound.ai/setup/<tool>/mdm-install serves <tool>/mdm/bootstrap.py.
-
-Admins deploy `sudo python3 -c "$(curl -fsSL .../mdm-install)" --api-key KEY`, which hands
-the whole served file to python as one argument. Linux refuses any single argument over
-128 KiB with "Argument list too long", and the claude-code, codex and copilot installers are
-past that. The bootstrap stays small and fetches the installer itself, so these tests pin:
-every installer has a bootstrap, the copies match, they stay small, and a bootstrap run in
-each documented form forwards arguments, propagates the exit code and fails loudly when the
-download fails.
+"""getunbound.ai/setup/<tool>/mdm-install serves <tool>/mdm/bootstrap.py, which admins run as
+`python3 -c "$(curl ...)"`. Linux caps one argument at 128 KiB, so the bootstrap must stay small
+and fetch the installer itself, forwarding arguments and the exit code.
 """
 
 import functools
@@ -15,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -101,7 +96,8 @@ def _run(form, source, args, tmp_path):
 
 FAKE_INSTALLER = """\
 import json, os, sys
-print(json.dumps({"argv": sys.argv[1:], "path": os.path.abspath(sys.argv[0])}))
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+print(json.dumps({"argv": sys.argv[1:], "dir": here, "mode": os.stat(here).st_mode & 0o777}))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
 ARGS = ["--api-key", "ubnd_ak_x", "--frontend-url", "https://app.acme.example.com",
@@ -123,7 +119,19 @@ def test_forwards_every_argument_and_cleans_up(form, server, tmp_path):
     assert result.returncode == 0, result.stderr
     seen = json.loads(result.stdout.strip().splitlines()[-1])
     assert seen["argv"] == ARGS
-    assert not os.path.exists(seen["path"]), "temp copy of the installer was left behind"
+    assert not os.path.exists(seen["dir"]), "temp copy of the installer was left behind"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_installer_runs_from_a_private_directory(server, tmp_path):
+    """Python imports from the script's directory, so a shared one would let other users plant modules."""
+    root, base = server
+    _serve(root, "codex/hooks", FAKE_INSTALLER)
+    result = _run("-c", _local_bootstrap("codex/hooks", base), ["--clear"], tmp_path)
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout.strip().splitlines()[-1])
+    assert os.path.realpath(seen["dir"]) != os.path.realpath(tempfile.gettempdir())
+    assert seen["mode"] == 0o700
 
 
 @pytest.mark.parametrize("form", FORMS)
