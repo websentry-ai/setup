@@ -894,8 +894,13 @@ def main() -> int:
     api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings = parse_args(args)
     # onboard.ps1 hands the admin key over in env; it leaves env before anything runs.
     mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None) or api_key
-    # Each clear gets the admin key in its env, never on argv; no other child gets it.
-    tool_env = {**os.environ, "UNBOUND_MDM_KEY": mdm_key} if is_clear and mdm_key else None
+    # Each clear gets the admin key in its env, never on argv, with the admin's backend, the only place the clear
+    # sends it; no other child gets either.
+    tool_env = None
+    if is_clear and mdm_key:
+        tool_env = {**os.environ, "UNBOUND_MDM_KEY": mdm_key}
+        if backend_url:
+            tool_env["UNBOUND_MDM_BACKEND_URL"] = backend_url
     if is_clear and "--api-key" in mdm_args:
         del mdm_args[mdm_args.index("--api-key"):mdm_args.index("--api-key") + 2]
 

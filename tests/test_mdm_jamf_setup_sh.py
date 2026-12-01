@@ -60,7 +60,7 @@ class Sandbox:
                               capture_output=True, text=True, timeout=60)
 
     def hook_env(self):
-        """UNBOUND_MDM_KEY as each hook call saw it."""
+        """'<UNBOUND_MDM_KEY> <UNBOUND_MDM_BACKEND_URL>' as each hook call saw them."""
         log = self.root / "hook-env.log"
         return log.read_text().splitlines() if log.exists() else []
 
@@ -191,9 +191,13 @@ def test_clear_marks_the_removal_as_the_mdm_s_and_sends_nothing_itself(sandbox, 
     assert sandbox.curl_calls() == []
 
 
-@pytest.mark.parametrize("key, seen", [("MDM-KEY", "MDM-KEY"), ("", "<unset>")])
-def test_clear_hands_the_admin_key_over_in_env_never_argv(sandbox, key, seen):
-    result = sandbox.run(*jamf(key, "", "", "", "clear"))
+@pytest.mark.parametrize("key, backend, seen", [
+    ("MDM-KEY", "", "MDM-KEY https://backend.getunbound.ai"),
+    ("MDM-KEY", "backend.example.com/", "MDM-KEY https://backend.example.com"),
+    ("", "", "<unset> <unset>"),
+])
+def test_clear_hands_the_admin_key_and_its_backend_over_in_env_never_argv(sandbox, key, backend, seen):
+    result = sandbox.run(*jamf(key, "", backend, "", "clear"))
     assert result.returncode == 0, result.stderr
     assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]], "the key is never on argv"
     assert sandbox.hook_env() == [seen]

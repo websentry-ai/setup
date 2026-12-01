@@ -52,24 +52,30 @@ def test_every_tool_s_clear_is_marked_as_the_mdm_s(monkeypatch):
     assert all(args == ["--clear", "--initiated-by", "mdm"] for args in calls.values()), calls
 
 
-@pytest.mark.parametrize("argv, handed, key", [
-    (["--clear", "--api-key", "MDM-KEY"], {}, "MDM-KEY"),
-    (["--clear"], {"UNBOUND_MDM_KEY": "MDM-KEY"}, "MDM-KEY"),  # onboard.ps1 hands it over in env
-    (["--clear"], {}, None),
+@pytest.mark.parametrize("argv, handed, key, backend", [
+    (["--clear", "--api-key", "MDM-KEY"], {}, "MDM-KEY", None),
+    (["--clear", "--api-key", "MDM-KEY", "--backend-url", "https://tenant.example"], {}, "MDM-KEY",
+     "https://tenant.example"),
+    # onboard.ps1 hands the key over in env and the backend on argv
+    (["--clear", "--backend-url", "https://tenant.example"], {"UNBOUND_MDM_KEY": "MDM-KEY"}, "MDM-KEY",
+     "https://tenant.example"),
+    (["--clear"], {}, None, None),
 ])
-def test_each_clear_gets_the_admin_key_in_env_never_argv(monkeypatch, argv, handed, key):
+def test_each_clear_gets_the_admin_key_in_env_never_argv(monkeypatch, argv, handed, key, backend):
     seen = {}
     for name, value in handed.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
-    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(
-        name, (list(args), (env or {}).get("UNBOUND_MDM_KEY"), os.environ.get("UNBOUND_MDM_KEY"))) or True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, (
+        [a for a in args if a not in ("--backend-url", "https://tenant.example")],
+        (env or {}).get("UNBOUND_MDM_KEY"), (env or {}).get("UNBOUND_MDM_BACKEND_URL"),
+        os.environ.get("UNBOUND_MDM_KEY"))) or True)
     monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py"] + argv)
     assert onboard.main() == 0
     assert len(seen) == len(onboard.TOOLS) + 1
-    # (argv, the key in the child's env, the key left in onboard's own env, where other children would see it)
-    assert all(v == (["--clear", "--initiated-by", "mdm"], key, None) for v in seen.values()), seen
+    # (argv, the key and backend in the child's env, the key left in onboard's own env for other children)
+    assert all(v == (["--clear", "--initiated-by", "mdm"], key, backend, None) for v in seen.values()), seen
 
 
 def test_setup_gets_no_admin_key_in_env(monkeypatch):
