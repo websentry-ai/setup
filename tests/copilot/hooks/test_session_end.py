@@ -294,6 +294,19 @@ class TestCleanupKeepsEndingSessionsFindable(_HookRun):
         self.assertEqual(len(stops), 3, "the open session's rows were evicted")
         self.assertEqual(self.errors(), [])
 
+    def test_a_resumed_session_keeps_its_new_prompt_over_an_idle_one(self):
+        # A's retained Stop sits before B's rows; once A resumes, A is the newest session, not B.
+        a_path = self.cli_transcript(SESSION, [("first", "first reply")])
+        self.prompt_logged(SESSION, a_path)
+        self.hook({"hook_event_name": "Stop", "session_id": SESSION, "transcript_path": a_path})
+        self._busy_other_session()
+        self.prompt_logged(SESSION, a_path)
+        unbound.cleanup_old_logs()
+        prompts = [log for log in unbound.load_existing_logs()
+                   if log["event"].get("hook_event_name") == "UserPromptSubmit"
+                   and log["event"].get("session_id") == SESSION]
+        self.assertEqual(len(prompts), 1, "the resumed session's prompt was evicted")
+
     def test_the_log_stays_bounded(self):
         for index in range(30):
             path = self.cli_transcript("s%d" % index, [("p", "r")])

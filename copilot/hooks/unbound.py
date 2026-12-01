@@ -1399,8 +1399,8 @@ def cleanup_old_logs():
     # ends in the session id.
     # A session that ended without a turn logs only its SessionEnd, so that row must not
     # make it the most recent session and evict the one still running.
-    session_order = []
-    seen_sessions = set()
+    # Ordered by latest activity: a session resumed after another keeps its own retained Stop earlier in the log.
+    last_seen = {}
     newest_stop = {}
     for index, log in enumerate(entries):
         event = log.get('event', {})
@@ -1409,12 +1409,11 @@ def cleanup_old_logs():
             continue
         if event.get('hook_event_name') == 'Stop':
             newest_stop[session_id] = index
-        if event.get('hook_event_name') != 'SessionEnd' and session_id not in seen_sessions:
-            session_order.append(session_id)
-            seen_sessions.add(session_id)
+        if event.get('hook_event_name') != 'SessionEnd':
+            last_seen[session_id] = index
 
-    if len(session_order) > 1:
-        most_recent_session = session_order[-1]
+    if len(last_seen) > 1:
+        most_recent_session = max(last_seen, key=last_seen.get)
         kept = {index for index, log in enumerate(entries)
                 if stop_session_key(log.get('event', {})) == most_recent_session}
     elif len(entries) > AUDIT_LOG_TOTAL_LIMIT:
