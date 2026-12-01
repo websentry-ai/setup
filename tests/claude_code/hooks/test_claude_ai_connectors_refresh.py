@@ -1,0 +1,180 @@
+"""
+AI-GATEWAY-5E9: the SessionStart claude.ai connector refresh logged
+"claude.ai connector refresh failed: [Errno 32] Broken pipe" for every user
+without claude.ai connectors. Its poll never found one, the timeout killed the
+hidden `claude`, and the next mcp_status write hit the dead pipe.
+
+Driven through main(): SessionStart for the dispatch gate, and
+`--refresh-claude-ai-connectors <session>` for the refresh itself, against a
+fake `claude` on PATH.
+"""
+
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from tests.conftest import tool_module
+
+unbound = tool_module("claude-code/hooks")
+
+FAKE_CLAUDE = r'''#!%s
+import json, os, sys
+mode = os.environ.get("FAKE_CLAUDE_MODE", "none")
+for line in sys.stdin:
+    req = json.loads(line)
+    if mode == "slow":
+        import time
+        time.sleep(30)
+    rid = req["request_id"]
+    if mode == "garbage":
+        print("not json", flush=True)
+        continue
+    if req["request"]["subtype"] == "initialize":
+        body = {}
+    else:
+        servers = [] if mode == "none" else [{
+            "name": "claude.ai Linear", "scope": "claudeai",
+            "config": {"type": "claudeai-proxy", "url": "https://mcp.example/linear"}}]
+        body = {"mcpServers": servers}
+    print(json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": rid, "response": body}}), flush=True)
+''' % sys.executable
+
+SESSION = "sess-5e9"
+
+
+class _RefreshCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "claude"
+        fake.write_text(FAKE_CLAUDE)
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        self.error_log = self.root / "hooks" / "error.log"
+        self.cache_dir = self.root / "hooks" / "claude-ai-connectors"
+        self.config_path = self.root / ".claude.json"
+        self.reports = []
+        env = {"PATH": "%s%s%s" % (bin_dir, os.pathsep, os.environ.get("PATH", "")),
+               "HOME": str(self.root), "XDG_CACHE_HOME": str(self.root / "cache"),
+               "FAKE_CLAUDE_MODE": "none"}
+        for p in (
+            patch.dict(os.environ, env),
+            patch.object(unbound, "ERROR_LOG", self.error_log),
+            patch.object(unbound, "CLAUDE_AI_CONNECTORS_CACHE_DIR", self.cache_dir),
+            patch.object(unbound, "CLAUDE_MCP_CONFIG_PATH", self.config_path),
+            patch.object(unbound, "CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS", 2),
+            patch.object(unbound, "get_api_key", lambda: None),
+            patch.object(unbound, "report_error_to_gateway",
+                         lambda message, *a, **k: self.reports.append(message)),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop(unbound.CLAUDE_AI_CONNECTORS_REFRESH_ENV, None)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def ever_connected(self, names):
+        self.config_path.write_text(json.dumps({"claudeAiMcpEverConnected": names}))
+
+    def errors(self):
+        return self.error_log.read_text() if self.error_log.exists() else ""
+
+    def run_refresh(self, mode):
+        os.environ["FAKE_CLAUDE_MODE"] = mode
+        with patch.object(sys, "argv", ["unbound.py", "--refresh-claude-ai-connectors", SESSION]):
+            start = time.monotonic()
+            unbound.main()
+            return time.monotonic() - start
+
+
+class TestRefreshDispatchGate(_RefreshCase):
+    def session_start_spawns(self):
+        calls = []
+        with patch.object(unbound, "_device_serial", lambda: None), \
+                patch.object(unbound, "_dispatch_discovery", lambda: None), \
+                patch.object(unbound, "_dispatch_skills_sync", lambda *a: None), \
+                patch.object(unbound, "_emit", lambda text: True), \
+                patch.object(unbound.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd)), \
+                patch.object(sys, "argv", ["unbound.py"]), \
+                patch.object(sys, "stdin", io.StringIO(json.dumps(
+                    {"hook_event_name": "SessionStart", "session_id": SESSION, "source": "startup"}))):
+            unbound.main()
+        return [c for c in calls if "--refresh-claude-ai-connectors" in c
+                or "refresh-claude-ai-connectors" in c]
+
+    def test_no_ever_connected_key_spawns_no_refresh(self):
+        self.config_path.write_text(json.dumps({"numStartups": 3}))
+        self.assertEqual(self.session_start_spawns(), [])
+        self.assertEqual(self.errors(), "")
+
+    def test_empty_ever_connected_spawns_no_refresh(self):
+        self.ever_connected([])
+        self.assertEqual(self.session_start_spawns(), [])
+
+    def test_missing_claude_json_spawns_no_refresh(self):
+        self.assertEqual(self.session_start_spawns(), [])
+
+    def test_ever_connected_spawns_refresh(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_skipped_refresh_stores_an_empty_map_for_the_session(self):
+        self.ever_connected([])
+        self.session_start_spawns()
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+
+    def test_skipped_refresh_still_drops_resumed_sessions_old_map(self):
+        self.cache_dir.mkdir(parents=True)
+        (self.cache_dir / ("%s.json" % SESSION)).write_text(json.dumps({"claude.ai Old": "https://old"}))
+        self.ever_connected([])
+        self.session_start_spawns()
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+
+
+class TestRefreshRun(_RefreshCase):
+    def test_no_connector_within_timeout_stores_an_empty_map_and_records_why(self):
+        # Ever-connected but the list never filled: an empty map for the session, and one line that tells a
+        # slow startup apart from a list that never loaded, with no broken pipe.
+        self.ever_connected(["claude.ai Linear"])
+        elapsed = self.run_refresh("none")
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+        self.assertNotIn("failed", self.errors())
+        self.assertIn("claude.ai connector refresh timed out after 2s: startup answered, no connector listed",
+                      self.errors())
+        self.assertLess(elapsed, 10)
+
+    def test_slow_startup_is_recorded_as_such(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("slow")
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+        self.assertNotIn("failed", self.errors())
+        self.assertIn("claude.ai connector refresh timed out after 2s: claude did not answer startup",
+                      self.errors())
+
+    def test_connector_present_writes_session_map(self):
+        self.ever_connected(["claude.ai Linear"])
+        elapsed = self.run_refresh("linear")
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()),
+                         {"claude.ai Linear": "https://mcp.example/linear"})
+        self.assertEqual(self.errors(), "")
+        self.assertLess(elapsed, 2)
+
+    def test_real_failure_is_still_logged(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("garbage")
+        self.assertIn("claude.ai connector refresh failed", self.errors())
+        self.assertEqual(len(self.reports), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

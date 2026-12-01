@@ -47,6 +47,7 @@ NATIVE_FILE_TOOLS = {name for name, family in ANTIGRAVITY_TOOL_FAMILY.items() if
 SKILL_TOOL_NAME = 'Skill'
 SKILL_SEARCH_DIRS = (('.agents', 'skills'), ('.agent', 'skills'),
                      ('.gemini', 'config', 'skills'))
+SKILL_INVOKE_RE = re.compile(r'(?:^|\s)/([A-Za-z0-9][A-Za-z0-9._:-]*)')
 _SKILL_BODY_SCAN_LIMIT = 400
 _SKILL_BODY_MATCH_CHARS = 400
 # Non-MCP tools we always evaluate. MCP tools are detected via is_mcp_tool.
@@ -1183,6 +1184,7 @@ _CLAUDE_BUILTIN_NAMES = {
     'claude-design': 'claude-design',
     'ccd-session': 'ccd-session',
     'ccd-session-mgmt': 'ccd-session-mgmt',
+    'ccd-turn': 'ccd-turn',
     'ide': 'ide',
 }
 
@@ -3861,6 +3863,9 @@ def _shell_detect(agent, tool_name, cwd):
         return (_shell_windows_powershell() if windows else _shell_env()), 'agent_rule'
     if agent == 'augment':
         return _shell_augment(), 'agent_rule'
+    if agent == 'antigravity':
+        # Antigravity runs Windows PowerShell on Windows, whatever the IDE's default, and $SHELL elsewhere.
+        return ('powershell' if windows else _shell_env()), 'agent_rule'
     return None, None
 
 
@@ -3893,12 +3898,15 @@ def device_os():
 
 # Only these commands are ever run; everything else is refused. DNS is a resolver call, not a command.
 _TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('route', '-n', 'get'), ('ip', '-o', 'route', 'get'),
-                          ('powershell', '-NoProfile', '-NonInteractive', '-Command'))
+                          ('powershell', '-NoProfile', '-NonInteractive', '-Command'), ('scutil', '--dns'))
 _TRANSFER_RUN_TIMEOUT = 5
 _TRANSFER_DNS_TIMEOUT = 1.5
 # Wall-clock budget for all lookups in one turn, so a slow lookup never delays the agent.
 _TRANSFER_TURN_BUDGET = 10.0
 _TRANSFER_MAX_ENDPOINTS = 10
+# How many search suffixes a name without a dot is tried with, all within one DNS timeout.
+_TRANSFER_MAX_SEARCH_DOMAINS = 32
+_TRANSFER_RESOLV_CONF = '/etc/resolv.conf'
 # How deep substitutions and `sh -c` strings are followed.
 _TRANSFER_MAX_DEPTH = 8
 # How many function calls are followed in one command, so a recursive function stays cheap.
@@ -3923,6 +3931,7 @@ _TRANSFER_WRAPPERS = {
     'command': ('', set(), 0),
     'builtin': ('', set(), 0),
     'nohup': ('', set(), 0),
+    'sshpass': ('fdpP', set(), 0),
 }
 # Reserved words that open, divide or close a compound command.
 _TRANSFER_KEYWORDS = frozenset({'{', '}', 'if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'for', 'select', 'do',
@@ -3935,6 +3944,9 @@ _TRANSFER_SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash'})
 _TRANSFER_POWERSHELLS = frozenset({'powershell', 'pwsh'})
 # Set in a command's env by `env -i`: nothing is inherited from the hook's environment.
 _TRANSFER_CLEAN_ENV = '\0clean'
+# The program a PowerShell script block that is only stored is read through, and set in the env of what it runs: where
+# that goes has no direction, as it may never run. A NUL never reaches a real command line, so no command names it.
+_TRANSFER_PS_STORED = '\0stored'
 # Set after eval or source, whose text may set any variable: one not set since then is unknown.
 _TRANSFER_UNKNOWN_ENV = '\0unknown'
 # Set by set -a: '1' on, '' off, and a substitution when it may be either; plain assignments are then exported.
@@ -5098,6 +5110,8 @@ def _transfer_wrapper_option(wrapper: str, token: str, argv: List[str], i: int, 
             if wrapper == 'env' and flag == 'i':
                 env.clear()
                 env[_TRANSFER_CLEAN_ENV] = ''
+            if wrapper == 'sshpass' and flag == 'e':
+                break  # the rest of the word, if any, names the variable holding the password
             if flag in short_flags:
                 name, value = '-' + flag, token[j:]
                 if not value and i < len(argv):
@@ -5913,7 +5927,10 @@ def _transfer_shell_flags(args: List[str]) -> tuple:
 
 
 def _transfer_shell_string(program: str, args: List[str]) -> Optional[str]:
-    """The command string `sh -c` or `powershell -Command` runs; None for any other command."""
+    """The command string `sh -c` or `powershell -Command` runs, or a stored PowerShell script block; None for any other
+    command."""
+    if program == _TRANSFER_PS_STORED:
+        return _transfer_powershell_text(args[0]) if args else None
     if program in _TRANSFER_SHELLS:
         i, letters = _transfer_shell_flags(args)[:2]
         return args[i] if 'c' in letters and i < len(args) else None
@@ -5921,31 +5938,178 @@ def _transfer_shell_string(program: str, args: List[str]) -> Optional[str]:
         for i, arg in enumerate(args):
             name = arg[1:].lower() if arg[:1] in '-/' else ''
             if name == 'c' or (len(name) >= 3 and 'command'.startswith(name)):
-                return _transfer_hashtables_emptied(' '.join(args[i + 1:]))
+                return _transfer_powershell_text(' '.join(args[i + 1:]))
     return None
 
 
-def _transfer_hashtables_emptied(text: str) -> str:
-    """A PowerShell command with each @{ } hashtable made empty: a ; in one separates its entries, not commands, and
-    what it holds names no host the cmdlet reaches."""
-    out, i, quote = [], 0, None
+# A PowerShell statement's leading `$name =`, `[type]$scope:name +=` or `$a.b[0] =`, which assigns what follows it, and
+# the { of a script block it assigns.
+_TRANSFER_PS_ASSIGNMENT = re.compile(
+    r'[ \t]*(?:\[(?:[\w., ]|\[[\w., ]*\])*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)'
+    r'([ \t\r\n]*\{)?')
+# A statement's leading exit, return, throw, break or continue, in any case.
+_TRANSFER_PS_JUMP = re.compile(r'[ \t]*(?:exit|return|throw|break|continue)(?![\w-])', re.IGNORECASE | re.ASCII)
+# A PowerShell variable as written: $name, $scope:name or ${name}.
+_TRANSFER_PS_VARIABLE = re.compile(r'\$(\{[^}]*\}|[\w:?]+)')
+# What follows a variable that is set: = but not ==.
+_TRANSFER_PS_SET = re.compile(r'[ \t]*=(?!=)')
+# What runs a stored block when written just before its variable: the & or . call operator, or a -ScriptBlock parameter.
+_TRANSFER_PS_CALLER = re.compile(r'(?:(?:^|[\s;(|{"])[&.]|(?:^|\s)-scr\w*)[ \t]*$', re.IGNORECASE | re.ASCII)
+# What runs it when written just after: .Invoke() or .InvokeReturnAsIs().
+_TRANSFER_PS_INVOKED = re.compile(r'\.invoke(?:returnasis)?[ \t]*\(', re.IGNORECASE | re.ASCII)
+# A statement whose block runs only when an earlier branch doesn't: else, elseif, catch, trap or switch.
+_TRANSFER_PS_BRANCH = re.compile(r'\s*(?:else|elseif\s*\(.*\)|catch\b[^{]*|trap\b[^{]*|switch\b.*)\s*',
+                                 re.IGNORECASE | re.ASCII | re.DOTALL)
+# An Invoke-Command whose script block runs on another machine: a computer, session, host, VM, container or URI named.
+_TRANSFER_PS_REMOTE = re.compile(r'[\s(]*(?:invoke-command|icm)\s(?:.*\s)?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|'
+                                 r'cont\w*|conn\w*|uri|cu)(?![\w-])', re.IGNORECASE | re.ASCII | re.DOTALL)
+# The rest of a statement after a script block, up to the next separator or brace.
+_TRANSFER_PS_STATEMENT_REST = re.compile(r'[^;\n|{}]*')
+# A statement that starts with Invoke-Command, the only one whose block may run on another machine.
+_TRANSFER_PS_INVOKE = re.compile(r'[\s(]*(?:invoke-command|icm)\s', re.IGNORECASE | re.ASCII)
+# Past this length every block is read as run here, so a crafted command can't make the reader slow.
+_TRANSFER_PS_MAX_CHARS = 4000
+
+
+def _transfer_powershell_text(text: str) -> str:
+    """A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
+    on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
+    read with no direction, and a jump inside a block is dropped, as the block may not run."""
+    long = len(text) > _TRANSFER_PS_MAX_CHARS
+    text = _transfer_ps_uncommented(text)
+    out, i, quote, starts, depth, chain, command = [], 0, None, True, 0, [], 0
     while i < len(text):
+        found = _TRANSFER_PS_ASSIGNMENT.match(text, i) if starts else None
+        jump = _TRANSFER_PS_JUMP.match(text, i) if starts and depth else None
+        starts, assigned, chain = False, chain, []
+        if found and found.group(1):
+            end = 0 if long else _transfer_hashtable_end(text, found.end())
+            if long or _transfer_ps_named_later(assigned + [found.group(0)], text, end):
+                i = found.end() - 1  # its { is read next, as a block that runs
+            else:
+                out.append(_transfer_ps_stored(text[found.end() - 1:end]))
+                i = end
+            continue
+        if found:
+            # What it assigns from is read, another `$name =` included.
+            i, starts, chain, command = found.end(), True, assigned + [found.group(0)], found.end()
+            continue
+        if jump:
+            i = jump.end()  # what follows it, such as the pipeline a return passes on, still runs
+            continue
         if not quote and text.startswith('@{', i):
             out.append('@{}')
             i = _transfer_hashtable_end(text, i + 2)
             continue
+        if not quote and text.startswith('${', i):
+            end = text.find('}', i) + 1 or len(text)  # a ${name} variable
+            out.append(text[i:end])
+            i = end
+            continue
         ch = text[i]
+        if ch == '`' and quote != "'":
+            # An escaped character is literal, a quote, brace or line end included; written as the shell reader takes
+            # it, behind a backslash where it needs one.
+            escaped = '\n' if text.startswith('`\r\n', i) else text[i + 1:i + 2]
+            out.append('\\' + escaped if escaped and (not quote or escaped in '"$`\\') else escaped)
+            i += 2 + (escaped != text[i + 1:i + 2])
+            continue
+        if ch == '\\' and quote != "'":
+            out.append('\\\\')  # a backslash is a plain character in PowerShell, not an escape
+            i += 1
+            continue
+        if not quote and ch == '{' and not long and (_TRANSFER_PS_BRANCH.fullmatch(text, command, i) or
+                                                     _transfer_ps_remote(text, command, i)):
+            end = _transfer_hashtable_end(text, i + 1)
+            out.append('\n' + _transfer_ps_stored(text[i:end]) + '\n')  # it may not run, or runs on another machine
+            i = end
+            continue
+        if not quote and ch in '{}':
+            out.append('{\n' if ch == '{' else '\n}')
+            depth = depth + 1 if ch == '{' else max(depth - 1, 0)
+            starts, i, command = ch == '{', i + 1, i + 1
+            continue
         quote = (None if ch == quote else quote) if quote else (ch if ch in '\'"' else None)
+        starts = not quote and ch in ';\n('
+        command = i + 1 if not quote and ch in ';\n|&' else command
         out.append(ch)
         i += 1
     return ''.join(out)
 
 
+def _transfer_ps_remote(text: str, start: int, i: int) -> bool:
+    """Whether the { at i opens a block that an Invoke-Command from start runs on another machine, named before or after
+    the block."""
+    if not _TRANSFER_PS_INVOKE.match(text, start, i):
+        return False
+    after = _TRANSFER_PS_STATEMENT_REST.match(text, _transfer_hashtable_end(text, i + 1)).group(0)
+    return bool(_TRANSFER_PS_REMOTE.match(text[start:i] + ' ' + after))
+
+
+def _transfer_ps_stored(block: str) -> str:
+    """A script block that may not run here, read apart through the stored program, quoted for the shell reader."""
+    return _TRANSFER_PS_STORED + " '" + block.replace("'", "'\\''") + "'"
+
+
+def _transfer_ps_uncommented(text: str) -> str:
+    """PowerShell text with each comment made a space: a <# #> block whole and a # to the end of its line, each only
+    where a word starts outside quotes, so a URL's #fragment or a quoted or escaped # stays."""
+    out, i, quote, word = [], 0, None, True
+    while i < len(text):
+        if word and not quote and text.startswith(('<#', '#'), i):
+            block = text.startswith('<#', i)
+            end = text.find('#>', i + 2) if block else text.find('\n', i)
+            i = len(text) if end < 0 else end + 2 if block else end
+            out.append(' ')
+            continue
+        ch = text[i]
+        if ch == '`' and quote != "'":
+            out.append(text[i:i + 2])  # an escaped character is literal
+            i, word = i + 2, False
+            continue
+        quote = (None if ch == quote else quote) if quote else (ch if ch in '\'"' else None)
+        word = not quote and ch in ' \t\r\n;|&(){}'
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _transfer_ps_named_later(assignments: List[str], text: str, end: int) -> bool:
+    """Whether a variable the assignments store a script block in is called later in text, by & or ., .Invoke() or a
+    -ScriptBlock parameter, before it is set again; a single-quoted, escaped or reading mention doesn't run it."""
+    names = {_transfer_ps_name(found.group(1)) for found in map(_TRANSFER_PS_VARIABLE.search, assignments) if found}
+    i, quote = end, None
+    while i < len(text):
+        ch = text[i]
+        if ch == '`' and quote != "'":
+            i += 2  # an escaped character is literal
+            continue
+        found = _TRANSFER_PS_VARIABLE.match(text, i) if ch == '$' and quote != "'" else None
+        if found and _transfer_ps_name(found.group(1)) in names:
+            if not quote and _TRANSFER_PS_SET.match(text, found.end()):
+                return False  # set again, it holds the block no more
+            if _TRANSFER_PS_CALLER.search(text[max(end, i - 40):i]) or _TRANSFER_PS_INVOKED.match(text, found.end()):
+                return True
+        if ch in '\'"' and quote in (None, ch):
+            quote = None if quote else ch
+        i = found.end() if found else i + 1
+    return False
+
+
+def _transfer_ps_name(written: str) -> str:
+    """A PowerShell variable's name as written after its $, without braces or scope, in lower case."""
+    return (written[1:-1] if written[:1] == '{' else written).rsplit(':', 1)[-1].lower()
+
+
 def _transfer_hashtable_end(text: str, i: int) -> int:
-    """The index after the } that closes a PowerShell @{ whose contents start at i, past quotes and nested braces."""
+    """The index after the } that closes a PowerShell @{ or { whose contents start at i, past quotes and nested
+    braces."""
     depth, quote = 1, None
     while i < len(text) and depth:
         ch = text[i]
+        if ch == '`' and quote != "'":
+            i += 2  # an escaped character is literal
+            continue
         if quote:
             quote = None if ch == quote else quote
         elif ch in '\'"':
@@ -6126,9 +6290,12 @@ def _transfer_simple(words: List[str], before: str, after: str, io: list, shell:
         options = _transfer_shell_flags(args)[2] if program in _TRANSFER_SHELLS else {}
         nested = {k: v for k, v in env.items() if k not in _TRANSFER_SET_OPTIONS.values()}
         nested.update((_TRANSFER_SET_OPTIONS[name], value) for name, value in options.items() if name != 'noexec')
+        if program == _TRANSFER_PS_STORED:
+            nested[_TRANSFER_PS_STORED] = ''
         calls = [] if options.get('noexec') == '1' else _transfer_walk(items, cwd, nested, depth + 1, positional)
-        if options.get('noexec'):
-            _transfer_unsure_calls(calls)  # zsh's spelling of -n, which bash rejects: it may not run them
+        if options.get('noexec') or program == _TRANSFER_PS_STORED:
+            # zsh's spelling of -n, which bash rejects, or a script block only stored: it may not run them.
+            _transfer_unsure_calls(calls)
         calls = [call[:4] + (call[4] or other_user, call[5] + (layer,)) + call[6:] for call in calls]
     else:
         calls = [(program, args, env, cwd, other_user, (layer,), False)] if program else []
@@ -7044,13 +7211,17 @@ def _transfer_ps_parameter(name: str) -> str:
 
 def _transfer_web_cmdlet(args: List[str], sends: bool, proxied: bool = False) -> List[tuple]:
     """Invoke-WebRequest's or Invoke-RestMethod's URI: sent to with a body, file, form, piped input or sending
-    method; else fetched from. It goes through a proxy with -Proxy, or one the command set unless -NoProxy."""
-    uri, out, positional, proxy, named, i = '', sends, [], None, set(), 0
+    method; else fetched from, unless a splat may hold one, which leaves it unknown. It goes through a proxy with
+    -Proxy, or one the command set unless -NoProxy."""
+    uri, out, positional, proxy, named, splat, i = '', sends, [], None, set(), False, 0
     while i < len(args):
         arg, i = args[i], i + 1
         if arg == '--':
             positional.extend(args[i:])  # PowerShell's end of parameters: every word after it is an argument
             break
+        if arg.startswith('@'):
+            splat = True  # a splatted hashtable or array may bind any parameter not named here
+            continue
         if not re.match(r'^-[A-Za-z]', arg):
             positional.append(arg)
             continue
@@ -7079,8 +7250,8 @@ def _transfer_web_cmdlet(args: List[str], sends: bool, proxied: bool = False) ->
         return []  # -Proxy and -NoProxy, whatever its value, are in different parameter sets: PowerShell rejects them
     uri = uri or (positional[0] if positional else '')
     proxy = proxied if proxy is None else proxy
-    return [('out' if out else 'in', _transfer_url_host(uri, _TRANSFER_POWERSHELL_SCHEMES), None, None, proxy)] if uri \
-        else []
+    direction = 'out' if out else '' if splat else 'in'  # a splat may hold a body or sending method
+    return [(direction, _transfer_url_host(uri, _TRANSFER_POWERSHELL_SCHEMES), None, None, proxy)] if uri else []
 
 
 def _transfer_stdio(layers: tuple) -> tuple:
@@ -7421,6 +7592,91 @@ def _transfer_addresses(host: str, state: Dict, lookup: bool = True) -> list:
     return state[key]
 
 
+def _transfer_search_domains(state: Dict, stop: float) -> List[str]:
+    """The suffixes this machine's resolver tries after a name without a dot, in order, read once per turn by stop:
+    scutil's on macOS, whose VPN resolvers add their own, resolv.conf's elsewhere and the registry's on Windows; [] when
+    unknown."""
+    if 'search' not in state:
+        state['search'] = []
+        try:
+            if _transfer_platform() == 'windows':
+                found = _transfer_windows_search_domains()
+            elif _transfer_platform() == 'darwin':
+                out = _transfer_run(['scutil', '--dns'], None, state, _transfer_deadline(state) - stop) or ''
+                out = out.split('\nDNS configuration (for scoped')[0]
+                found = re.findall(r'^\s*search domain\[\d+\]\s*:\s*(\S+)', out, re.MULTILINE)
+            else:
+                with open(_TRANSFER_RESOLV_CONF, encoding='utf-8', errors='replace') as config:
+                    lines = [line.split() for line in config.read(64 * 1024).splitlines()]
+                # The last search or domain line wins, as the resolver reads them.
+                found = next((words[1:] for words in reversed(lines) if words[:1] in (['search'], ['domain'])), [])
+            names = [_transfer_clean_host(name.strip('.')) for name in found]
+            state['search'] = list(dict.fromkeys(name for name in names if name))[:_TRANSFER_MAX_SEARCH_DOMAINS]
+        except Exception:
+            pass
+    return state['search']
+
+
+def _transfer_windows_search_domains() -> List[str]:
+    """Windows' suffix search list when one is set, else its primary suffix and then each adapter's own."""
+    import winreg
+    parameters = r'SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+
+    def values(path: str, names: tuple) -> List[str]:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                found = []
+                for name in names:
+                    try:
+                        found += [v for v in str(winreg.QueryValueEx(key, name)[0]).replace(' ', ',').split(',') if v]
+                    except OSError:
+                        pass
+                return found
+        except OSError:
+            return []
+
+    listed = values(r'SOFTWARE\Policies\Microsoft\Windows NT\DNSClient', ('SearchList',)) or \
+        values(parameters, ('SearchList',))
+    if listed:
+        return listed
+    found = values(r'SOFTWARE\Policies\Microsoft\System\DNSClient', ('PrimaryDnsSuffix',)) or \
+        values(parameters, ('NV Domain', 'Domain'))[:1]
+    try:
+        adapters = parameters + '\\Interfaces'
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, adapters) as interfaces:
+            for n in range(winreg.QueryInfoKey(interfaces)[0]):
+                found += values(adapters + '\\' + winreg.EnumKey(interfaces, n), ('Domain', 'DhcpDomain'))[:1]
+    except OSError:
+        pass
+    return found
+
+
+def _transfer_completed(host: str, addresses: list, state: Dict) -> str:
+    """The full name the resolver completed a name without a dot with: the first search suffix whose name resolves to
+    one of the same addresses, all tried within one DNS timeout; the name itself when none does or it has a dot."""
+    import ipaddress
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    if '.' in host or not addresses:
+        return host
+    key = ('completed', host)
+    if key not in state:
+        state[key] = host
+        stop = min(time.monotonic() + _TRANSFER_DNS_TIMEOUT, _transfer_deadline(state))
+        for suffix in _transfer_search_domains(state, stop):
+            remaining = stop - time.monotonic()
+            if remaining <= 0:
+                break
+            # Asked as an absolute name, so the resolver can't append its suffixes to the candidate too.
+            if set(_transfer_resolve(host + '.' + suffix + '.', remaining)) & set(addresses):
+                state[key] = host + '.' + suffix
+                break
+    return state[key]
+
+
 def _transfer_address_kind(addresses: list) -> str:
     """public when any address is public, else the first address's kind; unresolved when there is none."""
     kinds = [_transfer_kind(a) for a in addresses]
@@ -7530,6 +7786,9 @@ def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool
         resolved = host if jumps or failed else resolved or host
         found = [] if failed or jumps else _transfer_addresses(resolved, state, lookup)
     address = _transfer_address_kind(found)
+    # A name without a dot is recorded by the full name the resolver completed it with, unless it is this machine.
+    if lookup and found and not (dial and dial[1]) and address != 'loopback':
+        resolved = _transfer_completed(resolved, found, state)
     endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address,
                 'route': _transfer_route(found, state) if lookup and address in ('private', 'cgnat') else ''}
     return {k: v for k, v in endpoint.items() if v}
@@ -7541,18 +7800,25 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
     try:
         if not isinstance(command, str) or not command.strip():
             return None
-        tool, endpoints, state['call_text'] = None, [], command
+        endpoints, stored, tools, state['call_text'] = [], [], [], command
         for program, args, env, call_cwd, other_user, layers, unsure in \
                 _transfer_walk(_TransferLexer(command).read() or [], cwd, {}, 0):
             found = _transfer_parse(program, args, env, other_user, layers, state)
             for raw in (found[1] if found else []):
-                if len(endpoints) >= _TRANSFER_MAX_ENDPOINTS:
+                # Blocks that may never run fill a limit of their own, so they can't crowd out a transfer that ran.
+                if stored.count(_TRANSFER_PS_STORED in env) >= _TRANSFER_MAX_ENDPOINTS:
                     break
+                if _TRANSFER_PS_STORED in env:
+                    raw = ('',) + tuple(raw[1:])  # a script block only stored may never run: no direction
                 endpoint = _transfer_endpoint(raw, call_cwd, state, sure and not unsure)
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
-                    tool = tool or found[0]
-        return {'tool': tool, 'endpoints': endpoints} if endpoints else None
+                    stored.append(_TRANSFER_PS_STORED in env)
+                    tools.append(found[0])
+        while len(endpoints) > _TRANSFER_MAX_ENDPOINTS:
+            last = len(stored) - 1 - stored[::-1].index(True)
+            del endpoints[last], stored[last], tools[last]
+        return {'tool': tools[0], 'endpoints': endpoints} if endpoints else None
     except Exception:
         return None
 
@@ -7620,6 +7886,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         for log in post_tool_events if isinstance(log, dict))}
 
     read_skills = set()
+    command_outputs = _antigravity_command_outputs(event.get('transcript_path'))
     mcp_servers = read_antigravity_mcp_servers(event)
     for log_entry in post_tool_events:
         ev = log_entry.get('event', {}) if 'event' in log_entry else log_entry
@@ -7638,6 +7905,17 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 shaped.get('tool_name'), shaped.get('tool_input'), start, root_projects)
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch
+            if shaped.get('tool_name') == 'Bash':
+                command = (shaped.get('tool_input') or {}).get('command')
+                found = next((c for c in command_outputs if c['command'] == command), None)
+                if found:
+                    # Consumed even when the event has an error, so a later identical command gets its own result.
+                    command_outputs.remove(found)
+                    response = shaped.get('tool_response') or {}
+                    for key, value in (('stdout', found['output']), ('exitCode', found['exit_code'])):
+                        if value not in (None, '') and key not in response:
+                            response[key] = value
+                    shaped['tool_response'] = response
             if shaped.get('tool_name') == 'Bash' and isinstance(shaped.get('tool_input'), dict):
                 ran = _antigravity_call_ran(ev.get('tool_error'))
                 transfer = _transfer(shaped['tool_input'].get('command'), start, transfer_state, ran is True) \
@@ -7681,9 +7959,20 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         body_roots.append(cwd)
     matched = _skill_from_prompt_body(user_prompt, body_roots or cwd)
     if matched and _skill_path_key(matched[1]) not in seen_skills:
+        seen_skills.add(_skill_path_key(matched[1]))
         assistant_tool_uses.append(
             _skill_entry(matched[0], matched[1], session_id,
                          event.get('timestamp'), len(assistant_tool_uses)))
+    # The CLI sends the typed `/name` token itself; resolve it to a SKILL.md under any workspace root.
+    token_roots = body_roots + [str(r) for r in _antigravity_workspace_roots(event)]
+    for match in SKILL_INVOKE_RE.finditer(user_prompt or ''):
+        path = next(filter(None, (_resolve_skill_path(match.group(1), root)
+                                  for root in dict.fromkeys(token_roots or [cwd]))), None)
+        if path and _skill_path_key(path) not in seen_skills:
+            seen_skills.add(_skill_path_key(path))
+            assistant_tool_uses.append(
+                _skill_entry(match.group(1), path, session_id,
+                             event.get('timestamp'), len(assistant_tool_uses)))
 
     if user_prompt:
         messages.append({'role': 'user', 'content': user_prompt})
@@ -8219,7 +8508,8 @@ def _dispatch_discovery() -> None:
             popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                             "stdin": subprocess.DEVNULL, "close_fds": True,
                             "env": {**os.environ, "UNBOUND_API_KEY": api_key,
-                                    "UNBOUND_DOMAIN": backend_url}}
+                                    "UNBOUND_DOMAIN": backend_url,
+                                    "UNBOUND_SCAN_SOURCE": "session_start"}}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             else:
@@ -8615,10 +8905,10 @@ def _attach_installed_skill_facts(metadata):
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 
 
-def _antigravity_transcript_reply(path) -> str:
-    """The assistant text of the latest turn, or '' when the transcript can't be read."""
+def _antigravity_transcript_steps(path) -> List[Dict]:
+    """The transcript's last steps as dicts, or [] when it can't be read."""
     if not isinstance(path, str) or not path:
-        return ''
+        return []
     try:
         with open(path, 'rb') as transcript_file:
             size = os.fstat(transcript_file.fileno()).st_size
@@ -8626,17 +8916,55 @@ def _antigravity_transcript_reply(path) -> str:
             transcript_file.seek(start)
             data = transcript_file.read(TRANSCRIPT_TAIL_BYTES)
     except OSError:
-        return ''
+        return []
     if start:
         data = data[data.find(b'\n') + 1:]
-    texts = []
+    steps = []
     for line in data.splitlines():
         try:
             step = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(step, dict):
-            continue
+        if isinstance(step, dict):
+            steps.append(step)
+    return steps
+
+
+_ANTIGRAVITY_EXIT_CODE = re.compile(r'Command exited with code (-?\d+)')
+
+
+def _antigravity_command_outputs(path) -> List[Dict]:
+    """The latest turn's run_command calls in order, with output and exit code read from the transcript.
+    PostToolUse carries no output; each tool call's result is the next step after its planner step."""
+    calls, pending = [], []
+    for step in _antigravity_transcript_steps(path):
+        kind = step.get('type')
+        if kind == 'USER_INPUT':
+            calls, pending = [], []
+        elif kind == 'PLANNER_RESPONSE':
+            pending = [c for c in (step.get('tool_calls') or []) if isinstance(c, dict)]
+        elif kind == 'GENERIC' and pending:
+            call = pending.pop(0)
+            args = call.get('args') if isinstance(call.get('args'), dict) else {}
+            content = step.get('content') if isinstance(step.get('content'), str) else ''
+            if call.get('name') != 'run_command':
+                continue
+            _, marker, output = content.partition('Command output:\n')
+            code = _ANTIGRAVITY_EXIT_CODE.search(content)
+            calls.append({
+                'command': args.get('CommandLine'),
+                # The PTY redraws a line after each \r, so keep only what a terminal would show.
+                'output': '\n'.join(line.rstrip('\r').rsplit('\r', 1)[-1]
+                                    for line in output.split('\n')).strip() if marker else '',
+                'exit_code': int(code.group(1)) if code else None,
+            })
+    return calls
+
+
+def _antigravity_transcript_reply(path) -> str:
+    """The assistant text of the latest turn, or '' when the transcript can't be read."""
+    texts = []
+    for step in _antigravity_transcript_steps(path):
         if step.get('type') == 'USER_INPUT':
             texts = []
         elif step.get('type') == 'PLANNER_RESPONSE':

@@ -12,7 +12,8 @@ import pytest
 
 from conftest import TOOL_PY
 
-ALL_HOOKS = sorted(TOOL_PY)
+# Antigravity reads camelCase events, not these Claude-shaped ones; tests/antigravity covers its gate.
+ALL_HOOKS = sorted(t for t in TOOL_PY if t != 'antigravity')
 # Every hook but Augment, which has no pre-prompt event at all
 # (https://docs.augmentcode.com/cli/hooks lists PreToolUse, PostToolUse, Stop,
 # SessionStart, SessionEnd and nothing else).

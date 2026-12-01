@@ -32,7 +32,7 @@ def env(tmp_path, monkeypatch):
     backfilled = []
     bounded = []
     modules = {}
-    for tool in ("claude-code", "cursor", "codex", "copilot", "augment"):
+    for tool in ("claude-code", "cursor", "codex", "copilot", "augment", "antigravity"):
         m = load_mdm_setup_module(tool)
         modules[tool] = m
         monkeypatch.setattr(m, "_run_as_user", lambda u, fn, *a, _timeout=None, **k: fn(*a, **k))
@@ -80,6 +80,11 @@ def env(tmp_path, monkeypatch):
     discovery_bin.write_text("#!/bin/sh\nexit 0\n")
     discovery_bin.chmod(0o755)
     monkeypatch.setattr(setup_cmd, "DISCOVERY_BINARY", discovery_bin)
+    # The run's own reports never leave the machine from a test; test_setup_reporting
+    # points them at a local server instead.
+    monkeypatch.setattr(setup_cmd, "_post_json", lambda *a, **k: (0, b""))
+    # Which tools look installed must not depend on the machine running the tests.
+    monkeypatch.setattr(setup_cmd, "_MACHINE_ROOT", tmp_path / "machine")
     return {"tmp": tmp_path, "home": home, "modules": modules,
             "notified": notified, "backfilled": backfilled, "bounded": bounded, "bootouts": bootouts,
             "daemon_bootouts": daemon_bootouts}
@@ -182,8 +187,14 @@ def test_setup_full_run_configures_everything(env):
     assert cfg["api_key"] == "per-device-key"
     assert cfg["base_url"] == "https://backend.getunbound.ai"
 
-    # completion notify fired once per tool (5: claude, cursor, codex, copilot, augment)
-    assert len(env["notified"]) == 5
+    # antigravity per-user hooks.json entry: every event runs the binary, no unbound.py.
+    antigravity = json.loads((env["home"] / ".gemini" / "config" / "hooks.json").read_text())
+    ag_mod = env["modules"]["antigravity"]
+    assert antigravity == {"unbound": ag_mod.build_hook_entry(f'"{BIN}" hook antigravity')}
+    assert not (env["home"] / ".gemini" / "antigravity-hooks" / "unbound.py").exists()
+
+    # completion notify fired once per tool (6: claude, cursor, codex, copilot, augment, antigravity)
+    assert len(env["notified"]) == 6
     # backfill NOT run without --backfill
     assert env["backfilled"] == []
 
@@ -830,6 +841,27 @@ def test_clear_command_removes_the_codex_install(env, monkeypatch):
     assert not hooks_json.exists() or not any(_codex_registrations(env["home"]).values())
 
 
+def test_antigravity_binary_install_replaces_the_python_era_script_keeps_user_hooks_and_clears(env):
+    hooks_json = env["home"] / ".gemini" / "config" / "hooks.json"
+    script = env["home"] / ".gemini" / "antigravity-hooks" / "unbound.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("# python era\n")
+    lint = {"enabled": True, "Stop": [{"type": "command", "command": "./lint.sh"}]}
+    hooks_json.parent.mkdir(parents=True)
+    hooks_json.write_text(json.dumps({"lint": lint, "unbound": {"Stop": [
+        {"type": "command", "command": str(script)}]}}))
+    assert setup_cmd.run(["--api-key", "admin-key", "--tools", "antigravity"]) == 0
+    assert not script.exists()
+    doc = json.loads(hooks_json.read_text())
+    assert doc["lint"] == lint
+    assert doc["unbound"]["PreToolUse"][0]["hooks"][0]["command"] == f'"{BIN}" hook antigravity'
+    assert _states(env, "antigravity") == ["persisted"]
+    assert setup_cmd.run(["--api-key", "admin-key", "--tools", "antigravity"]) == 0
+    assert _states(env, "antigravity") == ["persisted", "persisted"]
+    assert clear_cmd.run([]) == 0
+    assert json.loads(hooks_json.read_text()) == {"lint": lint}
+
+
 def _without_hanging(fn, seconds=5):
     """Run fn, failing if anything in it blocks. Setup swallows per-tool errors,
     so the alarm is recorded rather than trusted to propagate."""
@@ -1288,7 +1320,7 @@ def test_every_vendored_function_setup_cmd_calls_actually_exists():
 
     tree = ast.parse(source)
     modules = {}
-    for tool in ("claude-code", "codex", "copilot", "cursor", "augment"):
+    for tool in ("claude-code", "codex", "copilot", "cursor", "augment", "antigravity"):
         try:
             modules[tool] = load_mdm_setup_module(tool)
         except Exception:
@@ -1821,7 +1853,28 @@ def test_a_python_era_copilot_hook_behind_a_locked_folder_is_tampered(env, monke
         setup_cmd.run(["--api-key", "admin-key"])
     finally:
         hooks_dir.chmod(0o755)
+    # One report: why setup deferred, carrying the tamper it found (WEB-6392).
     assert _states(env, "copilot") == ["tampered"]
+    [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
+    assert (report["status"], report["reason"]) == ("deferred", "hook install failed for all users")
+
+
+def test_copilot_failing_for_one_of_two_users_is_deferred_not_configured(env, monkeypatch):
+    """The MDM script says the same: the failed user has no hook, so the tool isn't configured on this device."""
+    second = env["tmp"] / "home2"
+    second.mkdir()
+    monkeypatch.setattr(env["modules"]["copilot"], "get_all_user_homes",
+                        lambda: [(ME, env["home"]), (ME, second)])
+    monkeypatch.setattr(setup_cmd, "_tool_installed", lambda tool, homes: True)
+    real_install = setup_cmd._install_copilot_hooks_for_user
+    monkeypatch.setattr(setup_cmd, "_install_copilot_hooks_for_user",
+                        lambda m, u, home: False if home == second else real_install(m, u, home))
+
+    setup_cmd.run(["--api-key", "admin-key"])
+
+    [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
+    assert (report["status"], report["reason"]) == (
+        "deferred", "Installed Copilot hooks for 1 of 2 user(s) — 1 failed")
 
 
 @pytest.mark.parametrize("tool", ["claude-code", "augment_code"])
@@ -1905,6 +1958,6 @@ def test_clear_command_removes_the_shared_token(env, monkeypatch):
     for m in env["modules"].values():
         monkeypatch.setattr(m, "device_token_in_use", lambda home_dir: True, raising=False)
         monkeypatch.setattr(m, "remove_env_var_from_user",
-                            lambda u, h, name: removed.append(name) or "cleared")
+                            lambda u, h, name: removed.append(name) or "cleared", raising=False)
     assert clear_cmd.run([]) == 0
     assert "UNBOUND_DEVICE_TOKEN" in removed

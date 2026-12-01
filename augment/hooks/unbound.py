@@ -1224,6 +1224,7 @@ _CLAUDE_BUILTIN_NAMES = {
     'claude-design': 'claude-design',
     'ccd-session': 'ccd-session',
     'ccd-session-mgmt': 'ccd-session-mgmt',
+    'ccd-turn': 'ccd-turn',
     'ide': 'ide',
 }
 
@@ -4004,6 +4005,9 @@ def _shell_detect(agent, tool_name, cwd):
         return (_shell_windows_powershell() if windows else _shell_env()), 'agent_rule'
     if agent == 'augment':
         return _shell_augment(), 'agent_rule'
+    if agent == 'antigravity':
+        # Antigravity runs Windows PowerShell on Windows, whatever the IDE's default, and $SHELL elsewhere.
+        return ('powershell' if windows else _shell_env()), 'agent_rule'
     return None, None
 
 
@@ -4036,12 +4040,15 @@ def device_os():
 
 # Only these commands are ever run; everything else is refused. DNS is a resolver call, not a command.
 _TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('route', '-n', 'get'), ('ip', '-o', 'route', 'get'),
-                          ('powershell', '-NoProfile', '-NonInteractive', '-Command'))
+                          ('powershell', '-NoProfile', '-NonInteractive', '-Command'), ('scutil', '--dns'))
 _TRANSFER_RUN_TIMEOUT = 5
 _TRANSFER_DNS_TIMEOUT = 1.5
 # Wall-clock budget for all lookups in one turn, so a slow lookup never delays the agent.
 _TRANSFER_TURN_BUDGET = 10.0
 _TRANSFER_MAX_ENDPOINTS = 10
+# How many search suffixes a name without a dot is tried with, all within one DNS timeout.
+_TRANSFER_MAX_SEARCH_DOMAINS = 32
+_TRANSFER_RESOLV_CONF = '/etc/resolv.conf'
 # How deep substitutions and `sh -c` strings are followed.
 _TRANSFER_MAX_DEPTH = 8
 # How many function calls are followed in one command, so a recursive function stays cheap.
@@ -4066,6 +4073,7 @@ _TRANSFER_WRAPPERS = {
     'command': ('', set(), 0),
     'builtin': ('', set(), 0),
     'nohup': ('', set(), 0),
+    'sshpass': ('fdpP', set(), 0),
 }
 # Reserved words that open, divide or close a compound command.
 _TRANSFER_KEYWORDS = frozenset({'{', '}', 'if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'for', 'select', 'do',
@@ -4078,6 +4086,9 @@ _TRANSFER_SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash'})
 _TRANSFER_POWERSHELLS = frozenset({'powershell', 'pwsh'})
 # Set in a command's env by `env -i`: nothing is inherited from the hook's environment.
 _TRANSFER_CLEAN_ENV = '\0clean'
+# The program a PowerShell script block that is only stored is read through, and set in the env of what it runs: where
+# that goes has no direction, as it may never run. A NUL never reaches a real command line, so no command names it.
+_TRANSFER_PS_STORED = '\0stored'
 # Set after eval or source, whose text may set any variable: one not set since then is unknown.
 _TRANSFER_UNKNOWN_ENV = '\0unknown'
 # Set by set -a: '1' on, '' off, and a substitution when it may be either; plain assignments are then exported.
@@ -5241,6 +5252,8 @@ def _transfer_wrapper_option(wrapper: str, token: str, argv: List[str], i: int, 
             if wrapper == 'env' and flag == 'i':
                 env.clear()
                 env[_TRANSFER_CLEAN_ENV] = ''
+            if wrapper == 'sshpass' and flag == 'e':
+                break  # the rest of the word, if any, names the variable holding the password
             if flag in short_flags:
                 name, value = '-' + flag, token[j:]
                 if not value and i < len(argv):
@@ -6056,7 +6069,10 @@ def _transfer_shell_flags(args: List[str]) -> tuple:
 
 
 def _transfer_shell_string(program: str, args: List[str]) -> Optional[str]:
-    """The command string `sh -c` or `powershell -Command` runs; None for any other command."""
+    """The command string `sh -c` or `powershell -Command` runs, or a stored PowerShell script block; None for any other
+    command."""
+    if program == _TRANSFER_PS_STORED:
+        return _transfer_powershell_text(args[0]) if args else None
     if program in _TRANSFER_SHELLS:
         i, letters = _transfer_shell_flags(args)[:2]
         return args[i] if 'c' in letters and i < len(args) else None
@@ -6064,31 +6080,178 @@ def _transfer_shell_string(program: str, args: List[str]) -> Optional[str]:
         for i, arg in enumerate(args):
             name = arg[1:].lower() if arg[:1] in '-/' else ''
             if name == 'c' or (len(name) >= 3 and 'command'.startswith(name)):
-                return _transfer_hashtables_emptied(' '.join(args[i + 1:]))
+                return _transfer_powershell_text(' '.join(args[i + 1:]))
     return None
 
 
-def _transfer_hashtables_emptied(text: str) -> str:
-    """A PowerShell command with each @{ } hashtable made empty: a ; in one separates its entries, not commands, and
-    what it holds names no host the cmdlet reaches."""
-    out, i, quote = [], 0, None
+# A PowerShell statement's leading `$name =`, `[type]$scope:name +=` or `$a.b[0] =`, which assigns what follows it, and
+# the { of a script block it assigns.
+_TRANSFER_PS_ASSIGNMENT = re.compile(
+    r'[ \t]*(?:\[(?:[\w., ]|\[[\w., ]*\])*\][ \t]*)*\$(?:\{[^}]*\}|[\w:?]+)(?:\.\w+|\[[^\]]*\])*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)'
+    r'([ \t\r\n]*\{)?')
+# A statement's leading exit, return, throw, break or continue, in any case.
+_TRANSFER_PS_JUMP = re.compile(r'[ \t]*(?:exit|return|throw|break|continue)(?![\w-])', re.IGNORECASE | re.ASCII)
+# A PowerShell variable as written: $name, $scope:name or ${name}.
+_TRANSFER_PS_VARIABLE = re.compile(r'\$(\{[^}]*\}|[\w:?]+)')
+# What follows a variable that is set: = but not ==.
+_TRANSFER_PS_SET = re.compile(r'[ \t]*=(?!=)')
+# What runs a stored block when written just before its variable: the & or . call operator, or a -ScriptBlock parameter.
+_TRANSFER_PS_CALLER = re.compile(r'(?:(?:^|[\s;(|{"])[&.]|(?:^|\s)-scr\w*)[ \t]*$', re.IGNORECASE | re.ASCII)
+# What runs it when written just after: .Invoke() or .InvokeReturnAsIs().
+_TRANSFER_PS_INVOKED = re.compile(r'\.invoke(?:returnasis)?[ \t]*\(', re.IGNORECASE | re.ASCII)
+# A statement whose block runs only when an earlier branch doesn't: else, elseif, catch, trap or switch.
+_TRANSFER_PS_BRANCH = re.compile(r'\s*(?:else|elseif\s*\(.*\)|catch\b[^{]*|trap\b[^{]*|switch\b.*)\s*',
+                                 re.IGNORECASE | re.ASCII | re.DOTALL)
+# An Invoke-Command whose script block runs on another machine: a computer, session, host, VM, container or URI named.
+_TRANSFER_PS_REMOTE = re.compile(r'[\s(]*(?:invoke-command|icm)\s(?:.*\s)?-(?:comp\w*|cn|sess\w*|hostn\w*|vm\w*|'
+                                 r'cont\w*|conn\w*|uri|cu)(?![\w-])', re.IGNORECASE | re.ASCII | re.DOTALL)
+# The rest of a statement after a script block, up to the next separator or brace.
+_TRANSFER_PS_STATEMENT_REST = re.compile(r'[^;\n|{}]*')
+# A statement that starts with Invoke-Command, the only one whose block may run on another machine.
+_TRANSFER_PS_INVOKE = re.compile(r'[\s(]*(?:invoke-command|icm)\s', re.IGNORECASE | re.ASCII)
+# Past this length every block is read as run here, so a crafted command can't make the reader slow.
+_TRANSFER_PS_MAX_CHARS = 4000
+
+
+def _transfer_powershell_text(text: str) -> str:
+    """A PowerShell command as the shell reader reads it: comments dropped, @{ } hashtables emptied, script block braces
+    on lines of their own and leading `$name =` assignments dropped. A block only stored, or run on another machine, is
+    read with no direction, and a jump inside a block is dropped, as the block may not run."""
+    long = len(text) > _TRANSFER_PS_MAX_CHARS
+    text = _transfer_ps_uncommented(text)
+    out, i, quote, starts, depth, chain, command = [], 0, None, True, 0, [], 0
     while i < len(text):
+        found = _TRANSFER_PS_ASSIGNMENT.match(text, i) if starts else None
+        jump = _TRANSFER_PS_JUMP.match(text, i) if starts and depth else None
+        starts, assigned, chain = False, chain, []
+        if found and found.group(1):
+            end = 0 if long else _transfer_hashtable_end(text, found.end())
+            if long or _transfer_ps_named_later(assigned + [found.group(0)], text, end):
+                i = found.end() - 1  # its { is read next, as a block that runs
+            else:
+                out.append(_transfer_ps_stored(text[found.end() - 1:end]))
+                i = end
+            continue
+        if found:
+            # What it assigns from is read, another `$name =` included.
+            i, starts, chain, command = found.end(), True, assigned + [found.group(0)], found.end()
+            continue
+        if jump:
+            i = jump.end()  # what follows it, such as the pipeline a return passes on, still runs
+            continue
         if not quote and text.startswith('@{', i):
             out.append('@{}')
             i = _transfer_hashtable_end(text, i + 2)
             continue
+        if not quote and text.startswith('${', i):
+            end = text.find('}', i) + 1 or len(text)  # a ${name} variable
+            out.append(text[i:end])
+            i = end
+            continue
         ch = text[i]
+        if ch == '`' and quote != "'":
+            # An escaped character is literal, a quote, brace or line end included; written as the shell reader takes
+            # it, behind a backslash where it needs one.
+            escaped = '\n' if text.startswith('`\r\n', i) else text[i + 1:i + 2]
+            out.append('\\' + escaped if escaped and (not quote or escaped in '"$`\\') else escaped)
+            i += 2 + (escaped != text[i + 1:i + 2])
+            continue
+        if ch == '\\' and quote != "'":
+            out.append('\\\\')  # a backslash is a plain character in PowerShell, not an escape
+            i += 1
+            continue
+        if not quote and ch == '{' and not long and (_TRANSFER_PS_BRANCH.fullmatch(text, command, i) or
+                                                     _transfer_ps_remote(text, command, i)):
+            end = _transfer_hashtable_end(text, i + 1)
+            out.append('\n' + _transfer_ps_stored(text[i:end]) + '\n')  # it may not run, or runs on another machine
+            i = end
+            continue
+        if not quote and ch in '{}':
+            out.append('{\n' if ch == '{' else '\n}')
+            depth = depth + 1 if ch == '{' else max(depth - 1, 0)
+            starts, i, command = ch == '{', i + 1, i + 1
+            continue
         quote = (None if ch == quote else quote) if quote else (ch if ch in '\'"' else None)
+        starts = not quote and ch in ';\n('
+        command = i + 1 if not quote and ch in ';\n|&' else command
         out.append(ch)
         i += 1
     return ''.join(out)
 
 
+def _transfer_ps_remote(text: str, start: int, i: int) -> bool:
+    """Whether the { at i opens a block that an Invoke-Command from start runs on another machine, named before or after
+    the block."""
+    if not _TRANSFER_PS_INVOKE.match(text, start, i):
+        return False
+    after = _TRANSFER_PS_STATEMENT_REST.match(text, _transfer_hashtable_end(text, i + 1)).group(0)
+    return bool(_TRANSFER_PS_REMOTE.match(text[start:i] + ' ' + after))
+
+
+def _transfer_ps_stored(block: str) -> str:
+    """A script block that may not run here, read apart through the stored program, quoted for the shell reader."""
+    return _TRANSFER_PS_STORED + " '" + block.replace("'", "'\\''") + "'"
+
+
+def _transfer_ps_uncommented(text: str) -> str:
+    """PowerShell text with each comment made a space: a <# #> block whole and a # to the end of its line, each only
+    where a word starts outside quotes, so a URL's #fragment or a quoted or escaped # stays."""
+    out, i, quote, word = [], 0, None, True
+    while i < len(text):
+        if word and not quote and text.startswith(('<#', '#'), i):
+            block = text.startswith('<#', i)
+            end = text.find('#>', i + 2) if block else text.find('\n', i)
+            i = len(text) if end < 0 else end + 2 if block else end
+            out.append(' ')
+            continue
+        ch = text[i]
+        if ch == '`' and quote != "'":
+            out.append(text[i:i + 2])  # an escaped character is literal
+            i, word = i + 2, False
+            continue
+        quote = (None if ch == quote else quote) if quote else (ch if ch in '\'"' else None)
+        word = not quote and ch in ' \t\r\n;|&(){}'
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _transfer_ps_named_later(assignments: List[str], text: str, end: int) -> bool:
+    """Whether a variable the assignments store a script block in is called later in text, by & or ., .Invoke() or a
+    -ScriptBlock parameter, before it is set again; a single-quoted, escaped or reading mention doesn't run it."""
+    names = {_transfer_ps_name(found.group(1)) for found in map(_TRANSFER_PS_VARIABLE.search, assignments) if found}
+    i, quote = end, None
+    while i < len(text):
+        ch = text[i]
+        if ch == '`' and quote != "'":
+            i += 2  # an escaped character is literal
+            continue
+        found = _TRANSFER_PS_VARIABLE.match(text, i) if ch == '$' and quote != "'" else None
+        if found and _transfer_ps_name(found.group(1)) in names:
+            if not quote and _TRANSFER_PS_SET.match(text, found.end()):
+                return False  # set again, it holds the block no more
+            if _TRANSFER_PS_CALLER.search(text[max(end, i - 40):i]) or _TRANSFER_PS_INVOKED.match(text, found.end()):
+                return True
+        if ch in '\'"' and quote in (None, ch):
+            quote = None if quote else ch
+        i = found.end() if found else i + 1
+    return False
+
+
+def _transfer_ps_name(written: str) -> str:
+    """A PowerShell variable's name as written after its $, without braces or scope, in lower case."""
+    return (written[1:-1] if written[:1] == '{' else written).rsplit(':', 1)[-1].lower()
+
+
 def _transfer_hashtable_end(text: str, i: int) -> int:
-    """The index after the } that closes a PowerShell @{ whose contents start at i, past quotes and nested braces."""
+    """The index after the } that closes a PowerShell @{ or { whose contents start at i, past quotes and nested
+    braces."""
     depth, quote = 1, None
     while i < len(text) and depth:
         ch = text[i]
+        if ch == '`' and quote != "'":
+            i += 2  # an escaped character is literal
+            continue
         if quote:
             quote = None if ch == quote else quote
         elif ch in '\'"':
@@ -6269,9 +6432,12 @@ def _transfer_simple(words: List[str], before: str, after: str, io: list, shell:
         options = _transfer_shell_flags(args)[2] if program in _TRANSFER_SHELLS else {}
         nested = {k: v for k, v in env.items() if k not in _TRANSFER_SET_OPTIONS.values()}
         nested.update((_TRANSFER_SET_OPTIONS[name], value) for name, value in options.items() if name != 'noexec')
+        if program == _TRANSFER_PS_STORED:
+            nested[_TRANSFER_PS_STORED] = ''
         calls = [] if options.get('noexec') == '1' else _transfer_walk(items, cwd, nested, depth + 1, positional)
-        if options.get('noexec'):
-            _transfer_unsure_calls(calls)  # zsh's spelling of -n, which bash rejects: it may not run them
+        if options.get('noexec') or program == _TRANSFER_PS_STORED:
+            # zsh's spelling of -n, which bash rejects, or a script block only stored: it may not run them.
+            _transfer_unsure_calls(calls)
         calls = [call[:4] + (call[4] or other_user, call[5] + (layer,)) + call[6:] for call in calls]
     else:
         calls = [(program, args, env, cwd, other_user, (layer,), False)] if program else []
@@ -7187,13 +7353,17 @@ def _transfer_ps_parameter(name: str) -> str:
 
 def _transfer_web_cmdlet(args: List[str], sends: bool, proxied: bool = False) -> List[tuple]:
     """Invoke-WebRequest's or Invoke-RestMethod's URI: sent to with a body, file, form, piped input or sending
-    method; else fetched from. It goes through a proxy with -Proxy, or one the command set unless -NoProxy."""
-    uri, out, positional, proxy, named, i = '', sends, [], None, set(), 0
+    method; else fetched from, unless a splat may hold one, which leaves it unknown. It goes through a proxy with
+    -Proxy, or one the command set unless -NoProxy."""
+    uri, out, positional, proxy, named, splat, i = '', sends, [], None, set(), False, 0
     while i < len(args):
         arg, i = args[i], i + 1
         if arg == '--':
             positional.extend(args[i:])  # PowerShell's end of parameters: every word after it is an argument
             break
+        if arg.startswith('@'):
+            splat = True  # a splatted hashtable or array may bind any parameter not named here
+            continue
         if not re.match(r'^-[A-Za-z]', arg):
             positional.append(arg)
             continue
@@ -7222,8 +7392,8 @@ def _transfer_web_cmdlet(args: List[str], sends: bool, proxied: bool = False) ->
         return []  # -Proxy and -NoProxy, whatever its value, are in different parameter sets: PowerShell rejects them
     uri = uri or (positional[0] if positional else '')
     proxy = proxied if proxy is None else proxy
-    return [('out' if out else 'in', _transfer_url_host(uri, _TRANSFER_POWERSHELL_SCHEMES), None, None, proxy)] if uri \
-        else []
+    direction = 'out' if out else '' if splat else 'in'  # a splat may hold a body or sending method
+    return [(direction, _transfer_url_host(uri, _TRANSFER_POWERSHELL_SCHEMES), None, None, proxy)] if uri else []
 
 
 def _transfer_stdio(layers: tuple) -> tuple:
@@ -7564,6 +7734,91 @@ def _transfer_addresses(host: str, state: Dict, lookup: bool = True) -> list:
     return state[key]
 
 
+def _transfer_search_domains(state: Dict, stop: float) -> List[str]:
+    """The suffixes this machine's resolver tries after a name without a dot, in order, read once per turn by stop:
+    scutil's on macOS, whose VPN resolvers add their own, resolv.conf's elsewhere and the registry's on Windows; [] when
+    unknown."""
+    if 'search' not in state:
+        state['search'] = []
+        try:
+            if _transfer_platform() == 'windows':
+                found = _transfer_windows_search_domains()
+            elif _transfer_platform() == 'darwin':
+                out = _transfer_run(['scutil', '--dns'], None, state, _transfer_deadline(state) - stop) or ''
+                out = out.split('\nDNS configuration (for scoped')[0]
+                found = re.findall(r'^\s*search domain\[\d+\]\s*:\s*(\S+)', out, re.MULTILINE)
+            else:
+                with open(_TRANSFER_RESOLV_CONF, encoding='utf-8', errors='replace') as config:
+                    lines = [line.split() for line in config.read(64 * 1024).splitlines()]
+                # The last search or domain line wins, as the resolver reads them.
+                found = next((words[1:] for words in reversed(lines) if words[:1] in (['search'], ['domain'])), [])
+            names = [_transfer_clean_host(name.strip('.')) for name in found]
+            state['search'] = list(dict.fromkeys(name for name in names if name))[:_TRANSFER_MAX_SEARCH_DOMAINS]
+        except Exception:
+            pass
+    return state['search']
+
+
+def _transfer_windows_search_domains() -> List[str]:
+    """Windows' suffix search list when one is set, else its primary suffix and then each adapter's own."""
+    import winreg
+    parameters = r'SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+
+    def values(path: str, names: tuple) -> List[str]:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                found = []
+                for name in names:
+                    try:
+                        found += [v for v in str(winreg.QueryValueEx(key, name)[0]).replace(' ', ',').split(',') if v]
+                    except OSError:
+                        pass
+                return found
+        except OSError:
+            return []
+
+    listed = values(r'SOFTWARE\Policies\Microsoft\Windows NT\DNSClient', ('SearchList',)) or \
+        values(parameters, ('SearchList',))
+    if listed:
+        return listed
+    found = values(r'SOFTWARE\Policies\Microsoft\System\DNSClient', ('PrimaryDnsSuffix',)) or \
+        values(parameters, ('NV Domain', 'Domain'))[:1]
+    try:
+        adapters = parameters + '\\Interfaces'
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, adapters) as interfaces:
+            for n in range(winreg.QueryInfoKey(interfaces)[0]):
+                found += values(adapters + '\\' + winreg.EnumKey(interfaces, n), ('Domain', 'DhcpDomain'))[:1]
+    except OSError:
+        pass
+    return found
+
+
+def _transfer_completed(host: str, addresses: list, state: Dict) -> str:
+    """The full name the resolver completed a name without a dot with: the first search suffix whose name resolves to
+    one of the same addresses, all tried within one DNS timeout; the name itself when none does or it has a dot."""
+    import ipaddress
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    if '.' in host or not addresses:
+        return host
+    key = ('completed', host)
+    if key not in state:
+        state[key] = host
+        stop = min(time.monotonic() + _TRANSFER_DNS_TIMEOUT, _transfer_deadline(state))
+        for suffix in _transfer_search_domains(state, stop):
+            remaining = stop - time.monotonic()
+            if remaining <= 0:
+                break
+            # Asked as an absolute name, so the resolver can't append its suffixes to the candidate too.
+            if set(_transfer_resolve(host + '.' + suffix + '.', remaining)) & set(addresses):
+                state[key] = host + '.' + suffix
+                break
+    return state[key]
+
+
 def _transfer_address_kind(addresses: list) -> str:
     """public when any address is public, else the first address's kind; unresolved when there is none."""
     kinds = [_transfer_kind(a) for a in addresses]
@@ -7673,6 +7928,9 @@ def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool
         resolved = host if jumps or failed else resolved or host
         found = [] if failed or jumps else _transfer_addresses(resolved, state, lookup)
     address = _transfer_address_kind(found)
+    # A name without a dot is recorded by the full name the resolver completed it with, unless it is this machine.
+    if lookup and found and not (dial and dial[1]) and address != 'loopback':
+        resolved = _transfer_completed(resolved, found, state)
     endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address,
                 'route': _transfer_route(found, state) if lookup and address in ('private', 'cgnat') else ''}
     return {k: v for k, v in endpoint.items() if v}
@@ -7684,18 +7942,25 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
     try:
         if not isinstance(command, str) or not command.strip():
             return None
-        tool, endpoints, state['call_text'] = None, [], command
+        endpoints, stored, tools, state['call_text'] = [], [], [], command
         for program, args, env, call_cwd, other_user, layers, unsure in \
                 _transfer_walk(_TransferLexer(command).read() or [], cwd, {}, 0):
             found = _transfer_parse(program, args, env, other_user, layers, state)
             for raw in (found[1] if found else []):
-                if len(endpoints) >= _TRANSFER_MAX_ENDPOINTS:
+                # Blocks that may never run fill a limit of their own, so they can't crowd out a transfer that ran.
+                if stored.count(_TRANSFER_PS_STORED in env) >= _TRANSFER_MAX_ENDPOINTS:
                     break
+                if _TRANSFER_PS_STORED in env:
+                    raw = ('',) + tuple(raw[1:])  # a script block only stored may never run: no direction
                 endpoint = _transfer_endpoint(raw, call_cwd, state, sure and not unsure)
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
-                    tool = tool or found[0]
-        return {'tool': tool, 'endpoints': endpoints} if endpoints else None
+                    stored.append(_TRANSFER_PS_STORED in env)
+                    tools.append(found[0])
+        while len(endpoints) > _TRANSFER_MAX_ENDPOINTS:
+            last = len(stored) - 1 - stored[::-1].index(True)
+            del endpoints[last], stored[last], tools[last]
+        return {'tool': tools[0], 'endpoints': endpoints} if endpoints else None
     except Exception:
         return None
 
@@ -7720,6 +7985,1654 @@ def _with_call_ts(entry: Dict, stamp: Any) -> Dict:
         entry['ts'] = ts
     return entry
 # --- end transfer resolution ---
+
+
+# KEEP IN SYNC: account resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
+# --- Account resolution: which account each platform command acted as, identity fields only, fail-open ---
+
+# Only these commands are ever run; everything else is refused. All are local, and none of them prints a credential.
+_ACCOUNT_ALLOWED_RUNS = (
+    ('git', 'config', '--get'),
+    ('git', 'config', '--name-only', '--list'),
+    ('git', 'remote', '-v'),
+    ('git', 'remote', 'get-url', '--push'),
+    ('git', 'symbolic-ref', '--short', 'HEAD'),
+    ('gh', 'config', 'get'),
+    ('kubectl', 'config', 'view'),
+)
+# Options that turn one of the allowed lookups into a credential dump. The allow-list is a prefix match, so
+# `kubectl config view` would otherwise accept `--raw`, which prints the kubeconfig's keys in full.
+_ACCOUNT_REFUSED_OPTIONS = frozenset({'--raw', '--flatten', '--show-secrets', '--include-secrets',
+                                      '--export-credentials', '--decrypt', '--show-password'})
+_ACCOUNT_RUN_TIMEOUT = 5
+# Wall-clock budget for every account lookup in one turn, so a slow one never delays the agent.
+_ACCOUNT_TURN_BUDGET = 10.0
+# Accounts kept for one call; two is the real maximum today (a login and a committer identity).
+_ACCOUNT_MAX = 4
+_ACCOUNT_MAX_VALUE = 255
+# A human name carries spaces — an Azure subscription is called "Acme Production" — so it has its own reader.
+_ACCOUNT_MAX_NAME = 120
+
+
+# A path or configuration value, which is longer than an identity and may hold spaces.
+_ACCOUNT_MAX_PATH = 512
+# Variables an `export` earlier in the turn still decides. The hook is a fresh process per event and never inherits
+# them, so they are remembered from the command text; prod has 86 commands beginning with `export` per 12,000.
+_ACCOUNT_REMEMBERED = frozenset({
+    'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_AUTHOR_EMAIL',
+    'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_NOSYSTEM', 'XDG_CONFIG_HOME',
+    'HOME', 'USERPROFILE',
+    'GH_HOST', 'GH_REPO', 'GH_CONFIG_DIR', 'GH_TOKEN',
+    'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN',
+    'GITHUB_ENTERPRISE_TOKEN',
+    'AWS_PROFILE', 'AWS_DEFAULT_PROFILE', 'AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE', 'AWS_ACCESS_KEY_ID',
+    'AWS_ROLE_ARN', 'AWS_WEB_IDENTITY_TOKEN_FILE',
+    'AZURE_CONFIG_DIR', 'AZURE_CLOUD_NAME',
+    'KUBECONFIG', 'HOME', 'USERPROFILE',
+})
+# A configuration file longer than this is not one of the small files we read, and is skipped rather than parsed.
+_ACCOUNT_MAX_FILE_BYTES = 512 * 1024
+# The twelve digits of an AWS account, wherever it is written.
+_ACCOUNT_AWS_ID = re.compile(r'^\d{12}$')
+_ACCOUNT_ROLE_ARN = re.compile(r'^arn:[a-z0-9-]*:[a-z0-9-]*::?(\d{12}):')
+# `<account>.dkr.ecr.<region>.amazonaws.com` names the AWS account in the hostname, with no credential involved.
+_ACCOUNT_ECR_HOST = re.compile(r'^(\d{12})\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?$')
+# docker subcommands that reach a registry; everything else stays on the machine.
+_ACCOUNT_DOCKER_REGISTRY = frozenset({'push', 'pull', 'login'})
+# docker's management form: `docker image push` names the same call as `docker push`.
+_ACCOUNT_DOCKER_GROUPS = frozenset({'image'})
+# What a registry-less image name is published to.
+_ACCOUNT_DOCKER_DEFAULT = 'docker.io'
+# docker's own options that take a value, so the image is not read out of one.
+_ACCOUNT_DOCKER_VALUE_OPTIONS = frozenset({'--context', '-c', '-H', '--host', '--config', '--log-level', '-l', '--tlscacert',
+                                           '--tlscert', '--tlskey', '--platform', '-u', '--username', '-p',
+                                           '--password'})
+# Separates the fields asked of kubectl in one go, because none of them may contain it.
+_ACCOUNT_KUBE_SEPARATOR = '|'
+# Fixed for every run: git must not page, prompt or take a lock on our account.
+_ACCOUNT_RUN_ENV = {'GIT_PAGER': 'cat', 'PAGER': 'cat', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0',
+                    'GIT_ASKPASS': '', 'SSH_ASKPASS': '', 'CLICOLOR': '0', 'NO_COLOR': '1'}
+# The gh commands that act on a repository, and so read the checkout's remote when none is named: the ones
+# that take `--repo`. `gh api`, `gh search`, `gh gist` and `gh auth` use gh's default host instead.
+_ACCOUNT_GH_REPO_SCOPED = frozenset({'pr', 'issue', 'repo', 'run', 'workflow', 'release', 'label', 'cache',
+                                     'secret', 'variable', 'browse', 'ruleset', 'attestation'})
+# gh options that take no value, so the word after one is still an operand (`gh pr view --web <url>`). Long
+# forms only: a short flag means different things under different subcommands (`-f` takes a value in `gh api`).
+_ACCOUNT_GH_SWITCHES = frozenset({
+    '--web', '--draft', '--fill', '--fill-first', '--fill-verbose', '--yes', '--comments', '--approve',
+    '--request-changes', '--squash', '--merge', '--rebase', '--auto', '--disable-auto', '--admin', '--delete-branch',
+    '--detach', '--force', '--undo', '--dry-run', '--editor', '--watch', '--exit-status', '--log', '--log-failed',
+    '--verbose', '--prerelease', '--latest', '--clobber',
+})
+# Short no-value flags, which mean different things under different subcommands, so listed per subcommand.
+_ACCOUNT_GH_SHORT_SWITCHES = {('pr', 'merge'): frozenset({'-s', '-m', '-r', '-d'}),
+                              ('pr', 'review'): frozenset({'-a', '-r', '-c', '--comment'})}
+# gh options whose value is text or a payload — a title, a body, `gh api`'s fields, headers and filters — so the
+# word after one is never an option or the operand, however it reads.
+_ACCOUNT_GH_TEXT_OPTIONS = frozenset({
+    '--title', '-t', '--body', '-b', '--body-file', '-F', '--notes', '--subject',
+    '-f', '--raw-field', '--field', '-H', '--header', '--input', '-q', '--jq', '--template', '-X', '--method',
+    '-p', '--preview', '--cache',
+})
+# A token in the environment signs in as whoever owns it, which cannot be read offline, so the login is unknown.
+# gh reads the first pair for github.com and *.ghe.com, the second for any other host (and GITHUB_TOKEN there too
+# inside a codespace).
+_ACCOUNT_GH_TOKENS = ('GH_TOKEN', 'GITHUB_TOKEN')
+_ACCOUNT_GHE_TOKENS = ('GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GITHUB_TOKEN')
+# git subcommands that reach a remote, and those that write a commit the committer identity goes into.
+_ACCOUNT_GIT_REMOTE = frozenset({'push', 'fetch', 'pull', 'clone', 'ls-remote', 'archive'})
+_ACCOUNT_GIT_COMMITS = frozenset({'commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'commit-tree'})
+# git's own options before the subcommand that take a value, so the subcommand is found at the right word.
+_ACCOUNT_GIT_VALUE_OPTIONS = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path',
+                                        '--config-env', '--super-prefix'})
+# `git push` options whose value is a separate word. Absent on purpose: those whose value is optional
+# (`--force-with-lease`), since bare the next word is the remote, and `--repo`, whose value IS the remote.
+_ACCOUNT_PUSH_VALUE_OPTIONS = frozenset({'--receive-pack', '--exec', '-o', '--push-option', '--repo'})
+
+
+def _account_deadline(state: Dict) -> float:
+    """When this turn's account lookups must stop: the transfer walk's own clock, started by whichever runs first."""
+    return state.setdefault('deadline', time.monotonic() + state.get('budget', _ACCOUNT_TURN_BUDGET))
+
+
+def _account_run(argv: List[str], cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
+    """Run one allowlisted lookup within its timeout and the turn's budget; None when refused, slow or failing."""
+    try:
+        if not any(tuple(argv[:len(p)]) == p for p in _ACCOUNT_ALLOWED_RUNS):
+            return None
+        if any(arg.split('=', 1)[0] in _ACCOUNT_REFUSED_OPTIONS for arg in argv):
+            return None
+        remaining = _account_deadline(state) - time.monotonic()
+        if remaining <= 0:
+            return None
+        if argv[:1] == ['git'] and not isinstance(cwd, str):
+            return None
+        for name, value in (env or {}).items():
+            # A configuration location set to something unreadable — a substitution, an unexpanded `$VAR` — would
+            # be dropped from the child, which then reads the default file instead, so the lookup is refused.
+            read = _account_value if name in _ACCOUNT_IDENTITY_VALUES else _account_path
+            steering = name in _ACCOUNT_CONFIG_STEERING or name.startswith(_ACCOUNT_INDEXED_CONFIG)
+            if steering and isinstance(value, str) and (
+                    _TRANSFER_SUBSTITUTED in value or (value.strip() and read(value) is None)):
+                return None
+        program = _transfer_executable(argv[0])
+        if program is None:
+            return None
+        # Only the remembered names are carried from the command text, so nothing else it set can steer the run.
+        passed, dropped = {}, []
+        for name, value in (env or {}).items():
+            if name not in _ACCOUNT_REMEMBERED and not name.startswith(_ACCOUNT_INDEXED_CONFIG):
+                continue
+            # A path or a configuration value may hold spaces; only an identity has to be one word.
+            kept = _account_value(value) if name in _ACCOUNT_IDENTITY_VALUES else _account_path(value)
+            if kept:
+                passed[name] = value
+            else:
+                # The command's shell unset it, so the hook's own value must not reach the child either.
+                dropped.append(name)
+        child = {} if _TRANSFER_CLEAN_ENV in (env or {}) else {
+            key: value for key, value in os.environ.items() if key not in dropped}
+        result = subprocess.run([program] + argv[1:], cwd=cwd if isinstance(cwd, str) else None,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                env={**child, **passed, **_ACCOUNT_RUN_ENV},
+                                timeout=min(_ACCOUNT_RUN_TIMEOUT, remaining))
+        return result.stdout if result.returncode == 0 else None
+    except Exception:
+        return None
+
+
+# The variables that decide WHERE a tool reads its configuration. One of these set to something unreadable
+# makes every lookup answer for the wrong file, so the lookup is refused rather than answered.
+_ACCOUNT_CONFIG_STEERING = frozenset({
+    'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS',
+    'GIT_DIR', 'GIT_WORK_TREE', 'XDG_CONFIG_HOME', 'GH_CONFIG_DIR', 'AWS_CONFIG_FILE', 'AZURE_CONFIG_DIR',
+    'KUBECONFIG', 'HOME', 'USERPROFILE',
+})
+# git reads `GIT_CONFIG_COUNT` settings from indexed pairs, so they travel with it rather than being named one
+# by one in the table above.
+_ACCOUNT_INDEXED_CONFIG = ('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')
+# The remembered names whose value names a person rather than a place, so it is one word by definition.
+_ACCOUNT_IDENTITY_VALUES = frozenset({
+    'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_COUNT', 'GH_HOST', 'GH_TOKEN', 'GITHUB_TOKEN',
+    'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
+})
+
+
+def _account_env_key(env: Dict) -> tuple:
+    """The settings that can change a lookup's answer, so a memo never answers a different question.
+
+    Every name the lookup forwards is part of it, the indexed `GIT_CONFIG_KEY_n` pairs included, and so is a
+    name the shell unset: `unset GIT_CONFIG_GLOBAL` must not share an answer with a call that never had it."""
+    present = tuple(sorted((name, value) for name, value in (env or {}).items()
+                           if name in _ACCOUNT_REMEMBERED or name.startswith(_ACCOUNT_INDEXED_CONFIG)))
+    for marker in (_TRANSFER_UNKNOWN_ENV, _TRANSFER_CLEAN_ENV):
+        if marker in (env or {}) or (marker is _TRANSFER_UNKNOWN_ENV and _account_beyond_reading(env)):
+            present += (('', marker),)
+    return present
+
+
+def _account_once(state: Dict, key: tuple, resolve) -> Any:
+    """One lookup per distinct question in a turn, so twenty calls to the same host resolve it once."""
+    memo = state.setdefault('account_memo', {})
+    if key not in memo:
+        memo[key] = resolve()
+    return memo[key]
+
+
+def _account_value(value: Any) -> Optional[str]:
+    """One identity value, bounded and refused when it is not a single word or holds a `$` expansion the walk left
+    unexpanded; None when it names nothing or cannot be read."""
+    if not isinstance(value, str):
+        return None
+    word = value.strip()[:_ACCOUNT_MAX_VALUE]
+    if not word or '$' in word or any(ch.isspace() or ord(ch) < 32 for ch in word):
+        return None
+    return word
+
+
+def _account_name(value: Any) -> Optional[str]:
+    """A human name as it was reported, spaces and all; None when it names nothing or carries a control character."""
+    if not isinstance(value, str):
+        return None
+    name = ' '.join(value.split())[:_ACCOUNT_MAX_NAME]
+    if not name or any(ord(ch) < 32 for ch in name):
+        return None
+    return name
+
+
+def _account_path(value: Any) -> Optional[str]:
+    """One configuration value as it was given, spaces and all; None when it names nothing or cannot be read."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()[:_ACCOUNT_MAX_PATH]
+    if not text or '$' in text or any(ord(ch) < 32 for ch in text):
+        return None
+    return text
+
+
+def _account_config_location(path: str, env: Dict, cwd: Optional[str]) -> Optional[str]:
+    """A configured file or folder as its CLI opens it: `~` from the home folder, a relative one from the call's."""
+    if path == '~' or path.startswith('~/') or (os.name == 'nt' and path.startswith('~\\')):
+        home = _account_home(env)
+        return (os.path.join(home, path[2:]) if path[2:] else home) if home else None
+    if os.path.isabs(path):
+        return path
+    # Another user's `~name` is not resolved here, and a relative path needs the folder the call ran in.
+    return os.path.join(cwd, path) if isinstance(cwd, str) and not path.startswith('~') else None
+
+
+def _account_beyond_reading(env: Dict) -> bool:
+    """Whether this call's environment is past reading at all, as it is after a `source` or an `eval`."""
+    return _TRANSFER_UNKNOWN_ENV in (env or {})
+
+
+def _account_known(name: str, env: Dict, reader=None) -> tuple:
+    """(the variable's value, whether it is knowable at all).
+
+    A substitution anywhere in it — `ghp_$(cat token)` as much as `$(cat token)` — means it is set to something
+    this process cannot see, and a source or eval may have set it to anything. Neither is the same as unset, so
+    the hook's own value must not stand in for either."""
+    raw = (env or {}).get(name)
+    if isinstance(raw, str) and _TRANSFER_SUBSTITUTED in raw:
+        return None, False
+    read = reader or _account_value
+    if name in (env or {}):
+        # Present and empty means the command's shell unset it, which is not the same as never having had it; set
+        # to something that cannot be read is not absent either, and stays unknown rather than falling through.
+        value = read(raw)
+        return value, value is not None or not (isinstance(raw, str) and raw.strip())
+    if _TRANSFER_CLEAN_ENV in (env or {}):
+        # `env -i` cleared the environment, so the child sees nothing this process holds.
+        return None, True
+    if _account_beyond_reading(env):
+        return None, False
+    # Inherited and already expanded; one this reader cannot take is still set, so unknown rather than absent.
+    raw = os.environ.get(name)
+    value = read(raw)
+    return value, value is not None or not (isinstance(raw, str) and raw.strip())
+
+
+def _account_setting(name: str, env: Dict) -> Optional[str]:
+    """What a variable is worth for this call, or None when it is unset or beyond reading."""
+    return _account_known(name, env)[0]
+
+
+def _account_option(args: List[str], names: tuple, reader=None, attached: bool = False,
+                    skip: frozenset = frozenset()) -> tuple:
+    """(what a call names with one of these options, whether it is readable); (None, True) when it names none.
+    The last occurrence wins, as each CLI's own parser does; the value after an option in `skip` is not read."""
+    raw = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == '--':
+            # Everything after this belongs to the command being run, not to the one naming the option.
+            break
+        if arg in skip:
+            i += 2
+            continue
+        if arg in names and i + 1 < len(args):
+            raw, i = args[i + 1], i + 2
+            continue
+        for name in names:
+            if arg.startswith(name + '='):
+                raw = arg.split('=', 1)[1]
+                break
+            if attached and len(name) == 2 and name[0] == '-' and arg.startswith(name) and len(arg) > 2:
+                # Only where the CLI takes it: gh reads `-Racme/app`, while kubectl reads `-server` as a flag.
+                raw = arg[2:]
+                break
+        i += 1
+    if raw is None:
+        return None, True
+    value = (reader or _account_value)(raw)
+    return (value, True) if value else (None, False)
+
+
+def _account_host_of(url: str) -> Optional[str]:
+    """The host a git remote URL names, for an https, ssh or scp-style address; None when it names none."""
+    text = url.strip().rstrip('/')
+    if not text:
+        return None
+    if '://' in text:
+        host = _transfer_url_host(text, frozenset({'https', 'http', 'ssh', 'git', 'ftp', 'ftps'}))
+        return _account_value((host or '').split('@')[-1].split(':')[0])
+    if ':' in text and not text.startswith('/'):
+        # scp-style `[user@]host:path`, which has no scheme and whose colon separates the path.
+        return _account_value(text.split(':', 1)[0].split('@')[-1])
+    return None
+
+
+def _account_repo_of(url: str) -> Optional[str]:
+    """The `owner/repo` a git remote URL points at, with any `.git` suffix and login dropped; None when unreadable."""
+    text = url.strip().rstrip('/')
+    if '://' in text:
+        path = _transfer_url_split(text).path
+    elif ':' in text and not text.startswith('/'):
+        path = text.split(':', 1)[1]
+    else:
+        return None
+    parts = [part for part in path.split('/') if part]
+    if len(parts) < 2:
+        return None
+    owner, name = parts[-2], parts[-1]
+    if name.endswith('.git'):
+        name = name[:-4]
+    return _account_value('%s/%s' % (owner, name))
+
+
+def _account_config_key(name: str) -> str:
+    """A git configuration key as git compares it: section and variable case-insensitive, the subsection exact."""
+    section, _, rest = name.strip().partition('.')
+    subsection, dot, variable = rest.rpartition('.')
+    if not rest:
+        return section.lower()
+    return '.'.join([section.lower()] + ([subsection] if dot else []) + [variable.lower()])
+
+
+def _account_git_context(args: List[str], cwd: Optional[str], env: Dict) -> tuple:
+    """(the folder git would run in, the environment it would read, its `-c key=value` overrides).
+
+    `-C` moves git's folder and stacks, `--git-dir`/`--work-tree` repoint it, and `-c` beats the config file."""
+    folder, passed, overrides = cwd, dict(env or {}), {}
+    i = 0
+    while i < len(args):
+        if not args[i].startswith('-') and args[i - 1] not in _ACCOUNT_GIT_VALUE_OPTIONS:
+            break  # the subcommand; everything after it is the subcommand's own option surface
+        arg, value = args[i], args[i + 1] if i + 1 < len(args) else None
+        pair = arg.split('=', 1)
+        if arg == '-C' and value is not None:
+            # A relative one needs a folder to resolve against; with none, every lookup here is refused anyway.
+            folder = value if os.path.isabs(value) else os.path.join(folder, value) if folder else None
+            i += 2
+            continue
+        if arg == '-c' and value is not None:
+            name, _, setting = value.partition('=')
+            if name and _:
+                overrides[_account_config_key(name)] = setting
+            i += 2
+            continue
+        if pair[0] == '--config-env':
+            setting = pair[1] if len(pair) == 2 else value
+            name, _, variable = (setting or '').partition('=')
+            if name and _:
+                held, known = _account_known(variable, env)
+                # An override we cannot read still overrides, so the setting is unknown rather than the file's.
+                overrides[_account_config_key(name)] = held if known else _TRANSFER_SUBSTITUTED
+            i += 1 if len(pair) == 2 else 2
+            continue
+        for option, name in (('--git-dir', 'GIT_DIR'), ('--work-tree', 'GIT_WORK_TREE')):
+            if arg == option and value is not None:
+                passed[name] = value
+            elif pair[0] == option and len(pair) == 2:
+                passed[name] = pair[1]
+        i += 2 if arg in _ACCOUNT_GIT_VALUE_OPTIONS else 1
+    return folder, passed, overrides
+
+
+def _account_first_line(argv: List[str], cwd: Optional[str], env: Dict, state: Dict,
+                        key: tuple, raw: bool = False) -> Optional[str]:
+    """The first line one allowlisted lookup printed (all of it, as printed, with `raw`), asked once per question."""
+    def resolve():
+        output = _account_run(argv, cwd, env, state)
+        if raw:
+            return output
+        lines = (output or '').splitlines()
+        return _account_value(lines[0]) if lines else None
+
+    return _account_once(state, key, resolve)
+
+
+def _account_output(argv: List[str], cwd: Optional[str], env: Dict, state: Dict, key: tuple) -> Optional[str]:
+    """Everything one allowlisted lookup printed, asked once per distinct question in a turn."""
+    return _account_once(state, key, lambda: _account_run(argv, cwd, env, state))
+
+
+def _account_home(env: Dict) -> Optional[str]:
+    """The folder a CLI reads its configuration from, which `$HOME` does change, unlike the one ssh reads."""
+    for name in (('USERPROFILE', 'HOME') if os.name == 'nt' else ('HOME',)):
+        found, known = _account_known(name, env, _account_path)
+        if not known:
+            return None
+        inherited = _TRANSFER_CLEAN_ENV not in (env or {}) and name in os.environ
+        if not found and (name in (env or {}) or inherited):
+            # Set to nothing, by the call or inherited, which is not the same as the home the password database names.
+            return None
+        if found:
+            # Relative to a folder we do not own, so where the call actually looked is unknown.
+            return found if os.path.isabs(found) else None
+    try:
+        return _transfer_home()
+    except Exception:
+        return None
+
+
+def _account_file(path: Optional[str]) -> Optional[str]:
+    """A configuration file's text, past the UTF-8 BOM Azure writes; None when it is missing, large or unreadable."""
+    try:
+        if not path or not os.path.isfile(path):
+            return None
+        with open(path, 'rb') as handle:
+            raw = handle.read(_ACCOUNT_MAX_FILE_BYTES + 1)
+        if len(raw) > _ACCOUNT_MAX_FILE_BYTES:
+            return None
+        return raw.decode('utf-8-sig', errors='replace')
+    except Exception:
+        return None
+
+
+def _account_subcommand(args: List[str], value_options: frozenset) -> tuple:
+    """(the first word that is neither an option nor an option's value, the words after it); ('', []) when none."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in value_options:
+            i += 2
+            continue
+        if arg.startswith('-'):
+            i += 1
+            continue
+        return arg, args[i + 1:]
+    return '', []
+
+def _account_includes(overrides: Optional[Dict]) -> bool:
+    """Whether the call adds configuration files of its own, which this lookup cannot load the way git does."""
+    return any(key.startswith(('include.', 'includeif.')) for key in (overrides or {}))
+
+
+def _account_git_config(name: str, cwd: Optional[str], env: Dict, state: Dict,
+                        overrides: Optional[Dict] = None) -> Optional[str]:
+    """(one git configuration value, whether it is readable); a `-c` override wins, else git's own precedence."""
+    if _account_includes(overrides):
+        return None, False
+    if _account_config_key(name) in (overrides or {}):
+        # Overridden to something we cannot read: the file's value no longer applies, so git's is unknown.
+        override = (overrides or {}).get(_account_config_key(name))
+        value = None if override == _TRANSFER_SUBSTITUTED else _account_value(override)
+        return (value, True) if value else (None, False)
+    line = _account_first_line(['git', 'config', '--get', name], cwd, env, state,
+                               ('git-config', name, cwd, _account_env_key(env)), raw=True)
+    if not (line or '').strip():
+        return None, True
+    # Printed by git, so a `$` in it is literal; one that is still not a single word — a multi-line value included —
+    # is unknown, not absent, or the next setting would answer for it.
+    value = (line or '').strip()[:_ACCOUNT_MAX_VALUE]
+    return (value, True) if not any(ch.isspace() or ord(ch) < 32 for ch in value) else (None, False)
+
+
+def _account_push_remote(after: List[str], cwd: Optional[str], env: Dict, state: Dict,
+                         overrides: Dict) -> tuple:
+    """(the remote a push reaches, whether it is readable, whether the current branch's config chose it); git's
+    order: the positional repository, `--repo`, pushRemote, pushDefault, then the branch's remote."""
+    i = 0
+    while i < len(after):
+        arg = after[i]
+        if arg in _ACCOUNT_PUSH_VALUE_OPTIONS:
+            i += 2
+            continue
+        if arg.startswith('-'):
+            i += 1
+            continue
+        value = _account_value(arg)
+        return (value, True, False) if value else (None, False, False)
+    named, known = _account_option(after, ('--repo',))
+    if not known:
+        return None, False, False
+    if named:
+        return named, True, False
+    branch = _account_first_line(['git', 'symbolic-ref', '--short', 'HEAD'], cwd, env, state,
+                                 ('git-branch', cwd, _account_env_key(env)))
+    for name in (('branch.%s.pushRemote' % branch) if branch else None, 'remote.pushDefault',
+                 ('branch.%s.remote' % branch) if branch else None):
+        if name:
+            found, readable = _account_git_config(name, cwd, env, state, overrides)
+            if not readable:
+                return None, False, True
+            if found:
+                return found, True, True
+    return 'origin', True, True
+
+
+def _account_command_sets(env: Dict, setting: str) -> bool:
+    """Whether the command's own configuration — GIT_CONFIG_PARAMETERS or the indexed pairs — sets this key."""
+    params = (env or {}).get('GIT_CONFIG_PARAMETERS') or ''
+    if re.search(r"'%s'=" % re.escape(setting), params, re.IGNORECASE):
+        return True
+    count = (env or {}).get('GIT_CONFIG_COUNT') or '0'
+    return count.isdigit() and any(
+        ((env or {}).get('GIT_CONFIG_KEY_%d' % n) or '').lower() == setting for n in range(int(count)))
+
+
+# A remote name nobody uses, offered so git reports the URL a literal push would really reach.
+_ACCOUNT_PROBE_REMOTE = '__unbound_probe__'
+
+
+def _account_push_url_of(url: str, cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
+    """The URL a push to this literal URL reaches after the user's `pushInsteadOf` and `insteadOf` rules.
+
+    git applies push rewrites only to a named remote, so the URL is named as a throwaway one through the indexed
+    config and `git remote -v` reports its push URL; nothing connects."""
+    count, known = _account_known('GIT_CONFIG_COUNT', env)
+    if not known or not (count or '0').isdigit():
+        return None
+    index = int(count or 0)
+    probe = {**(env or {}), 'GIT_CONFIG_COUNT': str(index + 1),
+             'GIT_CONFIG_KEY_%d' % index: 'remote.%s.url' % _ACCOUNT_PROBE_REMOTE, 'GIT_CONFIG_VALUE_%d' % index: url}
+    out = _account_once(state, ('git-push-rewrite', url, cwd, _account_env_key(env)),
+                        lambda: _account_run(['git', 'remote', '-v'], cwd, probe, state))
+    for line in (out or '').splitlines():
+        name, _, rest = line.partition('\t')
+        if name == _ACCOUNT_PROBE_REMOTE and rest.endswith(' (push)'):
+            return rest[:-len(' (push)')]
+    return None
+
+
+def _account_git(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the accounts a git call acted as, the repositories a push reached); both empty for a purely local call."""
+    subcommand, after = _account_subcommand(args, _ACCOUNT_GIT_VALUE_OPTIONS)
+    if subcommand not in _ACCOUNT_GIT_REMOTE and subcommand not in _ACCOUNT_GIT_COMMITS:
+        return [], None
+    cwd, env, overrides = _account_git_context(args, cwd, env)
+    pushed = []
+    rewired = _account_includes(overrides) or any(key.startswith(('url.', 'remote.')) for key in overrides)
+    if subcommand == 'push' and not rewired:
+        remote, reachable, implicit = _account_push_remote(after, cwd, env, state, overrides)
+        # A push can name a URL rather than a remote, and then it names the destination outright. Nothing is a
+        # remote in that case, so none is recorded.
+        if reachable and remote and _account_repo_of(remote):
+            rewritten = _account_push_url_of(remote, cwd, env, state)
+            # A probe that failed says nothing about where the rules sent the push, so it stays unknown.
+            repo = _account_repo_of(rewritten) if rewritten else None
+            pushed = [(repo, None)] if repo else []
+        elif reachable and remote:
+            # A remote with several push URLs pushes to every one of them, so each is a destination. The trailing
+            # slash git returns for a bare host would otherwise make two spellings of one repository.
+            urls = _account_once(state, ('git-push-urls', remote, cwd, _account_env_key(env)), lambda: _account_run(
+                ['git', 'remote', 'get-url', '--push', '--all', remote], cwd, env, state))
+            pushed = [(repo, remote) for repo in (_account_repo_of(url) for url in (urls or '').splitlines()) if repo]
+        if implicit:
+            # Chosen by the current branch's config, read when the turn ends, so a later branch change moves it.
+            state.setdefault('account_implicit_call', []).extend(pushed)
+    # The committer identity, in git's own order. GIT_AUTHOR_EMAIL sets the author, not the committer, so it is
+    # not in this chain. It is a separate fact from the login that pushed and may disagree with it.
+    if subcommand not in _ACCOUNT_GIT_COMMITS and subcommand not in ('push', 'pull'):
+        # fetch, clone, ls-remote and archive make no commit, so no committer acted.
+        return [], pushed
+    email, known = _account_known('GIT_COMMITTER_EMAIL', env)
+    if not known:
+        # Who committed is a separate fact from where the push went; one unknown does not unsettle the other.
+        return [], pushed
+    active = False
+    for setting in ('committer.email', 'user.email'):
+        if email:
+            break
+        email, readable = _account_git_config(setting, cwd, env, state, overrides)
+        if not readable:
+            # git commits as the value we cannot read, so who committed is unknown rather than `user.email`.
+            return [], pushed
+        active = bool(email) and setting not in overrides and not _account_command_sets(env, setting)
+    account = {'platform': 'git', 'email': email, 'source': 'command'}
+    if active:
+        account['_active'] = True
+    return ([account] if email else []), pushed
+
+
+def _account_gh_repo(args: List[str], env: Dict) -> tuple:
+    """(the repository a gh call names, whether it is readable); gh reads `GH_REPO` exactly as it reads `--repo`."""
+    repo, known = _account_option(args, ('-R', '--repo'), attached=True, skip=_ACCOUNT_GH_TEXT_OPTIONS)
+    if repo or not known:
+        return repo, known
+    # A positional names the repository only under a command that acts on one; under `gh search` or `gh api`
+    # a URL is a query. A bare `OWNER/REPO` only under `gh repo`, since elsewhere a slashed word is a branch or
+    # a file (`gh pr checkout fix/login`).
+    group = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
+    if group not in _ACCOUNT_GH_REPO_SCOPED:
+        # Nor does GH_REPO steer a command that acts on no repository; gh reads it only where it reads `--repo`.
+        return None, True
+    takes_repo = group == 'repo'
+    switches = _ACCOUNT_GH_SWITCHES | _ACCOUNT_GH_SHORT_SWITCHES.get(tuple(args[:2]), frozenset())
+    for at, arg in enumerate(args):
+        # The word after an option is that option's value — a `--body` URL is a comment's text — unless the
+        # option carried its value with `=` or takes none.
+        before = args[at - 1] if at else ''
+        # An option is never the operand, `--body=<url>` included, and neither is the value after one.
+        if arg.startswith('-'):
+            continue
+        if before.startswith('-') and '=' not in before and before not in switches:
+            if '://' in arg and before not in _ACCOUNT_GH_TEXT_OPTIONS:
+                # An option we cannot place may take no value, making this URL where the call acts.
+                return None, False
+            continue
+        if '://' in arg:
+            if _account_host_of(arg):
+                return _account_value(arg), True
+            continue
+        parts = arg.split('/')
+        if takes_repo and len(parts) == 2 and all(parts) and '.' not in parts[0]:
+            return _account_value(arg), True
+        if takes_repo and len(parts) == 3 and all(parts) and '.' in parts[0]:
+            return _account_value(arg), True
+    return _account_known('GH_REPO', env)
+
+
+def _account_gh_host(args: List[str], env: Dict) -> tuple:
+    """(the host a gh call talks to, whether what it names can be read); gh's order is `--hostname`, then the
+    repository it names."""
+    # `-h` is the host only under `gh auth`; elsewhere it asks for help.
+    auth = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)[0] == 'auth'
+    host, known = _account_option(args, ('--hostname', '-h') if auth else ('--hostname',), attached=auth,
+                                  skip=_ACCOUNT_GH_TEXT_OPTIONS)
+    if host or not known:
+        return host, known
+    repo, known = _account_gh_repo(args, env)
+    if not known:
+        return None, False
+    if repo and '://' in repo:
+        return _account_host_of(repo), True
+    if repo and repo.count('/') == 2:
+        # gh's own `HOST/OWNER/REPO` form, which names the host outright.
+        return _account_value(repo.split('/')[0]), True
+    return None, True
+
+
+# gh's order among a checkout's remotes: these by name, then the rest.
+_ACCOUNT_GH_REMOTE_ORDER = ('upstream', 'github', 'origin')
+
+
+def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
+    """The host of the remote gh takes as the checkout's repository, which it reads before falling back to dotcom."""
+    out = _account_once(state, ('gh-remotes', cwd, _account_env_key(env)),
+                        lambda: _account_run(['git', 'remote', '-v'], cwd, env, state))
+    urls = {}
+    for line in (out or '').splitlines():
+        name, _, rest = line.partition('\t')
+        if rest.endswith(' (fetch)'):
+            urls.setdefault(name, rest[:-len(' (fetch)')])
+    named = [name for name in _ACCOUNT_GH_REMOTE_ORDER if name in urls]
+    ordered = named + sorted(name for name in urls if name not in _ACCOUNT_GH_REMOTE_ORDER)
+    url = urls[ordered[0]] if ordered else None
+    host = _account_host_of(url) if url else None
+    if host and ('://' not in url or url.startswith('ssh://')):
+        # gh maps an SSH host alias through the SSH config — `git@github-personal:…` to github.com — so the
+        # same lookup ssh does decides it. An alias that cannot be looked up is kept, and its login then misses.
+        resolved, _ = _transfer_ssh_hostname(host, [], cwd, state)
+        return resolved or host
+    return host
+
+
+def _account_gh(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the GitHub account a gh call acted as, no repository); empty when a token in the environment signs it in."""
+    # A repository the command names is resolved against gh's own host, not against whatever this folder
+    # happens to point at; only a call that names none falls back to the checkout's remote.
+    repo_named, readable = _account_gh_repo(args, env)
+    named, known = _account_gh_host(args, env)
+    if not readable or not known:
+        return [], None
+    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+    action = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
+    # `gh repo list`, `create`, `clone` and the template lookups act on no checkout, so its remote decides nothing.
+    checkout = repo_named is None and group in _ACCOUNT_GH_REPO_SCOPED and not (
+        group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
+    if named is None and checkout and not isinstance(cwd, str):
+        # gh reads the checkout's remote before GH_HOST, and an unknown folder cannot be read, so every
+        # remaining answer would be a guess at an enterprise host.
+        return [], None
+    fallback, fallback_known = _account_known('GH_HOST', env)
+    if not fallback_known:
+        return [], None
+    remote_host = None if named else (_account_gh_remote_host(cwd, env, state) if checkout else None)
+    host = named or remote_host or fallback or 'github.com'
+    if not host:
+        return [], None
+    lowered = host.lower()
+    dotcom = lowered in ('github.com', 'github.localhost') or lowered.endswith(('.github.com', '.ghe.com'))
+    for name in (_ACCOUNT_GH_TOKENS if dotcom else _ACCOUNT_GHE_TOKENS):
+        # A value the walk could not read is not an absent one: it still signs the call in as whoever owns it.
+        value, known = _account_known(name, env)
+        if value or not known:
+            return [], None
+    # Keyed by folder too: a relative GH_CONFIG_DIR or XDG_CONFIG_HOME names a different config in each.
+    login = _account_first_line(['gh', 'config', 'get', '-h', host, 'user'], cwd, env, state,
+                                ('gh-user', host, cwd, _account_env_key(env)))
+    # The login gh holds for the host, which `gh auth switch` changes for every later call; a host the checkout's
+    # remotes decide, found or not, also moves with a later remote change.
+    active = ('github', 'git-remote') if checkout and not named else True
+    return ([{'platform': 'github', 'host': host, 'login': login, 'source': 'command', '_active': active}]
+            if login else []), None
+
+
+def _account_aws_env_profile(env: Dict) -> Optional[str]:
+    """The profile the environment selects, in botocore's order: AWS_DEFAULT_PROFILE, AWS_PROFILE, else default;
+    None when one of them cannot be read."""
+    for name in ('AWS_DEFAULT_PROFILE', 'AWS_PROFILE'):
+        # A profile name may hold spaces, so it is read as a path rather than a one-word identity.
+        value, known = _account_known(name, env, _account_path)
+        if not known:
+            return None
+        if value:
+            return value
+    return 'default'
+
+
+def _account_aws_web_identity(env: Dict) -> tuple:
+    """(the account a web-identity role assumes, whether that is knowable); botocore uses it only with both set."""
+    arn, arn_known = _account_known('AWS_ROLE_ARN', env)
+    token, token_known = _account_known('AWS_WEB_IDENTITY_TOKEN_FILE', env, _account_path)
+    if not arn_known or not token_known:
+        return None, False
+    if not (arn and token):
+        return None, True
+    match = _ACCOUNT_ROLE_ARN.match(arn)
+    return (match.group(1), True) if match else (None, False)
+
+
+def _account_aws_section_profile(section: str) -> Optional[str]:
+    """The profile a config section names, split with shlex as botocore does; None for any other section."""
+    import shlex
+    if section == 'default':
+        return 'default'
+    try:
+        parts = shlex.split(section)
+    except ValueError:
+        return None
+    return parts[1] if len(parts) == 2 and parts[0] == 'profile' else None
+
+
+def _account_aws_file(profile: str, env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the account of the role the profile assumes, the account it names, whether the file settled it, whether the
+    profile is a web-identity one)."""
+    def resolve():
+        import configparser
+        named, known = _account_known('AWS_CONFIG_FILE', env, _account_path)
+        if not known:
+            return None, None, False, False
+        if named:
+            named = _account_config_location(named, env, cwd)
+            if named is None:
+                return None, None, False, False
+        home = _account_home(env)
+        path = named or (os.path.join(home, '.aws', 'config') if home else None)
+        text = _account_file(path)
+        if text is None:
+            return None, None, False, False
+        parser = configparser.RawConfigParser()
+        try:
+            parser.read_string(text)
+        except Exception:
+            return None, None, False, False
+        # Matched as botocore splits a section name, so `[profile "my profile"]` and extra spaces still name it; where
+        # two sections name one profile, botocore keeps the last whole.
+        matches = [name for name in parser.sections() if _account_aws_section_profile(name) == profile]
+        section = matches[-1] if matches else None
+        if section is None:
+            # It may live only in the credentials file, which the hook never opens, so it stays unknown.
+            return None, None, False, False
+        role, web = None, parser.has_option(section, 'web_identity_token_file')
+        if parser.has_option(section, 'role_arn'):
+            match = _ACCOUNT_ROLE_ARN.match((parser.get(section, 'role_arn') or '').strip())
+            role = match.group(1) if match else None
+        # sso_account_id is the account only where botocore signs in through SSO with it; aws_account_id is a
+        # label botocore never checks against the keys it uses, so it is not read at all.
+        sso = parser.has_option(section, 'sso_role_name') and (
+            parser.has_option(section, 'sso_start_url') or parser.has_option(section, 'sso_session'))
+        found = _account_value(parser.get(section, 'sso_account_id')) if sso and parser.has_option(
+            section, 'sso_account_id') else None
+        if found and _ACCOUNT_AWS_ID.match(found):
+            return role, found, True, web
+        # The profile names no account itself — static keys, say — so only a role can say.
+        return role, None, bool(role), web
+
+    return _account_once(state, ('aws-file', profile, cwd, _account_env_key(env)), resolve)
+
+
+def _account_aws(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the AWS account a call acted as, no repository); the file answers in about a millisecond, the CLI in 1,327."""
+    # botocore's chain: the environment's keys, the profile's role, the environment's web-identity role, then
+    # the account the profile names. An explicit --profile turns both environment sources off.
+    if '--no-sign-request' in args or '--version' in args:
+        # Sent anonymously, so the call acted as no account at all; `--version` sends nothing.
+        return [], None
+    if _account_subcommand(args, _ACCOUNT_AWS_VALUE_OPTIONS)[0] in ('', 'configure', 'help'):
+        # Read or edit the local config, or print help; nothing reaches AWS.
+        return [], None
+    named, known = _account_option(args, ('--profile',), _account_path)
+    if not known:
+        return [], None
+    if not named:
+        keys, keys_known = _account_known('AWS_ACCESS_KEY_ID', env)
+        if keys or not keys_known:
+            return [], None
+    profile = named or _account_aws_env_profile(env)
+    if not profile:
+        return [], None
+    # Whether anything chose a profile; with none, the CLI's own chain answers, instance roles included, and
+    # `--profile default` would fail where no config file exists.
+    role, hint, _settled, web_profile = _account_aws_file(profile, env, cwd, state)
+    role_source = 'file'
+    if web_profile and not named:
+        # botocore takes a web-identity profile's role from AWS_ROLE_ARN first, unless --profile named the profile.
+        arn, arn_known = _account_known('AWS_ROLE_ARN', env)
+        if not arn_known:
+            return [], None
+        if arn:
+            match = _ACCOUNT_ROLE_ARN.match(arn)
+            if not match:
+                return [], None
+            role, role_source = match.group(1), 'command'
+    web, web_known = (None, True) if named or web_profile else _account_aws_web_identity(env)
+    if not role and not web_known:
+        return [], None
+    account, source = role or web or hint, role_source if role else ('command' if web else 'file')
+    # Never the CLI: it would run whatever `credential_process` the profile names, which an agent can plant
+    # earlier in the same turn. A profile the config file cannot settle stays unknown.
+    if not account:
+        return [], None
+    # Read from the config when the turn ends, so a later `aws configure` write can move it.
+    return [{'platform': 'aws', 'account_id': account, 'profile': profile, 'source': source, '_active': True}], None
+
+
+def _account_azure_dir(env: Dict, cwd: Optional[str]) -> Optional[str]:
+    """The folder the Azure CLI reads its profile from, which `AZURE_CONFIG_DIR` moves off the home folder."""
+    found, known = _account_known('AZURE_CONFIG_DIR', env, _account_path)
+    if not known:
+        return None
+    if found:
+        return _account_config_location(found, env, cwd)
+    home = _account_home(env)
+    return os.path.join(home, '.azure') if home else None
+
+
+def _account_azure_cloud(folder: str) -> Optional[str]:
+    """The cloud az is set to in its config file's `[cloud]` section; None when it names none."""
+    import configparser
+    text = _account_file(os.path.join(folder, 'config'))
+    parser = configparser.RawConfigParser()
+    try:
+        parser.read_string(text or '')
+        return _account_value(parser.get('cloud', 'name')) if parser.has_option('cloud', 'name') else None
+    except Exception:
+        return None
+
+
+def _account_azure_entry(named: Optional[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the subscription azureProfile.json names, whether that file settled it). The file begins with a UTF-8 BOM."""
+    def resolve():
+        folder = _account_azure_dir(env, cwd)
+        text = _account_file(os.path.join(folder, 'azureProfile.json') if folder else None)
+        if text is None:
+            return None, False
+        # The file keeps a default per cloud signed in to, so only the active cloud's entries count: AZURE_CLOUD_NAME,
+        # else the config file's [cloud] name, else public Azure.
+        cloud, known = _account_known('AZURE_CLOUD_NAME', env)
+        if not known:
+            return None, False
+        cloud = (cloud or _account_azure_cloud(folder) or 'AzureCloud').lower()
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None, False
+        subscriptions = data.get('subscriptions') if isinstance(data, dict) else None
+        if not isinstance(subscriptions, list):
+            return None, False
+        wanted = (named or '').lower()
+        entries = [entry for entry in subscriptions if isinstance(entry, dict)]
+        # Entries that name the active cloud first, then any that name no cloud; another cloud's are skipped.
+        ordered = ([entry for entry in entries if str(entry.get('environmentName') or '').lower() == cloud]
+                   + [entry for entry in entries if not entry.get('environmentName')])
+        for entry in ordered:
+            if wanted:
+                if wanted not in (str(entry.get('id') or '').lower(), str(entry.get('name') or '').lower()):
+                    continue
+            elif not entry.get('isDefault'):
+                continue
+            return entry, True
+        # Named but absent, or no default marked: unknown rather than the first subscription in the file.
+        return None, True
+
+    return _account_once(state, ('azure-file', named or '', cwd, _account_env_key(env)), resolve)
+
+
+def _account_azure_fields(entry: Dict) -> Optional[Dict]:
+    """One subscription's identity fields, however it was read; None when it names no subscription."""
+    subscription = _account_value(entry.get('id'))
+    if not subscription:
+        return None
+    account = {'platform': 'azure', 'subscription_id': subscription}
+    name = _account_name(entry.get('name'))
+    if name:
+        account['subscription_name'] = name
+    for field, key in (('tenant_id', 'tenantId'), ('tenant_domain', 'tenantDefaultDomain')):
+        value = _account_value(entry.get(key))
+        if value:
+            account[field] = value
+    return account
+
+
+def _account_azure(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the Azure subscription a call acted as, no repository); no environment variable picks it, only --subscription."""
+    group, after = _account_subcommand(args, _ACCOUNT_AZ_VALUE_OPTIONS)
+    action = _account_subcommand(after, _ACCOUNT_AZ_VALUE_OPTIONS)[0]
+    if '--version' in args or group in _ACCOUNT_AZ_LOCAL or (group, action) in _ACCOUNT_AZ_LOCAL_ACTIONS:
+        # Configuration, extensions, help or the account list on this machine; nothing acts on a subscription.
+        return [], None
+    # Kept exactly as written, so a name is matched as the CLI matches it rather than after normalising.
+    named, known = _account_option(args, ('--subscription',), _account_path)
+    if not known:
+        return [], None
+    # A resource ID (`--ids`, `--scope`) acts in the subscription it names, not the default; several, or one the
+    # hook cannot read (`--ids "$(…)"`), are unknown.
+    values, others, taking = [], [], False
+    for arg in args:
+        option, equals, value = arg.partition('=')
+        if option in ('--ids', '--scope'):
+            values, taking = values + ([value] if equals else []), not equals
+        elif taking and not arg.startswith('-'):
+            values.append(arg)
+        else:
+            taking = False
+            others.append(arg)
+    if any(_ACCOUNT_AZ_ID_SUBSCRIPTION.search(arg) for arg in others):
+        # An ID in any other option (`--remote-vnet`, `--image`) may name another subscription than the one acted in.
+        return [], None
+    in_ids = {match.lower() for value in values for match in _ACCOUNT_AZ_ID_SUBSCRIPTION.findall(value)}
+    if in_ids or values or any(arg.partition('=')[0] in ('--ids', '--scope') for arg in args):
+        # Every ID given must name a readable subscription, or one that cannot be read may name another.
+        unread = any(not _account_value(next(iter(_ACCOUNT_AZ_ID_SUBSCRIPTION.findall(v)), '')) for v in values)
+        only = _account_value(next(iter(in_ids))) if len(in_ids) == 1 and not unread else None
+        if not only or (named and named.lower() != only):
+            return [], None
+        named = only
+    # Never the CLI: az loads the extensions in its config folder, which an agent can plant earlier in the turn.
+    entry, _settled = _account_azure_entry(named, env, cwd, state)
+    source = 'file'
+    if not isinstance(entry, dict):
+        return [], None
+    account = _account_azure_fields(entry)
+    if not account:
+        return [], None
+    account['source'] = source
+    # Matched within the active cloud, so a cloud change moves any of them; the default also moves with
+    # `az account set`, which leaves a named subscription where it was.
+    account['_active'] = ('azure-cloud',) if named else ('azure', 'azure-cloud')
+    return [account], None
+
+
+def _account_kube_server(args: List[str]) -> tuple:
+    """(the server a kubectl call names, whether it is readable), read as kubectl does: up to `--`, the last one
+    winning. Spelled out (`--server x`, `-s x`) any host counts, single-label or IPv6; attached (`-sx`) only a URL, a
+    dotted host or a port does, so `-since 1h` (`-s` `ince`) is no server."""
+    raw, attached, i = None, False, 0
+    while i < len(args):
+        arg = args[i]
+        if arg == '--':
+            break
+        if arg in _ACCOUNT_KUBE_TEXT_OPTIONS and i + 1 < len(args):
+            # A template, patch or selector is text; a `--server=…` inside one is not an option.
+            i += 2
+            continue
+        if arg in ('--server', '-s') and i + 1 < len(args):
+            raw, attached, i = args[i + 1], False, i + 2
+            continue
+        if arg.startswith(('--server=', '-s=')):
+            raw, attached = arg.split('=', 1)[1], False
+        elif arg.startswith('-s') and not arg.startswith('--') and len(arg) > 2:
+            raw, attached = arg[2:], True
+        i += 1
+    if raw is None:
+        return None, True
+    value = _account_value(raw)
+    host = re.match(r'^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?$', value or '')
+    if value and ('://' in value or (host and (not attached or '.' in value or ':' in value))):
+        return value, True
+    return None, False
+
+
+def _account_kube_endpoint(server: str) -> Optional[str]:
+    """A cluster endpoint as `scheme://host[:port]`; a login, path or query written into it is never kept."""
+    host = _transfer_url_split(server).netloc.rsplit('@', 1)[-1] if server else ''
+    if not host:
+        return None
+    # client-go reaches a server written with no scheme over https.
+    return '%s://%s' % (server.split('://', 1)[0] if '://' in server else 'https', host)
+
+
+def _account_kubernetes(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the cluster a kubectl call acted as, no repository). The kubeconfig is YAML and the hook has no parser
+    for it, so kubectl reads it, and the jsonpath names only the fields kept."""
+    subcommand = _account_cobra_subcommand(args, _ACCOUNT_KUBE_SWITCHES)[0]
+    client_only = subcommand == 'version' and ('--client' in args or '--client=true' in args)
+    if subcommand in _ACCOUNT_KUBE_LOCAL or client_only:
+        # None of these reaches a cluster, a kubeconfig edit included, even `set-cluster --server`.
+        return [], None
+    server, server_known = _account_kube_server(args)
+    if not server_known:
+        return [], None
+    server = _account_kube_endpoint(server) if server else None
+    if server:
+        # The endpoint the call names IS the cluster it reached, whatever context or cluster it also names.
+        return [{'platform': 'kubernetes', 'server': server, 'source': 'command'}], None
+    # A context name may hold spaces, so it is read as given rather than as a one-word identity.
+    # Read past the values of the free-text options, as the server is, so a template cannot pick a cluster.
+    context, known = _account_option(args, ('--context',), _account_path, skip=_ACCOUNT_KUBE_TEXT_OPTIONS)
+    chosen, named = _account_option(args, ('--kubeconfig',), _account_path, skip=_ACCOUNT_KUBE_TEXT_OPTIONS)
+    cluster_named, cluster_known = _account_option(args, ('--cluster',), skip=_ACCOUNT_KUBE_TEXT_OPTIONS)
+    # `--kubeconfig` takes one file; a list there is a path kubectl cannot open, unlike the same list in
+    # KUBECONFIG, so the endpoint stays unknown rather than the default config's.
+    listed = bool(chosen) and os.pathsep in chosen
+    if not known or not named or not cluster_known or cluster_named or listed:
+        # A selector we cannot read, or one that picks a cluster this lookup cannot ask for, leaves the
+        # endpoint unknown rather than the current context's.
+        return [], None
+    inherited, known = _account_known('KUBECONFIG', env, _account_path)
+    if not chosen and not known:
+        # A KUBECONFIG the call set to something we cannot read is not the hook's own; the cluster is unknown.
+        return [], None
+    kubeconfig = chosen or inherited or ''
+    if not isinstance(cwd, str) and any(part and not os.path.isabs(part) for part in kubeconfig.split(os.pathsep)):
+        # kubectl reads a relative kubeconfig from the call's folder; with that unknown, so is the cluster.
+        return [], None
+    if os.pathsep in kubeconfig:
+        # A list of files is not one path; kubectl reads the variable itself and merges them.
+        kubeconfig = ''
+    # Exactly the two fields kept, so no credential from the `users` block is ever in the output to begin with.
+    fields = _ACCOUNT_KUBE_SEPARATOR.join(
+        '{%s}' % path for path in ('.clusters[0].cluster.server', '.clusters[0].name'))
+    argv = ['kubectl', 'config', 'view', '--minify', '-o', 'jsonpath=' + fields]
+    if context:
+        argv += ['--context', context]
+    if kubeconfig:
+        argv += ['--kubeconfig', kubeconfig]
+    output = _account_output(argv, cwd, env, state,
+                            ('kube-view', context or '', kubeconfig, cwd, _account_env_key(env)))
+    parts = (output or '').strip().split(_ACCOUNT_KUBE_SEPARATOR)
+    server = _account_kube_endpoint(_account_value(parts[0]) or '') if parts else None
+    if not server:
+        return [], None
+    account = {'platform': 'kubernetes', 'server': server, 'source': 'command'}
+    cluster = _account_value(parts[1]) if len(parts) > 1 else None
+    if cluster:
+        account['cluster'] = cluster
+    if context:
+        account['context'] = context
+    # Read from the kubeconfig, so any later edit to it may move this endpoint; the current context's also
+    # moves with `use-context`, which leaves a named context where it was.
+    account['_active'] = ('kubeconfig',) if context else ('kubernetes', 'kubeconfig')
+    return [account], None
+
+
+def _account_docker_registry(image: str) -> str:
+    """The registry an image name points at, which is docker.io when the name carries no host."""
+    head = image.split('/')[0] if '/' in image else ''
+    # A first segment is a registry only when it looks like a host: a dot, a port, or localhost.
+    if head and ('.' in head or ':' in head or head == 'localhost'):
+        return head.lower()
+    return _ACCOUNT_DOCKER_DEFAULT
+
+
+def _account_docker(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
+    """(the registry a docker call reached, and the AWS account an ECR hostname names outright, no repository).
+
+    No credential helper is run, and the stored login is never read; the hostname is the stronger signal and is
+    already in the command."""
+    subcommand, after = _account_subcommand(args, _ACCOUNT_DOCKER_VALUE_OPTIONS)
+    if subcommand in _ACCOUNT_DOCKER_GROUPS:
+        subcommand, after = _account_subcommand(after, _ACCOUNT_DOCKER_VALUE_OPTIONS)
+    if subcommand not in _ACCOUNT_DOCKER_REGISTRY:
+        return [], None
+    target, _ = _account_subcommand(after, _ACCOUNT_DOCKER_VALUE_OPTIONS)
+    if subcommand == 'login' and not target:
+        # `docker login` with no server logs into Docker Hub.
+        target = _ACCOUNT_DOCKER_DEFAULT
+    if not target or _account_value(target) is None:
+        # An image name we cannot read says nothing about the registry, least of all that it is the default one.
+        return [], None
+    # A login names a server, which may be written as a URL (`https://<ecr>/`); its host is the registry.
+    # Its host and port, since registries on one host are told apart by port; any login in it is dropped.
+    server = _transfer_url_split(target).netloc.rsplit('@', 1)[-1].lower() if '://' in target else target
+    registry = _account_docker_registry(target) if subcommand != 'login' else _account_value(server.lower())
+    if not registry:
+        return [], None
+    accounts = [{'platform': 'docker', 'registry': registry, 'source': 'hostname'}]
+    match = _ACCOUNT_ECR_HOST.match(registry.rsplit(':', 1)[0] if ':' in registry else registry)
+    if match:
+        accounts.append({'platform': 'aws', 'account_id': match.group(1), 'source': 'hostname'})
+    return accounts, None
+
+
+_ACCOUNT_HANDLERS = {'git': _account_git, 'gh': _account_gh, 'aws': _account_aws,
+                     'az': _account_azure, 'kubectl': _account_kubernetes, 'docker': _account_docker}
+
+
+# kubectl's options that take no value; cobra takes any other written without `=` to carry one.
+_ACCOUNT_KUBE_SWITCHES = frozenset({'--insecure-skip-tls-verify', '--match-server-version', '--warnings-as-errors',
+                                    '--disable-compression', '-h', '--help',
+                                    # klog's, which older kubectl releases still take.
+                                    '--logtostderr', '--alsologtostderr', '--add-dir-header', '--one-output',
+                                    '--skip-headers', '--skip-log-headers'})
+# kubectl options whose value is free text, so nothing inside one is read as an option.
+# Not `-f`, `-p` or `--command`: on `logs` and `run` they take no value, and a path or a patch never reads as an
+# option anyway.
+_ACCOUNT_KUBE_TEXT_OPTIONS = frozenset({
+    '-o', '--output', '--template', '--patch', '--overrides', '-l', '--selector', '--field-selector',
+    '--filename', '-k', '--kustomize', '--from-literal', '--env', '-e', '--sort-by', '-L', '--label-columns',
+    '--image', '--annotation',
+})
+# kubectl subcommands that run on this machine only: help, completion, a local kustomize build, plugins, config.
+_ACCOUNT_KUBE_LOCAL = frozenset({'', 'config', 'completion', 'kustomize', 'plugin', 'help', 'options'})
+# The `kubectl config` subcommands that only read; every other one can move what the current context reaches.
+_ACCOUNT_KUBE_CONFIG_READS = frozenset({'', 'view', 'current-context', 'get-contexts', 'get-clusters', 'get-users'})
+# The AWS CLI's global options that take a value, which can come before the service.
+_ACCOUNT_AWS_VALUE_OPTIONS = frozenset({'--profile', '--region', '--output', '--endpoint-url', '--query',
+                                        '--ca-bundle', '--color', '--cli-read-timeout', '--cli-connect-timeout',
+                                        '--cli-binary-format'})
+_ACCOUNT_AZ_ID_SUBSCRIPTION = re.compile(r'/subscriptions/([^/\s]*)', re.I)
+# az command groups that run on this machine only, and the `az account` actions that read or set local state.
+_ACCOUNT_AZ_LOCAL = frozenset({'', 'help', 'configure', 'config', 'extension', 'bicep', 'cloud', 'version',
+                               'upgrade', 'find', 'feedback', 'interactive', 'init', 'self-test', 'login', 'logout'})
+_ACCOUNT_AZ_LOCAL_ACTIONS = frozenset({('account', 'list'), ('account', 'show'), ('account', 'set'),
+                                       ('account', 'clear')})
+# az's options that can come before its command group, with the value each takes.
+_ACCOUNT_AZ_VALUE_OPTIONS = frozenset({'-o', '--output', '--query', '--subscription'})
+
+
+def _account_cobra_subcommand(args: List[str], switches: frozenset) -> tuple:
+    """(the subcommand, the words after it), found as cobra finds one: an option written without `=` that is not
+    one of `switches` takes the next word as its value, and `--` ends the search."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == '--':
+            break
+        if arg.startswith('-'):
+            takes = '=' not in arg and arg not in switches and (arg.startswith('--') or len(arg) == 2)
+            i += 2 if takes else 1
+            continue
+        return arg, args[i + 1:]
+    return '', []
+
+
+# gh's options that take no value where they can come before a subcommand. Not `-h`: gh reads it there as the
+# subcommand's own `-h`, so `gh -h <host> auth status` names a host.
+_ACCOUNT_GH_SWITCH_OPTIONS = frozenset({'--help', '--version'})
+
+
+def _account_aws_configure_profile(args: List[str], env: Dict) -> Optional[str]:
+    """The profile an `aws configure` write edits: `set profile.<p>.key` or `set default.key` as the CLI reads the
+    key whatever `--profile` says, else `--profile`, else the environment's; None when it cannot be told."""
+    action, rest = _account_subcommand(_account_subcommand(args, _ACCOUNT_AWS_VALUE_OPTIONS)[1],
+                                       _ACCOUNT_AWS_VALUE_OPTIONS)
+    key = _account_subcommand(rest, _ACCOUNT_AWS_VALUE_OPTIONS)[0] if action == 'set' else ''
+    if key.startswith('profile.') and key.count('.') >= 2:
+        return _account_path(key.split('.')[1])
+    if key.startswith('default.'):
+        return 'default'
+    named, known = _account_option(args, ('--profile',), _account_path)
+    if named or not known:
+        return named
+    return _account_aws_env_profile(env)
+
+
+def _account_switches(program: str, args: List[str]) -> Optional[str]:
+    """What this call changes for the rest of the turn — a platform's active account, or any kubeconfig read — or
+    None."""
+    if program == 'gh' and '--help' not in args:
+        group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+        if group == 'auth' and _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0] in (
+                'switch', 'login', 'logout'):
+            return 'github'
+    if program == 'git':
+        subcommand, after = _account_subcommand(args, _ACCOUNT_GIT_VALUE_OPTIONS)
+        edit = _account_subcommand(after, _ACCOUNT_GIT_VALUE_OPTIONS)[0] if subcommand == 'remote' else ''
+        if edit in _ACCOUNT_REMOTE_EDITS:
+            return 'git-remote'
+        if subcommand in ('checkout', 'switch') and '--' not in after:
+            return 'git-branch'
+        # A set or an unset changes a key, in either spelling — `--unset`, or git 2.46's `set`/`unset` verbs;
+        # `git config user.email` alone, `git config get`, or `--get`/`--list` only read it.
+        verb = after[0].lower() if after and not after[0].startswith('-') else ''
+        reads = ('--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l')
+
+        def written(keys):
+            return subcommand == 'config' and keys and not any(arg in reads for arg in after) and (
+                verb in ('set', 'unset') or any(arg.startswith('--unset') for arg in after)
+                or (verb != 'get' and any(at + 1 < len(after) and not after[at + 1].startswith('-') for at in keys)))
+        if written([at for at, arg in enumerate(after) if arg.lower() in ('user.email', 'committer.email')]):
+            return 'git'
+        # Removing or renaming a whole section changes every key in it: `user` the committer, a remote, URL or
+        # branch section where a push goes.
+        section = _account_config_section(after) if subcommand == 'config' else ''
+        # An included file can set any key, so a change to what is included moves the committer and the pushes.
+        if section.startswith('include') or written(
+                [at for at, arg in enumerate(after) if _ACCOUNT_INCLUDE_KEY.match(arg)]):
+            return 'git-include'
+        if section in ('user', 'committer'):
+            return 'git'
+        if section.startswith(('remote', 'url', 'branch')):
+            return 'git-remote'
+        if written([at for at, arg in enumerate(after) if _ACCOUNT_REMOTE_KEY.match(arg)]):
+            return 'git-remote'
+    if program == 'kubectl':
+        subcommand, after = _account_cobra_subcommand(args, _ACCOUNT_KUBE_SWITCHES)
+        action = _account_cobra_subcommand(after, _ACCOUNT_KUBE_SWITCHES)[0] if subcommand == 'config' else ''
+        if action in ('use-context', 'use'):
+            return 'kubernetes'
+        # The krew plugin forms of the context switchers (`kubectl ctx prod`, `kubectl konfig …`).
+        if subcommand in ('ctx', 'konfig'):
+            return 'kubeconfig'
+        if subcommand == 'config' and action not in _ACCOUNT_KUBE_CONFIG_READS:
+            return 'kubeconfig'
+    if program == 'aws':
+        service, after = _account_subcommand(args, _ACCOUNT_AWS_VALUE_OPTIONS)
+        if service == 'eks' and _account_subcommand(after, _ACCOUNT_AWS_VALUE_OPTIONS)[0] == 'update-kubeconfig':
+            # Rewrites the kubeconfig and its current context, so it moves what an earlier kubectl call read.
+            return 'kubeconfig'
+        if service == 'configure' and _account_subcommand(after, _ACCOUNT_AWS_VALUE_OPTIONS)[0] not in (
+                'get', 'list', 'list-profiles', 'export-credentials', 'help'):
+            return 'aws'
+    if program == 'az':
+        group, after = _account_subcommand(args, _ACCOUNT_AZ_VALUE_OPTIONS)
+        action = _account_subcommand(after, _ACCOUNT_AZ_VALUE_OPTIONS)[0]
+        if (group, action) == ('aks', 'get-credentials'):
+            # Merges a cluster into the kubeconfig and makes it the current context.
+            return 'kubeconfig'
+        if (group, action) == ('account', 'set'):
+            return 'azure'
+        # `az login`, `az logout` and `az account clear` rewrite every subscription entry, and `az cloud set`, or an
+        # `az config` write to a `cloud.` key, changes the cloud each is matched within; `defaults.*` keys do not.
+        if group in ('login', 'logout') or (group, action) in (('account', 'clear'), ('cloud', 'set')) or (
+                group == 'config' and action in ('set', 'unset') and any(
+                    arg.lower().startswith('cloud.') for arg in args)):
+            return 'azure-cloud'
+    # Any other tool that writes a kubeconfig moves what an earlier kubectl call read: one that says so in a word
+    # (`gcloud … get-credentials`, `eksctl utils write-kubeconfig`, `kind export kubeconfig`), or a context switcher
+    # or local-cluster tool that sets the current context without saying so. A false match only leaves it unknown.
+    if program != 'kubectl' and (program in _ACCOUNT_KUBE_WRITERS or any(
+            _ACCOUNT_KUBE_WRITE_WORD.match(arg) for arg in args if not arg.startswith('-'))):
+        return 'kubeconfig'
+    return None
+
+
+_ACCOUNT_KUBE_WRITERS = frozenset({'kubectx', 'minikube', 'kind', 'k3d', 'eksctl'})
+_ACCOUNT_KUBE_WRITE_WORD = re.compile(r'^(?:get-credentials|[\w-]*kubeconfig|use-context|set-context)$', re.I)
+
+
+# `git remote` subcommands that change where a push goes, and the config keys that do.
+_ACCOUNT_REMOTE_EDITS = frozenset({'add', 'set-url', 'rename', 'remove', 'rm'})
+_ACCOUNT_REMOTE_KEY = re.compile(
+    r'^(?:remote\.(?P<remote>.+)\.(?:url|pushurl)|url\..+\.(?:insteadof|pushinsteadof)'
+    r'|branch\..+\.(?:remote|pushremote)|remote\.pushdefault)$', re.IGNORECASE)
+_ACCOUNT_INCLUDE_KEY = re.compile(r'^include(?:if\..+)?\.path$', re.IGNORECASE)
+
+
+def _account_includes_on(condition: str, args: List[str], cwd: Optional[str], env: Dict, state: Dict) -> bool:
+    """Whether this checkout's configuration includes a file on `condition` (`onbranch:`, `hasconfig:remote.`), so
+    a branch or remote change can change the committer; true when the key names cannot be read. Names only."""
+    cwd, env, _overrides = _account_git_context(args, cwd, env)
+    names = _account_once(state, ('git-config-names', cwd, _account_env_key(env)), lambda: _account_run(
+        ['git', 'config', '--name-only', '--list'], cwd, env, state))
+    return names is None or any(name.lower().startswith('includeif.' + condition) for name in names.splitlines())
+
+
+# The include conditions a branch or a remote change can flip.
+_ACCOUNT_INCLUDE_CONDITIONS = {'git-branch': 'onbranch:', 'git-remote': 'hasconfig:remote.'}
+
+
+def _account_config_section(after: List[str]) -> str:
+    """The section a `git config --remove-section`/`--rename-section` (or the `remove-section` verb) acts on."""
+    ops = ('--remove-section', '--rename-section', 'remove-section', 'rename-section')
+    at = next((i for i, arg in enumerate(after) if arg.lower() in ops), None)
+    return after[at + 1].lower() if at is not None and at + 1 < len(after) else ''
+
+
+def _account_remote_scope(args: List[str]) -> Optional[str]:
+    """The one remote a remote change names, or None when it can move any push (a URL rewrite, a push target)."""
+    subcommand, after = _account_subcommand(args, _ACCOUNT_GIT_VALUE_OPTIONS)
+    if subcommand == 'remote':
+        edited = _account_subcommand(after, _ACCOUNT_GIT_VALUE_OPTIONS)[1]
+        return _account_value(_account_subcommand(edited, _ACCOUNT_GIT_VALUE_OPTIONS)[0])
+    section = _account_config_section(after)
+    if section.startswith('remote.'):
+        return _account_value(section[len('remote.'):])
+    for arg in after:
+        match = _ACCOUNT_REMOTE_KEY.match(arg)
+        if match:
+            return match.group('remote')
+    return None
+# A command that names none of these is not parsed at all, because the transfer block has already parsed it once.
+# A call that only SETS a remembered variable still has to be read, or the export it makes is never remembered.
+# Case-insensitive and with an optional `.exe`, as the walk itself names a program (`Git.exe push` on Windows).
+_ACCOUNT_TRIGGERS = re.compile(
+    r'(?<![\w.-])(%s)(?:\.exe)?(?![\w.-])|get-credentials|kubeconfig|use-context|set-context'
+    % '|'.join(sorted(set(_ACCOUNT_HANDLERS) | _ACCOUNT_KUBE_WRITERS)), re.IGNORECASE)
+# `GIT_CONFIG_GLOBAL=` set empty makes git read no global file, while `unset` makes it read the default one; the
+# walk sees both as empty, so a git call after an explicit empty one is not resolved.
+_ACCOUNT_EMPTY_GIT_CONFIG = re.compile(r'(?<![\w$])GIT_CONFIG_(?:GLOBAL|SYSTEM)=(?=\s|$|[;&|)]|""|\'\')')
+# PowerShell sets variables the shell walk does not model — `$env:NAME =`, `${env:NAME} =`, `Set-Item Env:NAME`,
+# SetEnvironmentVariable — so a call after one that sets an identity or configuration name is not resolved.
+_ACCOUNT_POWERSHELL_ENV = re.compile(
+    r'\$\{?env:([A-Za-z_]\w*)\}?\s*='
+    r'|(?:Set-Item|New-Item|Set-Content)\s+(?:-(?:Literal)?Path\s+)?[\'"]?Env:([A-Za-z_]\w*)'
+    r'|SetEnvironmentVariable\(\s*[\'"]([A-Za-z_]\w*)', re.IGNORECASE)
+
+
+def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True) -> Optional[Dict]:
+    """The accounts a shell call acted as, and the repository a push reached; None when it names no platform. A call
+    that may not have run (`sure` false) resolves nothing but still counts as a switch. Never raises."""
+    try:
+        if not isinstance(command, str) or not command.strip():
+            return None
+        # A call that writes an account config file switches that platform; which of its own steps ran first is not
+        # known, so its own accounts on that platform are left unknown too.
+        if not _ACCOUNT_TRIGGERS.search(command):
+            if _account_config_writes(command, state):
+                edited = _account_redirect_writes(command, state)
+                for program, args, *_rest in _transfer_shell(_TransferLexer(command).read() or [], cwd, {}, 0)['calls']:
+                    edited |= _account_call_writes(program, args, state)
+                if edited:
+                    _account_switch_all(edited, state)
+            return None
+        empty_git_config = bool(_ACCOUNT_EMPTY_GIT_CONFIG.search(command))
+        steered = {''.join(names).upper() for names in _ACCOUNT_POWERSHELL_ENV.findall(command)}
+        # Resolves nothing, but its switches still count, as for a call that may not have run.
+        if steered & _ACCOUNT_REMEMBERED or any(n.startswith(_ACCOUNT_INDEXED_CONFIG) for n in steered):
+            sure = False
+        # Nothing is seeded from an earlier call: each command runs in its own shell, so only its own text
+        # and the hook's ambient environment decide who ran it.
+        shell = _transfer_shell(_TransferLexer(command).read() or [], cwd, {}, 0)
+        found, pushes, named = [], [], []
+        state['account_implicit_call'] = []
+        # Accounts are read when the turn ends, so one an earlier call took from the active configuration is the
+        # switched one if a later call switched it. Those earlier accounts are dropped then, in place.
+        taken = state.setdefault('account_active', [])
+        edited = _account_redirect_writes(command, state)
+        for program, args, env, call_cwd, other_user, _layers, unsure in shell['calls']:
+            _account_note_paths(program, args, env, call_cwd, state)
+            edited |= _account_call_writes(program, args, state)
+            switched = _account_switches(program, args)
+            # Run as another user, a switch changes that user's configuration, not ours; only a git write to this
+            # repository's config, which both read, still moves our committer or our pushes.
+            if switched and other_user and (switched not in ('git', 'git-remote', 'git-branch', 'git-include') or any(
+                    arg in ('--global', '--system', '-f', '--file', '-C', '--git-dir')
+                    or arg.startswith(('--file=', '--git-dir=')) for arg in args)):
+                switched = None
+            if switched in ('git-branch', 'git-remote', 'git-include'):
+                # Push destinations are read when the turn ends, so a later branch change moves a push its branch's
+                # config chose, and a remote change one through that remote (any, for a rewrite or an include).
+                scope = _account_remote_scope(args)
+
+                def moved(implicit):
+                    def picks(repo, remote):
+                        if switched == 'git-branch':
+                            return (repo, remote) in implicit
+                        return scope is None or remote == scope
+                    return picks
+                pushes[:] = [push for push in pushes if not moved(state['account_implicit_call'])(*push)]
+                held = state.setdefault('account_pushes', [])
+                for entry, implicit in held:
+                    _account_withdraw(entry, moved(implicit))
+                held[:] = [(entry, implicit) for entry, implicit in held if entry.get('pushed_repo')]
+                # A gh login read from the checkout's remote host moves with the remote, and the committer with an
+                # include, or with a branch or remote change when a file is included on one.
+                moving = {'git-remote'} if switched != 'git-branch' else set()
+                condition = _ACCOUNT_INCLUDE_CONDITIONS.get(switched)
+                if switched == 'git-include' or (condition and any(item[0] == 'git' for item in taken)
+                                                 and _account_includes_on(condition, args, call_cwd, env, state)):
+                    moving.add('git')
+                hit = [item for item in taken if item[0] in moving]
+                for _key, accounts, account in hit:
+                    if account in accounts:
+                        accounts.remove(account)
+                taken[:] = [item for item in taken if item not in hit]
+            elif switched:
+                # `gh auth switch -h <host>` changes that host's login only, and `aws configure … --profile p` that
+                # profile only; with neither named, or one unreadable, any.
+                field, scope = None, None
+                if switched == 'github':
+                    field, scope = 'host', _account_option(args, ('--hostname', '-h'), attached=True)[0]
+                elif switched == 'aws':
+                    field, scope = 'profile', _account_aws_configure_profile(args, env)
+                hit = [item for item in taken if item[0] == switched and (
+                    scope is None or str(item[2].get(field)).lower() == scope.lower())]
+                for _platform, accounts, account in hit:
+                    if account in accounts:
+                        accounts.remove(account)
+                taken[:] = [item for item in taken if item not in hit]
+            handler = _ACCOUNT_HANDLERS.get(program)
+            # A call that only may have run tells us nothing about who ran it, one run as another user resolves
+            # that user's configuration and not the hook's, and one past a source or eval resolves nothing.
+            if handler is None or unsure or not sure or other_user or _account_beyond_reading(env):
+                continue
+            if program == 'git' and empty_git_config:
+                continue
+            implicit_call = state['account_implicit_call']
+            before = len(implicit_call)
+            accounts, reached = handler(args, env, call_cwd, state)
+            # A push named outright stays known whatever branch a bare push to the same place in this call followed.
+            named.extend(push for push in reached or [] if push not in implicit_call[before:])
+            implicit_call[:] = [push for push in implicit_call if push not in named]
+            for account in accounts:
+                active = account.pop('_active', False)
+                if account in found:
+                    if not active:
+                        # Named outright by this call too, so a later switch no longer decides it.
+                        taken[:] = [item for item in taken if not (item[1] is found and item[2] == account)]
+                elif len(found) < _ACCOUNT_MAX:
+                    found.append(account)
+                    # Registered under its platform, or under each selector named when more than one can move it.
+                    for key in (active if isinstance(active, tuple) else (account['platform'],) if active else ()):
+                        taken.append((key, found, account))
+            for push in reached or []:
+                if push not in pushes:
+                    pushes.append(push)
+        if edited:
+            _account_switch_all(edited, state)
+            if 'git' in edited:
+                pushes = []
+        resolved = {}
+        if found:
+            resolved['accounts'] = found
+        if pushes:
+            # The remote rides with each one, so the backend applies it to that push and not to the call's other
+            # actions. The first is named on its own, and a command that pushed more than once lists them all.
+            resolved['pushed_repo'], pushed_remote = pushes[0]
+            if pushed_remote:
+                resolved['pushed_remote'] = pushed_remote
+            if len(pushes) > 1:
+                resolved['pushed'] = [{'repo': repo, 'remote': remote} for repo, remote in pushes]
+        return resolved or None
+    except Exception:
+        return None
+
+
+def _with_accounts(entry: Dict, resolved: Optional[Dict], state: Optional[Dict] = None) -> Dict:
+    """The tool_use entry with the accounts its call acted as, and the repository a push reached; given the turn's
+    state, a push is remembered so a later remote change in the turn can withdraw it."""
+    if resolved:
+        entry.update(resolved)
+        if state is not None and resolved.get('pushed_repo'):
+            # With the pushes its branch's config chose, which only a later branch change moves.
+            state.setdefault('account_pushes', []).append((entry, list(state.get('account_implicit_call') or [])))
+    return entry
+
+
+def _account_withdraw(entry: Dict, moved) -> None:
+    """Drop from an entry the pushes `moved(repo, remote)` picks, keeping the rest of a call that pushed more than
+    once, its first named as before."""
+    pushes = entry.get('pushed') or (
+        [{'repo': entry['pushed_repo'], 'remote': entry.get('pushed_remote')}] if entry.get('pushed_repo') else [])
+    kept = [push for push in pushes if not moved(push.get('repo'), push.get('remote'))]
+    for key in ('pushed_repo', 'pushed_remote', 'pushed'):
+        entry.pop(key, None)
+    if kept:
+        entry['pushed_repo'] = kept[0]['repo']
+        if kept[0].get('remote'):
+            entry['pushed_remote'] = kept[0]['remote']
+        if len(kept) > 1:
+            entry['pushed'] = kept
+
+
+# The files each platform's active account is read from, and the switch a write to one is: a kubeconfig, AWS config
+# or credentials, Azure's profile or cloud config, gh's hosts.yml, or a git config file.
+_ACCOUNT_CONFIG_FILES = (
+    ('aws', re.compile(r'(?<![\w.-])\.aws[/\\](?:config|credentials)(?![\w.-])', re.IGNORECASE)),
+    ('azure-cloud', re.compile(r'(?<![\w.-])\.azure[/\\](?:azureProfile\.json|config|clouds\.config)(?![\w.-])',
+                               re.IGNORECASE)),
+    ('kubeconfig', re.compile(r'(?<![\w.-])\.kube[/\\]config(?![\w.-])', re.IGNORECASE)),
+    ('github', re.compile(r'(?<![\w.-])gh[/\\]hosts\.yml(?![\w.-])', re.IGNORECASE)),
+    ('git', re.compile(r'(?<![\w.-])(?:\.gitconfig|\.git[/\\]config|git[/\\]config)(?![\w.-])', re.IGNORECASE)),
+)
+# The variables that move those files, and the switch each is.
+_ACCOUNT_CONFIG_ENV = (('AWS_CONFIG_FILE', 'aws'), ('AWS_SHARED_CREDENTIALS_FILE', 'aws'),
+                       ('AZURE_CONFIG_DIR', 'azure-cloud'), ('KUBECONFIG', 'kubeconfig'),
+                       ('GH_CONFIG_DIR', 'github'), ('GIT_CONFIG_GLOBAL', 'git'))
+# The variables among those that name a folder, so a write to any file inside it counts.
+_ACCOUNT_CONFIG_DIRS = frozenset({'AZURE_CONFIG_DIR', 'GH_CONFIG_DIR'})
+# The programs that change a file their arguments name; a reader such as `cat` or `grep`, or a CLI such as
+# `aws s3 cp` that only reads one, does not. A false match only leaves the platform's earlier accounts unknown.
+_ACCOUNT_FILE_WRITERS = frozenset({
+    'tee', 'rm', 'unlink', 'truncate', 'touch', 'mv', 'ed', 'ex', 'vi', 'vim', 'nvim', 'nano', 'emacs', 'yq', 'crudini',
+    'perl', 'ruby', 'node', 'awk', 'gawk', 'set-content', 'add-content', 'out-file', 'remove-item', 'new-item',
+    'rename-item', 'move-item'})
+# The programs that write only the last file they name: `cp ~/.aws/config backup` reads the config, it does not change it.
+_ACCOUNT_FILE_COPIERS = frozenset({'cp', 'install', 'rsync', 'ln', 'scp', 'copy-item'})
+_ACCOUNT_CONFIG_NAMES = frozenset({'config', 'credentials', 'azureprofile.json', 'clouds.config', 'hosts.yml'})
+_ACCOUNT_REDIRECT = re.compile(r'>{1,2}\s*("[^"]*"|\'[^\']*\'|[^\s|;&<>]+)')
+# A file tool that only reads (Read, view, grep, glob, list) changes nothing.
+_ACCOUNT_READ_TOOL = re.compile(r'read|view|grep|glob|search|find|list|^ls$|fetch', re.IGNORECASE)
+
+
+def _account_config_writes(text: str, state: Optional[Dict] = None) -> set:
+    """The switches a text naming account config files makes: each file's platform, by name, by the variable that
+    moved it, or as a file an earlier call in the turn selected."""
+    keys = {key for key, pattern in _ACCOUNT_CONFIG_FILES if pattern.search(text)}
+    # `"$AWS_CONFIG_FILE"`, `${KUBECONFIG}`, `$env:AZURE_CONFIG_DIR` or `%GH_CONFIG_DIR%` name that file too.
+    keys |= {key for name, key in _ACCOUNT_CONFIG_ENV if re.search(
+        r'\$\{?%s\b|\$env:%s\b|%%%s%%' % (name, name, name), text, re.IGNORECASE)}
+    paths = [(os.path.expanduser(path), (key, name in _ACCOUNT_CONFIG_DIRS)) for name, key in _ACCOUNT_CONFIG_ENV
+             for path in (os.environ.get(name) or '').split(os.pathsep)]
+    paths += list(((state or {}).get('account_config_paths') or {}).items())
+    for path, (key, folder) in paths:
+        # Matched as a whole path, so a short name such as `cfg` is not found inside `mycfg.yaml`; a folder also
+        # matches any file inside it.
+        tail = r'(?:[/\\]|(?![\w./\\-]))' if folder else r'(?![\w./\\-])'
+        if path.strip() and re.search(r'(?<![\w./\\~-])(?:\.[/\\])?%s%s' % (re.escape(path.strip().rstrip('/\\')), tail),
+                                      text):
+            keys.add(key)
+    return keys
+
+
+def _account_note_paths(program: str, args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> None:
+    """Remember the config files a call selected with a variable or `--kubeconfig`, so a later write to one is a
+    switch."""
+    noted = state.setdefault('account_config_paths', {})
+    chosen = [(path, key, name) for name, key in _ACCOUNT_CONFIG_ENV
+              for path in str(env.get(name) or '').split(os.pathsep)]
+    if program in ('kubectl', 'helm'):
+        flag = _account_option(args, ('--kubeconfig',), skip=_ACCOUNT_KUBE_TEXT_OPTIONS)[0]
+        chosen += [(flag, 'kubeconfig', '--kubeconfig')] if isinstance(flag, str) else []
+    for path, key, name in chosen:
+        path = path.strip()
+        if path and _TRANSFER_SUBSTITUTED not in path and len(noted) < _ACCOUNT_TOOL_PATHS_MAX:
+            entry = (key, name in _ACCOUNT_CONFIG_DIRS)
+            # As written, and where the CLI opens it: `~` from the call's own home, a relative path from its folder.
+            for form in {path, _account_config_location(path, env, cwd)} - {None}:
+                noted[os.path.normpath(form)] = entry
+
+
+def _account_call_writes(program: str, args: List[str], state: Optional[Dict]) -> set:
+    """The switches one call makes by writing an account config file its own arguments name."""
+    named = [arg for arg in args if isinstance(arg, str) and not arg.startswith('-')]
+    if program in _ACCOUNT_FILE_COPIERS:
+        if not named:
+            return set()
+        target = named[-1]
+        keys = _account_config_writes(target, state)
+        # Into a config folder under the file's own name, as `cp staging ~/.kube/` would not but `cp config ~/.kube/` does.
+        if not keys and any(os.path.basename(source.rstrip('/\\')).lower() in _ACCOUNT_CONFIG_NAMES
+                            for source in named[:-1]):
+            keys = {key for source in named[:-1]
+                    for key in _account_config_writes(os.path.join(target, os.path.basename(source)), state)}
+        return keys
+    in_place = program not in ('sed', 'yq') or any(arg == '--in-place' or arg.startswith(('-i', '--in-place='))
+                                                    or (arg.startswith('-') and not arg.startswith('--') and 'i' in arg)
+                                                    for arg in args)
+    if program in _ACCOUNT_FILE_WRITERS or program in ('sed', 'dd') or re.match(r'python[\d.]*$|pythonw?$', program):
+        if not in_place:
+            return set()
+        texts = [arg[3:] for arg in args if arg.startswith('of=')] if program == 'dd' else args
+        return {key for text in texts if isinstance(text, str) for key in _account_config_writes(text, state)}
+    return set()
+
+
+def _account_redirect_writes(command: str, state: Optional[Dict]) -> set:
+    """The switches a redirection into an account config file makes."""
+    keys = set()
+    for target in _ACCOUNT_REDIRECT.findall(command):
+        keys |= _account_config_writes(target.strip('\'"'), state)
+    return keys
+
+
+def _account_switch_all(keys: set, state: Dict) -> None:
+    """Leave unknown every account the turn took from the configuration these switches change, and, for a git
+    config file, every push and the gh login read through a remote."""
+    taken = state.setdefault('account_active', [])
+    if 'git' in keys:
+        keys = keys | {'git-remote'}
+        held = state.setdefault('account_pushes', [])
+        for entry, _implicit in held:
+            _account_withdraw(entry, lambda _repo, _remote: True)
+        held[:] = [(entry, implicit) for entry, implicit in held if entry.get('pushed_repo')]
+    hit = [item for item in taken if item[0] in keys]
+    for _key, accounts, account in hit:
+        if account in accounts:
+            accounts.remove(account)
+    taken[:] = [item for item in taken if item not in hit]
+
+
+def _account_tool_paths(value, depth: int = 0) -> List[str]:
+    """The files a file tool's input names: its path fields and an apply_patch's file headers, never its content."""
+    if depth > 3:
+        return []
+    if isinstance(value, str):
+        return _ACCOUNT_PATCH_FILE.findall(value)
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and _ACCOUNT_PATH_KEY.search(key) and isinstance(item, str):
+                found.append(item)
+            elif isinstance(key, str) and _ACCOUNT_PATH_KEY.search(key) and isinstance(item, list):
+                found.extend(path for path in item if isinstance(path, str))
+            elif isinstance(item, (dict, list)) or (isinstance(item, str) and key in ('input', 'patch')):
+                found.extend(_account_tool_paths(item, depth + 1))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_account_tool_paths(item, depth + 1))
+    return found
+
+
+_ACCOUNT_PATH_KEY = re.compile(r'(?:path|paths|file|files|filename)$|^(?:target|destination)$', re.IGNORECASE)
+_ACCOUNT_PATCH_FILE = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$', re.MULTILINE)
+
+
+def _account_tool_writes(tool_name: Optional[str], tool_input, state: Optional[Dict]) -> None:
+    """A file tool's write to an account config file (an Edit, Write or apply_patch on ~/.aws/config) switches that
+    platform for the rest of the turn, as `aws configure` does. Never raises."""
+    try:
+        if state is None or not isinstance(tool_name, str) or _ACCOUNT_READ_TOOL.search(tool_name):
+            return
+        keys = set()
+        for path in _account_tool_paths(tool_input)[:_ACCOUNT_TOOL_PATHS_MAX]:
+            for part in (path if isinstance(path, tuple) else (path,)):
+                if part:
+                    keys |= _account_config_writes(part, state)
+        if keys:
+            _account_switch_all(keys, state)
+    except Exception:
+        return
+
+
+_ACCOUNT_TOOL_PATHS_MAX = 200
+# --- end account resolution ---
 
 
 _AUGMENT_NEVER_RAN = re.compile(r'denied|blocked|rejected|cancel|not allowed|failed to launch', re.IGNORECASE)
@@ -7790,7 +9703,12 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                     if ran is not False else None
                 if transfer:
                     shaped['transfer'] = transfer
+                if ran is not False:
+                    _with_accounts(shaped, _accounts(shaped['tool_input'].get('command'), start, transfer_state,
+                                                     sure=ran is True), transfer_state)
                 shaped.update(detect_shell('augment', ev.get('tool_name')))
+            elif _augment_call_ran(ev.get('tool_error')) is not False:
+                _account_tool_writes(shaped.get('tool_name'), shaped.get('tool_input'), transfer_state)
             assistant_tool_uses.append(_with_call_ts(shaped, log_entry.get('timestamp')))
 
             # Auggie loads an auto-triggered skill by READING its SKILL.md, so
@@ -8348,7 +10266,8 @@ def _dispatch_discovery() -> None:
             popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                             "stdin": subprocess.DEVNULL, "close_fds": True,
                             "env": {**os.environ, "UNBOUND_API_KEY": api_key,
-                                    "UNBOUND_DOMAIN": backend_url}}
+                                    "UNBOUND_DOMAIN": backend_url,
+                                    "UNBOUND_SCAN_SOURCE": "session_start"}}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             else:
