@@ -8709,7 +8709,7 @@ def _sync_skills_once(api_key):
     if lock_fd is None:
         return
     try:
-        plan = _request_skill_sync(api_key, {'installed': installed_skill_report()})
+        plan = _request_skill_sync(api_key, {'installed': installed_skill_report(), 'app_label': SKILL_POLICY_TOOL})
         if plan is None:
             return
         if not _valid_skill_plan(plan):

@@ -455,22 +455,24 @@ class _SkillSyncNoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def _request_skill_sync(api_key, payload):
-    request = urllib.request.Request(
-        f'{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync',
-        data=json.dumps(payload).encode('utf-8'),
-        headers={
-            'Authorization': f'Bearer {api_key}',
-            'Content-Type': 'application/json',
-        },
-        method='POST',
-    )
-    opener = urllib.request.build_opener(_SkillSyncNoRedirects())
     try:
-        with opener.open(request, timeout=SKILLS_SYNC_TIMEOUT_SECONDS) as response:
-            body = response.read(4 * 1024 * 1024 + 1)
+        result = subprocess.run(
+            _curl_base() + ['-fsS', '-X', 'POST',
+             '-H', f'Authorization: Bearer {api_key}',
+             '-H', 'Content-Type: application/json',
+             '--data-binary', '@-', '--', f'{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync'],
+            input=json.dumps(payload).encode('utf-8'), capture_output=True,
+            timeout=SKILLS_SYNC_TIMEOUT_SECONDS,
+            # The sync child is detached with no console, so curl.exe would open its own window.
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        )
     except Exception as exc:
         log_error(f'skills sync request failed: {type(exc).__name__}', 'skill_injection')
         return None
+    if result.returncode != 0:
+        log_error(f'skills sync request failed: curl exit {result.returncode}', 'skill_injection')
+        return None
+    body = result.stdout
     if not body or len(body) > 4 * 1024 * 1024:
         return None
     try:
@@ -485,7 +487,7 @@ def _sync_skills_once(api_key):
     if lock_fd is None:
         return
     try:
-        plan = _request_skill_sync(api_key, {'installed': installed_skill_report()})
+        plan = _request_skill_sync(api_key, {'installed': installed_skill_report(), 'app_label': SKILL_POLICY_TOOL})
         if plan is None:
             return
         if not _valid_skill_plan(plan):
@@ -13783,8 +13785,8 @@ def _upload_mcp_diagnostic(payload, api_key):
     except Exception as exc:
         log_error('mcp diagnostic serialize failed: %s' % exc, 'mcp_server')
         return
-    # In-process POST like _request_skill_sync: an argv carrying the key is
-    # readable by any local process for as long as the upload runs.
+    # In-process POST: an argv carrying the key is readable by any local
+    # process for as long as the upload runs.
     request = urllib.request.Request(
         '%s/v1/hooks/mcp-diagnostics' % UNBOUND_GATEWAY_URL,
         data=body.encode('utf-8'),
