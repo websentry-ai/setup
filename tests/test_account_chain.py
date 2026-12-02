@@ -1,6 +1,8 @@
 """A line the agent reports exited 0 ran every step of its last && chain, so a push chained after another command
 resolves; anything that line's exit does not prove stays as unknown as before. Checked on all five Python hooks."""
 import json
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -134,6 +136,24 @@ class ExitSignalTests(unittest.TestCase):
         self.assertFalse(codex._codex_exited_zero('no header at all'))
         # No header delimiter, so the whole text may be the command's own output.
         self.assertFalse(codex._codex_exited_zero('Process exited with code 0\n'))
+
+    def test_codex_does_not_read_a_list_cmd_as_one_chain(self):
+        """A list cmd is joined with spaces, so `bash -lc "cd sub && git push"` would read as an outer chain."""
+        codex = HOOKS[HOOK_PATHS.index('codex/hooks/unbound.py')]
+        for cmd, expected in (('git status && git push personal main', True),
+                              (['bash', '-lc', 'git status && git push personal main'], False)):
+            with self.subTest(cmd=cmd), tempfile.TemporaryDirectory() as tmp:
+                rollout = os.path.join(tmp, 'rollout.jsonl')
+                with open(rollout, 'w') as handle:
+                    for payload in ({'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'go'}]},
+                                    {'type': 'function_call', 'name': 'exec_command', 'call_id': 'c1',
+                                     'arguments': json.dumps({'cmd': cmd})},
+                                    {'type': 'function_call_output', 'call_id': 'c1',
+                                     'output': 'Process exited with code 0\nOutput:\n'}):
+                        handle.write(json.dumps({'timestamp': '2026-12-02T10:00:00.000Z', 'type': 'response_item',
+                                                 'payload': payload}) + '\n')
+                tools = codex.parse_codex_transcript_for_tools(rollout, session_cwd=self.repo)
+                self.assertEqual('jdoe-dev/app' in json.dumps(tools), expected, json.dumps(tools)[:400])
 
     def test_codex_and_augment_on_windows_are_not_read_as_exited_0(self):
         """Their Windows shell is PowerShell, whose exit for a chain that stopped part-way is not confirmed."""

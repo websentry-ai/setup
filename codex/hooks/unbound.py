@@ -9954,7 +9954,8 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 # A call with no output, or one blocked or rejected before it ran, is not looked up.
                 ran = call_id in function_outputs and not str(output).startswith(_CODEX_NOT_RUN_OUTPUTS)
                 transfer = _transfer(command, start, transfer_state) if ran else None
-                succeeded = ran and _codex_exited_zero(output)
+                # A list cmd joined with spaces loses its quoting, so its && may belong to an inner shell.
+                succeeded = ran and isinstance(args.get('cmd'), str) and _codex_exited_zero(output)
                 accounts = _accounts(command, start, transfer_state, succeeded=succeeded) if ran else None
                 # Parse exec_command output format to extract clean stdout and exit_code
                 stdout = output
