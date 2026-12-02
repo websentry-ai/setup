@@ -4131,6 +4131,7 @@ def _sync_skills_once(api_key: str) -> None:
     if lock_fd is None:
         return
     try:
+        # Both labels share this folder, so the gateway syncs claude-code and cowork as one skill set.
         payload = json.dumps({'installed': installed_skill_report(),
                               'app_label': os.environ.get('UNBOUND_SKILL_SYNC_APP_LABEL') or 'claude-code'})
         result = subprocess.run(
