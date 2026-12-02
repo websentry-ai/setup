@@ -403,6 +403,12 @@ class SkillTests(unittest.TestCase):
         with patch.object(unbound, "curl_with_auth", return_value=bad):
             self.assertIsNone(unbound._request_skill_sync("key", {"installed": []}))
 
+    def test_the_sync_request_names_the_tool(self):
+        with patch.object(unbound, "SKILLS_SYNC_LOCK_PATH", self.root.parent / "sync.lock"), \
+             patch.object(unbound, "_request_skill_sync", return_value=None) as request:
+            unbound._sync_skills_once("key")
+        self.assertEqual(request.call_args.args[1]["app_label"], "antigravity")
+
 
 if __name__ == "__main__":
     unittest.main()

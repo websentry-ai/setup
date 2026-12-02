@@ -162,6 +162,21 @@ run_with_timeout() {
   return "$rc"
 }
 
+# A runtime released before clear took --initiated-by exits 2 on it, so run the plain clear then.
+# The admin key and the admin's backend go to the clear in env, never argv, and only to that one command; the
+# clear sends the key nowhere else. An older runtime ignores both.
+clear_with_binary() {
+  local rc=0
+  if [[ -n "${API_KEY:-}" ]]; then
+    UNBOUND_MDM_KEY="$API_KEY" UNBOUND_MDM_BACKEND_URL="$(normalize_url "$BACKEND_URL")" \
+      run_with_timeout 300 "$1" clear --initiated-by mdm || rc=$?
+  else
+    run_with_timeout 300 "$1" clear --initiated-by mdm || rc=$?
+  fi
+  [[ $rc -eq 2 ]] || return "$rc"
+  run_with_timeout 300 "$1" clear
+}
+
 # Positional token matchers for the Jamf $4-$11 mapping: each slot accepts
 # generic booleans plus ONLY its own named token, so a value landing in the
 # wrong slot (e.g. "backfill" in the clear slot) can never trigger teardown.
@@ -221,7 +236,7 @@ if [[ $CLEAR -eq 1 ]]; then
   CURRENT_STEP="clear"
   [[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
   bin="$PREFIX/current/unbound-hook/unbound-hook"
-  if [[ -x "$bin" ]] && run_with_timeout 300 "$bin" clear; then
+  if [[ -x "$bin" ]] && clear_with_binary "$bin"; then
     echo "binary teardown complete"
   else
     echo "binary unavailable or failed; using bash fallback teardown"
