@@ -100,10 +100,10 @@ def test_the_tool_table_declares_backfill_only_where_a_store_exists():
     assert supports["Antigravity"] is False
 
 
-def test_include_cowork_passes_through_to_every_tool():
-    """Claude Code's installer writes it; the others skip a flag they do not know."""
-    _, _, mdm_args, _, _, _ = onboard.parse_args(["--api-key", "K", "--include-cowork"])
-    assert "--include-cowork" in mdm_args
+def test_skip_cowork_passes_through_to_every_tool():
+    """Claude Code's installer reads it; the others skip a flag they do not know."""
+    _, _, mdm_args, _, _, _ = onboard.parse_args(["--api-key", "K", "--skip-cowork"])
+    assert "--skip-cowork" in mdm_args
     assert onboard.tool_arguments(mdm_args, True, True, False) == mdm_args
     assert onboard.tool_arguments(mdm_args, False, False, False) == mdm_args
 

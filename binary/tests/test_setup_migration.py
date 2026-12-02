@@ -40,6 +40,9 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setattr(m, "get_all_user_homes", lambda h=home: [(ME, h)])
         monkeypatch.setattr(m, "check_admin_privileges", lambda: True)
         monkeypatch.setattr(m, "get_device_identifier", lambda: "TESTSERIAL1")
+        # Writes Claude Desktop's machine-wide config; covered on its own in the claude-code mdm tests.
+        if hasattr(m, "configure_cowork_content_capture"):
+            monkeypatch.setattr(m, "configure_cowork_content_capture", lambda: "skipped")
         monkeypatch.setattr(m, "fetch_api_key_from_mdm",
                             lambda base, app, auth, dev, app_type=None: "per-device-key")
         monkeypatch.setattr(m, "notify_setup_complete",
@@ -1269,23 +1272,27 @@ def test_skip_managed_settings_flag_is_accepted_by_the_parser(env):
     assert setup_cmd._parse_args(["--api-key", "k"])["skip_managed_settings"] is False
 
 
-def test_include_cowork_flag_is_accepted_by_the_parser():
-    assert setup_cmd._parse_args(["--api-key", "k", "--include-cowork"])["include_cowork"] is True
-    assert setup_cmd._parse_args(["--api-key", "k"])["include_cowork"] is False
+def test_skip_cowork_flag_is_accepted_by_the_parser():
+    assert setup_cmd._parse_args(["--api-key", "k", "--skip-cowork"])["skip_cowork"] is True
+    assert setup_cmd._parse_args(["--api-key", "k"])["skip_cowork"] is False
 
 
-def test_include_cowork_runs_before_the_steps_that_can_defer_claude_code(monkeypatch):
+def test_the_old_include_cowork_flag_still_parses():
+    # Unknown flags exit 2, and commands copied from Configure before the default changed still carry it.
+    assert setup_cmd._parse_args(["--api-key", "k", "--include-cowork"]) is not None
+
+
+def test_cowork_capture_runs_by_default_before_the_steps_that_can_defer_claude_code(monkeypatch):
     calls = []
     fake = types.SimpleNamespace(
         configure_cowork_content_capture=lambda: calls.append("cowork") or "skipped",
         normalize_url=lambda url: url,
         get_device_identifier=lambda: None)
     monkeypatch.setattr(setup_cmd, "_module", lambda tool: fake)
-    opts = setup_cmd._parse_args(["--api-key", "k", "--include-cowork"])
-    assert setup_cmd._setup_claude_code(opts)[0] == "deferred"
+    assert setup_cmd._setup_claude_code(setup_cmd._parse_args(["--api-key", "k"]))[0] == "deferred"
     assert calls == ["cowork"]
     calls.clear()
-    setup_cmd._setup_claude_code(setup_cmd._parse_args(["--api-key", "k"]))
+    setup_cmd._setup_claude_code(setup_cmd._parse_args(["--api-key", "k", "--skip-cowork"]))
     assert calls == []
 
 
