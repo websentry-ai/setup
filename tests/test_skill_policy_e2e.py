@@ -168,6 +168,8 @@ def test_session_sync_then_prompt_injection(
     _wait_for(installed)
     assert installed.read_text() == SKILL_CONTENT
     assert (installed.parent / ".unbound-managed").exists()
+    synced = [body for path, body in Gateway.requests if path == "/v1/hooks/skills/sync"]
+    assert synced[0]["app_label"] == client
 
     prompted = _run(client, prompt_event, home, gateway)
     assert prompted.returncode == 0, prompted.stderr
