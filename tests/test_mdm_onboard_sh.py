@@ -365,7 +365,11 @@ def test_failure_report_url_is_normalized_too(sandbox):
     assert "https://backend.example.com/api/v1/automations/mdm/install-report/" in reports[0]
 
 
-def test_include_cowork_is_forwarded_to_setup(sandbox):
+def test_skip_cowork_is_forwarded_to_setup(sandbox):
     # Without the flag the argv is BASELINE_ARGV, which an older binary still accepts.
-    assert _setup_argv(sandbox, "--include-cowork", "--api-key", "K", "--backfill") == BASELINE_ARGV + [
-        "--backfill", "--include-cowork"]
+    assert _setup_argv(sandbox, "--skip-cowork", "--api-key", "K", "--backfill") == BASELINE_ARGV + [
+        "--backfill", "--skip-cowork"]
+
+
+def test_the_old_include_cowork_flag_is_accepted_and_dropped(sandbox):
+    assert _setup_argv(sandbox, "--include-cowork", "--api-key", "K") == BASELINE_ARGV

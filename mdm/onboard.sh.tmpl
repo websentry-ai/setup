@@ -36,7 +36,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 API_KEY="" DISCOVERY_KEY="" BACKEND_URL="https://backend.getunbound.ai"
-GATEWAY_URL="https://api.getunbound.ai" CLEAR=0 BACKFILL=0 SKIP_MANAGED=0 INCLUDE_COWORK=0
+GATEWAY_URL="https://api.getunbound.ai" CLEAR=0 BACKFILL=0 SKIP_MANAGED=0 SKIP_COWORK=0
 # Optional tenant override with no baked default: empty = the flag is not
 # passed to `setup` at all.
 FRONTEND_URL=""
@@ -223,7 +223,9 @@ else
       --clear)         CLEAR=1; shift ;;
       --backfill)      BACKFILL=1; shift ;;
       --skip-managed-settings) SKIP_MANAGED=1; shift ;;
-      --include-cowork) INCLUDE_COWORK=1; shift ;;
+      --skip-cowork)   SKIP_COWORK=1; shift ;;
+      # Capture is on by default now; still accepted so commands copied before then keep working.
+      --include-cowork) shift ;;
       *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
   done
@@ -321,7 +323,7 @@ skip_managed_flag=""
 [[ $SKIP_MANAGED -eq 1 ]] && skip_managed_flag="--skip-managed-settings"
 # Passed only when asked: a binary older than the flag rejects it.
 cowork_flag=""
-[[ $INCLUDE_COWORK -eq 1 ]] && cowork_flag="--include-cowork"
+[[ $SKIP_COWORK -eq 1 ]] && cowork_flag="--skip-cowork"
 # Optional URL value, so an array (never word-split or globbed) rather than an
 # unquoted string. The ${arr[@]+...} form is required: macOS ships bash 3.2,
 # where expanding an EMPTY array under `set -u` is an "unbound variable" abort.

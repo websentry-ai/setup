@@ -45,9 +45,9 @@ Claude Code only:
                             managed-settings.json alone, for orgs whose Claude
                             Code policy is managed remotely from the Anthropic
                             admin console.
-  --include-cowork          turn on Claude Cowork content capture (prompts,
-                            responses and tool inputs) in Claude Desktop's
-                            managed config.
+  --skip-cowork             leave Claude Cowork content capture off. By
+                            default onboarding turns it on in Claude
+                            Desktop's managed config.
 
 To clear MDM setup for the four tools (no discovery — it's a one-shot scan,
 nothing to clear; backfill is also skipped because there's nothing to seed):
@@ -212,7 +212,7 @@ USAGE = (
     "  sudo python3 -c \"$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)\" \\\n"
     "      --api-key YOUR_ADMIN_API_KEY \\\n"
     "      [--backend-url <url>] [--gateway-url <url>] [--skip-managed-settings]\n"
-    "      [--include-cowork]\n"
+    "      [--skip-cowork]\n"
     "\n"
     "  sudo python3 -c \"$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)\" --clear\n"
 )

@@ -4730,7 +4730,7 @@ def main():
     auth_api_key = None
     backfill_mode = False
     skip_managed_settings = False
-    include_cowork = False
+    skip_cowork = False
 
     args = sys.argv[1:]
     i = 0
@@ -4758,20 +4758,20 @@ def main():
         elif args[i] == "--skip-managed-settings":
             skip_managed_settings = True
             i += 1
-        elif args[i] == "--include-cowork":
-            include_cowork = True
+        elif args[i] == "--skip-cowork":
+            skip_cowork = True
             i += 1
         else:
             i += 1
 
     if not auth_api_key:
         print("\nMissing required argument: --api-key")
-        print("Usage: sudo python3 setup.py --api-key <api_key> [--backend-url <url>] [--app_name <app_name>] [--debug] [--backfill] [--skip-managed-settings] [--include-cowork]")
+        print("Usage: sudo python3 setup.py --api-key <api_key> [--backend-url <url>] [--app_name <app_name>] [--debug] [--backfill] [--skip-managed-settings] [--skip-cowork]")
         print("   Or: sudo python3 setup.py --clear [--debug]")
         return False
 
-    # Machine-wide and independent of the hooks, so a later failure here does not undo it.
-    if include_cowork:
+    # On by default; machine-wide and independent of the hooks, so a later failure here does not undo it.
+    if not skip_cowork:
         print("\nTurning on Cowork content capture...")
         configure_cowork_content_capture()
 
