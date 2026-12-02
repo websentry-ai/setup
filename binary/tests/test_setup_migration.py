@@ -1989,15 +1989,16 @@ def test_clear_command_removes_the_shared_token(env, monkeypatch):
     ("cursor", "remove_user_level_hooks"),
     ("codex", None),
     ("augment", "remove_user_level_hooks_for_user"),
+    ("copilot", "_install_copilot_hooks_for_user"),
 ])
-def test_a_failed_device_token_write_leaves_the_user_hooks_in_place(env, monkeypatch, tool, module_attr):
+def test_a_failed_device_token_write_changes_no_user_hooks(env, monkeypatch, tool, module_attr):
     m = env["modules"][tool]
     monkeypatch.setattr(m, "set_device_token_env_on_windows", lambda key: False)
     stripped = []
-    if module_attr:
-        monkeypatch.setattr(m, module_attr, lambda *a, **k: stripped.append(a))
-    else:
-        monkeypatch.setattr(setup_cmd, "_strip_codex_user_hooks", lambda *a, **k: stripped.append(a))
+    if module_attr is None:
+        module_attr = "_strip_codex_user_hooks"
+    owner = setup_cmd if hasattr(setup_cmd, module_attr) else m
+    monkeypatch.setattr(owner, module_attr, lambda *a, **k: stripped.append(a))
     # The python-era sweep strips its own hooks whatever happens to the token.
     monkeypatch.setattr(migration, "run_sweep", lambda tools=None: ("configured", None))
     setup_cmd.run(["--api-key", "admin-key", "--tools", tool])
