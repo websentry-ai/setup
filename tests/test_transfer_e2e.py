@@ -42,16 +42,8 @@ TURN_LOG_PATHS = {
 KEY = 'test-key'
 SECRET = 'SECRET-ROW-123'
 COMMAND = 'scp -F backup.conf customers.sql backup:/srv'
-# Inside a container the hook sends no route, as it would describe the container's network.
-IN_CONTAINER = any(os.path.exists(path) for path in ('/.dockerenv', '/run/.containerenv'))
 EXPECTED = {'tool': 'scp', 'endpoints': [
-    {'direction': 'out', 'host': 'backup', 'resolved_host': '10.0.4.12', 'address': 'private',
-     **({} if IN_CONTAINER else {'route': 'vpn'})}]}
-# This machine's route lookups, macOS's and Linux's, each answering that 10.0.4.12 is reached through a tunnel.
-FAKE_ROUTES = {
-    'route': '   route to: 10.0.4.12\ndestination: 10.0.0.0\n  interface: utun4\n      flags: <UP,DONE,STATIC>\n',
-    'ip': '10.0.4.12 dev wg0 src 10.66.0.2 uid 501 \\    cache\n',
-}
+    {'direction': 'out', 'host': 'backup', 'resolved_host': '10.0.4.12', 'address': 'private'}]}
 SSH_CONFIG = 'Host backup\n  HostName 10.0.4.12\n'
 # Every proxy points at a closed port, so anything but the capture server fails instead of leaving the machine.
 DEAD = 'http://127.0.0.1:9'
@@ -135,9 +127,6 @@ def sandbox(tmp_path):
     (project / 'customers.sql').write_text(SECRET + '\n')
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
-    for name, out in FAKE_ROUTES.items():
-        (bin_dir / name).write_text("#!/bin/sh\nprintf '%s' '" + out + "'\n")
-        (bin_dir / name).chmod(0o755)
     return {'root': tmp_path, 'home': home, 'project': project, 'tmp': tmp, 'bin': bin_dir}
 
 
@@ -467,7 +456,6 @@ def test_a_powershell_tools_web_calls_send_where_they_went(script, agent, sandbo
     # The turn's one shell call; Pi logs it with a bearer token redacted.
     calls = [entry for entry in tool_entries(body) if command_of(entry)]
     assert len(calls) == 1, json.dumps(tool_entries(body), indent=2)
-    # The hook's environment sets a proxy, which the cmdlet may go through, so the address is not routed.
     endpoint = {'direction': POWERSHELL_SHAPES[script], 'host': '10.0.4.12', 'resolved_host': '10.0.4.12',
                 'address': 'private'}
     assert calls[0].get('transfer') == {'tool': 'powershell', 'endpoints': [endpoint]}, json.dumps(calls[0], indent=2)
@@ -607,8 +595,7 @@ def short_name_endpoints(gateway, tool):
 def test_a_short_name_is_sent_under_the_full_name_this_machine_completed_it_with(tool, sandbox, gateway):
     RUNS[tool](sandbox, short_name_env(sandbox, gateway, SHORT_NAMES), command=SHORT_COMMAND)
     assert short_name_endpoints(gateway, tool) == [
-        {'direction': 'out', 'host': 'build-box', 'resolved_host': 'build-box.corp.acme.com', 'address': 'private',
-         **({} if IN_CONTAINER else {'route': 'vpn'})}]
+        {'direction': 'out', 'host': 'build-box', 'resolved_host': 'build-box.corp.acme.com', 'address': 'private'}]
     assert_private(gateway)
 
 
@@ -667,7 +654,7 @@ def shell_of(entry):
 
 
 @pytest.mark.parametrize('tool', sorted(RUNS))
-def test_the_real_hook_names_the_shell_on_the_policy_check_and_the_turn_log(tool, sandbox, gateway):
+def test_the_real_hook_names_the_shell_on_the_policy_check_and_not_again_in_the_turn_log(tool, sandbox, gateway):
     expected = EXPECTED_SHELL[tool]
     if tool == 'codex':
         expected = (_codex_shell(), 'agent_rule')
@@ -675,7 +662,8 @@ def test_the_real_hook_names_the_shell_on_the_policy_check_and_the_turn_log(tool
 
     calls = [entry for entry in tool_entries(turn_log(gateway, tool)) if command_of(entry) == COMMAND]
     assert len(calls) == 1, json.dumps(calls, indent=2)
-    assert shell_of(calls[0]) == expected, json.dumps(calls[0], indent=2)
+    # The policy check carries the shell; the turn log's copy was never read, so it is not sent.
+    assert shell_of(calls[0]) == (None, None), json.dumps(calls[0], indent=2)
     checks = [r['body'] for r in gateway.requests if 'pretool' in r['path'] and isinstance(r['body'], dict)
               and (r['body'].get('pre_tool_use_data') or {}).get('command') == COMMAND]
     assert checks, 'no policy check for the command: %s' % sorted({r['path'] for r in gateway.requests})
@@ -739,8 +727,9 @@ def test_augment_names_the_shell_its_settings_pick(sandbox, gateway):
     (sandbox['home'] / '.augment' / 'settings.json').write_text(json.dumps({'shellPath': '/usr/local/bin/fish'}))
     run_augment(sandbox, shell_env(sandbox, gateway))
 
-    calls = [entry for entry in tool_entries(turn_log(gateway, 'augment')) if command_of(entry) == COMMAND]
-    assert [shell_of(c) for c in calls] == [('fish', 'agent_rule')], json.dumps(calls, indent=2)
+    checks = [r['body']['pre_tool_use_data'] for r in gateway.requests if 'pretool' in r['path'] and isinstance(r['body'], dict)
+              and (r['body'].get('pre_tool_use_data') or {}).get('command') == COMMAND]
+    assert checks and all(shell_of(c) == ('fish', 'agent_rule') for c in checks), json.dumps(checks, indent=2)
 
 
 def test_cursor_names_no_shell_when_shell_is_one_the_hook_does_not_know(sandbox, gateway):
@@ -754,8 +743,8 @@ def test_cursor_names_no_shell_when_shell_is_one_the_hook_does_not_know(sandbox,
     assert checks and all(shell_of(c) == (None, None) for c in checks), json.dumps(checks, indent=2)
 
 
-def test_codex_names_the_shell_the_model_picked_for_a_call(sandbox, gateway):
+def test_codex_logs_a_call_whose_shell_the_model_picked_without_a_shell(sandbox, gateway):
     run_codex(sandbox, shell_env(sandbox, gateway), extra_arguments={'shell': '/bin/bash'})
 
     calls = [entry for entry in tool_entries(turn_log(gateway, 'codex')) if command_of(entry) == COMMAND]
-    assert [shell_of(c) for c in calls] == [('bash', 'tool')], json.dumps(calls, indent=2)
+    assert [shell_of(c) for c in calls] == [(None, None)], json.dumps(calls, indent=2)

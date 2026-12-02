@@ -4232,11 +4232,10 @@ def device_os():
 
 
 # KEEP IN SYNC: transfer resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
-# --- Transfer resolution: where each shell transfer went, as host, address kind and route only, fail-open ---
+# --- Transfer resolution: where each shell transfer went, as host and address kind only, fail-open ---
 
 # Only these commands are ever run; everything else is refused. DNS is a resolver call, not a command.
-_TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('route', '-n', 'get'), ('ip', '-o', 'route', 'get'),
-                          ('powershell', '-NoProfile', '-NonInteractive', '-Command'), ('scutil', '--dns'))
+_TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('scutil', '--dns'))
 _TRANSFER_RUN_TIMEOUT = 5
 _TRANSFER_DNS_TIMEOUT = 1.5
 # Wall-clock budget for all lookups in one turn, so a slow lookup never delays the agent.
@@ -4486,32 +4485,6 @@ _TRANSFER_ADDRESS_KINDS = (
     ('link_local', ('169.254.0.0/16', 'fe80::/10')),
     ('cgnat', ('100.64.0.0/10',)),
 )
-# Interfaces, for macOS's route and Linux's ip: a tunnel is a VPN, a bridge to a VM or container stays on this machine,
-# and a point-to-point link may be either a VPN or the internet uplink, so it gets no route. macOS's bridge0 is a
-# Thunderbolt link to another computer; its VM bridges start at bridge100.
-_TRANSFER_TUNNEL = re.compile(r'(utun|ipsec|tun|wg|wireguard|tailscale|zt|cscotun|gpd|vti|nordlynx)')
-_TRANSFER_VM_BRIDGE = re.compile(r'(bridge1\d\d|vmenet|vmnet|vboxnet|docker|br-|veth|virbr|lxcbr|lxdbr|cni|podman|incusbr)')
-_TRANSFER_POINT_TO_POINT = re.compile(r'(ppp|tap)')
-# The same for a Windows adapter's alias and description. A guest VM's own network card is a Hyper-V adapter too, so
-# only adapters that stay on this machine count as one.
-_TRANSFER_WINDOWS_TUNNEL = re.compile(
-    r'vpn|wintun|wireguard|tailscale|zerotier|anyconnect|globalprotect|pangp|fortinet|forticlient|juniper|'
-    r'pulse secure|ivanti|zscaler|netskope|openvpn|tap-windows|wan miniport \((ikev2|l2tp|sstp|pptp)\)|'
-    r'cloudflare warp|nordlynx|check point|sonicwall', re.IGNORECASE)
-_TRANSFER_WINDOWS_VM = re.compile(r'vethernet \((wsl|default switch|nat|internal)|host-only|vmnet|docker', re.IGNORECASE)
-_TRANSFER_WINDOWS_POINT_TO_POINT = re.compile(r'wan miniport|teredo|isatap|ip-https', re.IGNORECASE)
-_TRANSFER_WINDOWS_POWERSHELL = ('System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-# The route to one address, its next hop, interface alias and description, and the source address, tab-separated.
-_TRANSFER_WINDOWS_ROUTE = (
-    "$s = @(Find-NetRoute -RemoteIPAddress '{}' -ErrorAction Stop); $r = $s[-1]; "
-    '$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -IncludeHidden -ErrorAction SilentlyContinue; '
-    '($r.NextHop, $r.InterfaceAlias, $a.InterfaceDescription, $s[0].IPAddress) -join [char]9')
-# Set where the agent runs on a server, in a container, WSL, a cloud workspace or CI: a route there describes that
-# machine's network, not the person's.
-_TRANSFER_REMOTE_ENV = ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY', 'CODESPACES', 'GITPOD_WORKSPACE_ID', 'CODER',
-                        'CLOUD_SHELL', 'REMOTE_CONTAINERS', 'KUBERNETES_SERVICE_HOST', 'CI', 'CLAUDE_CODE_REMOTE',
-                        'WSL_DISTRO_NAME')
-_TRANSFER_CONTAINER_FILES = ('/.dockerenv', '/run/.containerenv')
 
 
 def _transfer_deadline(state: Dict) -> float:
@@ -4548,9 +4521,7 @@ def _transfer_run(argv: List[str], cwd: Optional[str], state: Dict, keep: float 
             if options is None:
                 return None
             argv = argv[:2] + options + argv[end:]
-        # Windows would run a powershell.exe planted in a PATH folder ahead of System32's.
-        program = os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', *_TRANSFER_WINDOWS_POWERSHELL) \
-            if argv[0] == 'powershell' and os.name == 'nt' else _transfer_executable(argv[0])
+        program = _transfer_executable(argv[0])
         if program is None:
             return None
         result = subprocess.run([program] + argv[1:], cwd=folder, capture_output=True,
@@ -8025,79 +7996,10 @@ def _transfer_platform() -> str:
     return 'windows' if os.name == 'nt' else 'darwin' if sys.platform == 'darwin' else 'linux'
 
 
-def _transfer_route_argv(address, platform: str) -> List[str]:
-    if platform == 'windows':
-        return ['powershell', '-NoProfile', '-NonInteractive', '-Command', _TRANSFER_WINDOWS_ROUTE.format(address)]
-    if platform == 'darwin':
-        return ['route', '-n', 'get'] + (['-inet6'] if address.version == 6 else []) + [str(address)]
-    return ['ip', '-o', 'route', 'get', str(address)]
-
-
-def _transfer_route_kind(out: str, address, platform: str) -> str:
-    """vpn through a tunnel, local on this machine's own network, routed through a gateway, or machine for this
-    machine itself or a VM or container on it, read from the route lookup's output; empty when it can't be read."""
-    import ipaddress
-    if platform == 'windows':
-        parts = out.strip().split('\t')
-        if len(parts) != 4 or not parts[0]:
-            return ''
-        hop, names, source = parts[0], parts[1] + ' ' + parts[2], parts[3]
-        try:
-            if ipaddress.ip_address(source.split('%')[0]) == address:
-                return 'machine'
-        except ValueError:
-            pass
-        if _TRANSFER_WINDOWS_VM.search(names):
-            return 'machine'
-        if _TRANSFER_WINDOWS_TUNNEL.search(names):
-            return 'vpn'
-        if _TRANSFER_WINDOWS_POINT_TO_POINT.search(names):
-            return ''
-        return 'local' if hop in ('0.0.0.0', '::') else 'routed'
-    if platform == 'darwin':
-        fields = {key.strip(): value.strip() for key, _, value in (line.partition(':') for line in out.splitlines())}
-        interface, flags = fields.get('interface', ''), fields.get('flags', '').strip('<>').split(',')
-        own, gateway = 'LOCAL' in flags, 'GATEWAY' in flags
-    else:
-        words = out.split()
-        if not words or words[0] in ('unreachable', 'blackhole', 'prohibit', 'throw'):
-            return ''
-        interface = words[words.index('dev') + 1] if 'dev' in words[:-1] else ''
-        own, gateway = words[0] == 'local', 'via' in words
-    if not interface:
-        return ''
-    if own or _TRANSFER_VM_BRIDGE.match(interface):
-        return 'machine'
-    if _TRANSFER_TUNNEL.match(interface):
-        return 'vpn'
-    if _TRANSFER_POINT_TO_POINT.match(interface):
-        return ''
-    return 'routed' if gateway else 'local'
-
-
-def _transfer_route(addresses: list, state: Dict) -> str:
-    """How this machine reaches the first of a private host's addresses, looked up once per turn; empty when unknown
-    or when the agent runs on a server, in a container or in CI."""
-    import ipaddress
-    if not addresses or any(os.environ.get(name) for name in _TRANSFER_REMOTE_ENV) or \
-            any(os.path.exists(path) for path in _TRANSFER_CONTAINER_FILES):
-        return ''
-    # Without its IPv6 scope, which may hold any text and would otherwise reach PowerShell's script.
-    address = ipaddress.ip_address(str(getattr(addresses[0], 'ipv4_mapped', None) or addresses[0]).split('%')[0])
-    key = ('route', str(address))
-    if key not in state:
-        platform = _transfer_platform()
-        # Route lookups use at most half the turn's budget, leaving the rest to the hosts' own lookups.
-        out = _transfer_run(_transfer_route_argv(address, platform), None, state,
-                            state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
-        state[key] = _transfer_route_kind(out, address, platform) if out else ''
-    return state[key]
-
-
 def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool = True) -> Optional[Dict]:
-    """One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial),
-    its address kind and, for a private one, how this machine routes to it. Without lookup only a literal dialled
-    address is classified and none is routed; an ssh, proxy or jump host's target never is."""
+    """One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial)
+    and its address kind. Without lookup only a literal dialled address is classified; an ssh, proxy or jump host's
+    target never is."""
     direction, destination, ssh_options = raw[:3]
     dial = raw[3] if len(raw) > 3 else None
     lookup = lookup and not (len(raw) > 4 and raw[4])
@@ -8127,8 +8029,7 @@ def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool
     # A name without a dot is recorded by the full name the resolver completed it with, unless it is this machine.
     if lookup and found and not (dial and dial[1]) and address != 'loopback':
         resolved = _transfer_completed(resolved, found, state)
-    endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address,
-                'route': _transfer_route(found, state) if lookup and address in ('private', 'cgnat') else ''}
+    endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address}
     return {k: v for k, v in endpoint.items() if v}
 
 
@@ -9928,24 +9829,25 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                     command = ' '.join(str(c) for c in command)
                 tool_input = {'command': command}
                 # Attribute the call to the repo it ran in: explicit workdir
-                # first, then absolute paths in the command, then the tracked
-                # shell dir.
+                # first, then absolute paths in the command, then the folder it ran in.
                 candidates = []
                 workdir = args.get('workdir')
                 if isinstance(workdir, str) and workdir:
                     candidates.append(workdir)
+                # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
+                start = os.path.join(session_cwd or '', workdir) if isinstance(workdir, str) and workdir else session_cwd
+                start = start if start and os.path.isabs(start) else None
                 if isinstance(command, str):
                     candidates.extend(
                         p for p in _ABS_PATH_RE.findall(command) if not _is_system_checkout_path(p)
                     )
-                    candidates.extend(_git_path_opt_targets(command, shell_dir))
+                    candidates.extend(_git_path_opt_targets(command, start))
                     shell_dir = _next_shell_dir(command, shell_dir)
-                if not candidates and shell_dir:
-                    candidates.append(shell_dir)
+                # Where this command ran, after its own cd: tried last, so a named path in no repository does not hide it.
+                ran_in = _next_shell_dir(command, start) if isinstance(command, str) else start
+                if ran_in:
+                    candidates.append(ran_in)
                 project, branch = _repo_for_paths(candidates, root_projects)
-                # Each exec_command starts a new shell in its workdir or the session folder, so no cd carries over.
-                start = os.path.join(session_cwd or '', workdir) if isinstance(workdir, str) and workdir else session_cwd
-                start = start if start and os.path.isabs(start) else None
                 # A call with no output, or one blocked or rejected before it ran, is not looked up.
                 ran = call_id in function_outputs and not str(output).startswith(_CODEX_NOT_RUN_OUTPUTS)
                 transfer = _transfer(command, start, transfer_state) if ran else None
@@ -9990,12 +9892,7 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
             if transfer:
                 tool_use['transfer'] = transfer
             _with_accounts(tool_use, accounts, transfer_state)
-            if name == 'exec_command':
-                # A shell the model picked for this call is named in its arguments; otherwise Codex's own rule.
-                picked = _shell_name(args.get('shell')) if isinstance(args, dict) else None
-                tool_use.update({'shell': picked, 'shell_source': 'tool'} if picked else
-                                detect_shell('codex', tool_name, session_cwd))
-            elif call_id in function_outputs:
+            if name != 'exec_command' and call_id in function_outputs:
                 _account_tool_writes(tool_name, tool_input, transfer_state)
             tool_uses.append(tool_use)
         for _before, patch in patches:
@@ -10733,7 +10630,8 @@ def _dispatch_discovery() -> None:
             popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                             "stdin": subprocess.DEVNULL, "close_fds": True,
                             "env": {**os.environ, "UNBOUND_API_KEY": api_key,
-                                    "UNBOUND_DOMAIN": backend_url}}
+                                    "UNBOUND_DOMAIN": backend_url,
+                                    "UNBOUND_SCAN_SOURCE": "session_start"}}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             else:

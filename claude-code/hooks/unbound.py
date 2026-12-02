@@ -1667,6 +1667,18 @@ def _claude_ai_connectors_cache_path(session_id) -> Optional[Path]:
     return CLAUDE_AI_CONNECTORS_CACHE_DIR / f'{session_id}.json'
 
 
+def _store_claude_ai_connectors(session_id: str, cache_path: Path, connector_urls: Dict) -> None:
+    """Writes this session's connector map (empty when none) and prunes week-old maps."""
+    CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CLAUDE_AI_CONNECTORS_CACHE_DIR / ('.%s.%d.tmp' % (session_id, os.getpid()))
+    tmp.write_text(json.dumps(connector_urls), encoding='utf-8')
+    os.chmod(tmp, 0o600)
+    os.replace(str(tmp), str(cache_path))
+    for old in CLAUDE_AI_CONNECTORS_CACHE_DIR.glob('*.json'):
+        if time.time() - old.stat().st_mtime > CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS:
+            old.unlink(missing_ok=True)
+
+
 def _refresh_claude_ai_connectors(session_id: str) -> None:
     claude = shutil.which('claude') or shutil.which(str(Path.home() / '.local' / 'bin' / 'claude'))
     cache_path = _claude_ai_connectors_cache_path(session_id)
@@ -1679,6 +1691,10 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
         # Resolved here: the refresh runs elsewhere, where a relative CLAUDE_CONFIG_DIR points to another dir.
         env['CLAUDE_CONFIG_DIR'] = str(_CONFIG_DIR)
     proc = timer = None
+    # Set before the kill, so a dead pipe after it reads as "no connector appeared", not a failure.
+    timed_out = threading.Event()
+    started = time.monotonic()
+    init_answered = False
     try:
         proc = subprocess.Popen(
             [claude, '--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -1687,7 +1703,11 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             text=True, encoding='utf-8', cwd=work, env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
-        timer = threading.Timer(CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS, proc.kill)
+        def stop():
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS, stop)
         timer.start()
 
         def send(request_id, subtype):
@@ -1702,6 +1722,7 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             if message.get('type') != 'control_response' or response.get('subtype') != 'success':
                 continue
             if response.get('request_id') == 'init':
+                init_answered = True
                 send('status', 'mcp_status')
                 continue
             connector_urls = {
@@ -1710,29 +1731,36 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
                 if server.get('scope') == 'claudeai' and (server.get('config') or {}).get('type') == 'claudeai-proxy'
             }
             if connector_urls:
-                CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                tmp = CLAUDE_AI_CONNECTORS_CACHE_DIR / ('.%s.%d.tmp' % (session_id, os.getpid()))
-                tmp.write_text(json.dumps(connector_urls), encoding='utf-8')
-                os.chmod(tmp, 0o600)
-                os.replace(str(tmp), str(cache_path))
-                for old in CLAUDE_AI_CONNECTORS_CACHE_DIR.glob('*.json'):
-                    if time.time() - old.stat().st_mtime > CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS:
-                        old.unlink(missing_ok=True)
+                _store_claude_ai_connectors(session_id, cache_path, connector_urls)
                 break
             # The claude.ai list loads after startup and no event marks it.
             time.sleep(0.5)
+            if timed_out.is_set() or proc.poll() is not None:
+                break
             send('status', 'mcp_status')
+        if timed_out.is_set():
+            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered)
+            return
         # A clean exit lets Claude Code remove its own session registry entry, locks and plugin markers.
         proc.stdin.close()
         proc.wait(timeout=10)
     except Exception as exc:
-        log_error(f"claude.ai connector refresh failed: {exc}", 'mcp_connector')
+        # After the timeout's kill, a dead pipe or cut-off line is the expected end: no connector appeared.
+        if timed_out.is_set():
+            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered)
+        else:
+            log_error(f"claude.ai connector refresh failed: {exc}", 'mcp_connector')
     finally:
         if timer is not None:
             timer.cancel()
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         shutil.rmtree(work, ignore_errors=True)
         cache_key = re.sub(r'[^a-zA-Z0-9]', '-', work)
         for cache_root in (Path.home() / 'Library' / 'Caches' / 'claude-cli-nodejs',
@@ -1741,12 +1769,39 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             shutil.rmtree(cache_root / cache_key, ignore_errors=True)
 
 
+def _record_claude_ai_connectors_timeout(session_id: str, cache_path: Path, started: float,
+                                         init_answered: bool) -> None:
+    """Stores an empty map and logs whether claude was slow to start or started and listed no connector."""
+    try:
+        _store_claude_ai_connectors(session_id, cache_path, {})
+    except Exception as exc:
+        log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
+    why = 'startup answered, no connector listed' if init_answered else 'claude did not answer startup'
+    log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why}",
+              'mcp_connector')
+
+
+def _claude_ai_connector_ever_connected() -> bool:
+    """False only when ~/.claude.json shows no claude.ai connector ever connected; unreadable reads as True."""
+    try:
+        config = json.loads(CLAUDE_MCP_CONFIG_PATH.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(config, dict) or bool(config.get('claudeAiMcpEverConnected'))
+
+
 def _dispatch_claude_ai_connectors_refresh(session_id: str) -> None:
     try:
         # A resumed session keeps its id: its old map must not be read while the new refresh runs.
         cache_path = _claude_ai_connectors_cache_path(session_id)
         if cache_path:
             cache_path.unlink(missing_ok=True)
+        if not _claude_ai_connector_ever_connected():
+            if cache_path:
+                _store_claude_ai_connectors(session_id, cache_path, {})
+            return
         if RUNNING_FROZEN:
             cmd = [sys.executable, 'refresh-claude-ai-connectors', 'claude-code', session_id]
         else:
@@ -4900,6 +4955,9 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
     """Per-call (project, branch, shell_dir) for a tool call, cached per repo root; (None, None, shell_dir) when nothing resolves."""
     try:
         candidates, shell_dir = _tool_use_path_candidates(tool_name, tool_input, shell_dir)
+        if shell_dir and tool_name in SHELL_TOOL_NAMES:
+            # Tried last, so a named path that is in no repository does not hide the folder the command ran in.
+            candidates = [*candidates, shell_dir]
         for candidate in candidates:
             root = _find_git_root(candidate)
             if not root:
@@ -5653,11 +5711,10 @@ def device_os():
 
 
 # KEEP IN SYNC: transfer resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
-# --- Transfer resolution: where each shell transfer went, as host, address kind and route only, fail-open ---
+# --- Transfer resolution: where each shell transfer went, as host and address kind only, fail-open ---
 
 # Only these commands are ever run; everything else is refused. DNS is a resolver call, not a command.
-_TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('route', '-n', 'get'), ('ip', '-o', 'route', 'get'),
-                          ('powershell', '-NoProfile', '-NonInteractive', '-Command'), ('scutil', '--dns'))
+_TRANSFER_ALLOWED_RUNS = (('ssh', '-G'), ('scutil', '--dns'))
 _TRANSFER_RUN_TIMEOUT = 5
 _TRANSFER_DNS_TIMEOUT = 1.5
 # Wall-clock budget for all lookups in one turn, so a slow lookup never delays the agent.
@@ -5907,32 +5964,6 @@ _TRANSFER_ADDRESS_KINDS = (
     ('link_local', ('169.254.0.0/16', 'fe80::/10')),
     ('cgnat', ('100.64.0.0/10',)),
 )
-# Interfaces, for macOS's route and Linux's ip: a tunnel is a VPN, a bridge to a VM or container stays on this machine,
-# and a point-to-point link may be either a VPN or the internet uplink, so it gets no route. macOS's bridge0 is a
-# Thunderbolt link to another computer; its VM bridges start at bridge100.
-_TRANSFER_TUNNEL = re.compile(r'(utun|ipsec|tun|wg|wireguard|tailscale|zt|cscotun|gpd|vti|nordlynx)')
-_TRANSFER_VM_BRIDGE = re.compile(r'(bridge1\d\d|vmenet|vmnet|vboxnet|docker|br-|veth|virbr|lxcbr|lxdbr|cni|podman|incusbr)')
-_TRANSFER_POINT_TO_POINT = re.compile(r'(ppp|tap)')
-# The same for a Windows adapter's alias and description. A guest VM's own network card is a Hyper-V adapter too, so
-# only adapters that stay on this machine count as one.
-_TRANSFER_WINDOWS_TUNNEL = re.compile(
-    r'vpn|wintun|wireguard|tailscale|zerotier|anyconnect|globalprotect|pangp|fortinet|forticlient|juniper|'
-    r'pulse secure|ivanti|zscaler|netskope|openvpn|tap-windows|wan miniport \((ikev2|l2tp|sstp|pptp)\)|'
-    r'cloudflare warp|nordlynx|check point|sonicwall', re.IGNORECASE)
-_TRANSFER_WINDOWS_VM = re.compile(r'vethernet \((wsl|default switch|nat|internal)|host-only|vmnet|docker', re.IGNORECASE)
-_TRANSFER_WINDOWS_POINT_TO_POINT = re.compile(r'wan miniport|teredo|isatap|ip-https', re.IGNORECASE)
-_TRANSFER_WINDOWS_POWERSHELL = ('System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-# The route to one address, its next hop, interface alias and description, and the source address, tab-separated.
-_TRANSFER_WINDOWS_ROUTE = (
-    "$s = @(Find-NetRoute -RemoteIPAddress '{}' -ErrorAction Stop); $r = $s[-1]; "
-    '$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -IncludeHidden -ErrorAction SilentlyContinue; '
-    '($r.NextHop, $r.InterfaceAlias, $a.InterfaceDescription, $s[0].IPAddress) -join [char]9')
-# Set where the agent runs on a server, in a container, WSL, a cloud workspace or CI: a route there describes that
-# machine's network, not the person's.
-_TRANSFER_REMOTE_ENV = ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY', 'CODESPACES', 'GITPOD_WORKSPACE_ID', 'CODER',
-                        'CLOUD_SHELL', 'REMOTE_CONTAINERS', 'KUBERNETES_SERVICE_HOST', 'CI', 'CLAUDE_CODE_REMOTE',
-                        'WSL_DISTRO_NAME')
-_TRANSFER_CONTAINER_FILES = ('/.dockerenv', '/run/.containerenv')
 
 
 def _transfer_deadline(state: Dict) -> float:
@@ -5969,9 +6000,7 @@ def _transfer_run(argv: List[str], cwd: Optional[str], state: Dict, keep: float 
             if options is None:
                 return None
             argv = argv[:2] + options + argv[end:]
-        # Windows would run a powershell.exe planted in a PATH folder ahead of System32's.
-        program = os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', *_TRANSFER_WINDOWS_POWERSHELL) \
-            if argv[0] == 'powershell' and os.name == 'nt' else _transfer_executable(argv[0])
+        program = _transfer_executable(argv[0])
         if program is None:
             return None
         result = subprocess.run([program] + argv[1:], cwd=folder, capture_output=True,
@@ -9446,79 +9475,10 @@ def _transfer_platform() -> str:
     return 'windows' if os.name == 'nt' else 'darwin' if sys.platform == 'darwin' else 'linux'
 
 
-def _transfer_route_argv(address, platform: str) -> List[str]:
-    if platform == 'windows':
-        return ['powershell', '-NoProfile', '-NonInteractive', '-Command', _TRANSFER_WINDOWS_ROUTE.format(address)]
-    if platform == 'darwin':
-        return ['route', '-n', 'get'] + (['-inet6'] if address.version == 6 else []) + [str(address)]
-    return ['ip', '-o', 'route', 'get', str(address)]
-
-
-def _transfer_route_kind(out: str, address, platform: str) -> str:
-    """vpn through a tunnel, local on this machine's own network, routed through a gateway, or machine for this
-    machine itself or a VM or container on it, read from the route lookup's output; empty when it can't be read."""
-    import ipaddress
-    if platform == 'windows':
-        parts = out.strip().split('\t')
-        if len(parts) != 4 or not parts[0]:
-            return ''
-        hop, names, source = parts[0], parts[1] + ' ' + parts[2], parts[3]
-        try:
-            if ipaddress.ip_address(source.split('%')[0]) == address:
-                return 'machine'
-        except ValueError:
-            pass
-        if _TRANSFER_WINDOWS_VM.search(names):
-            return 'machine'
-        if _TRANSFER_WINDOWS_TUNNEL.search(names):
-            return 'vpn'
-        if _TRANSFER_WINDOWS_POINT_TO_POINT.search(names):
-            return ''
-        return 'local' if hop in ('0.0.0.0', '::') else 'routed'
-    if platform == 'darwin':
-        fields = {key.strip(): value.strip() for key, _, value in (line.partition(':') for line in out.splitlines())}
-        interface, flags = fields.get('interface', ''), fields.get('flags', '').strip('<>').split(',')
-        own, gateway = 'LOCAL' in flags, 'GATEWAY' in flags
-    else:
-        words = out.split()
-        if not words or words[0] in ('unreachable', 'blackhole', 'prohibit', 'throw'):
-            return ''
-        interface = words[words.index('dev') + 1] if 'dev' in words[:-1] else ''
-        own, gateway = words[0] == 'local', 'via' in words
-    if not interface:
-        return ''
-    if own or _TRANSFER_VM_BRIDGE.match(interface):
-        return 'machine'
-    if _TRANSFER_TUNNEL.match(interface):
-        return 'vpn'
-    if _TRANSFER_POINT_TO_POINT.match(interface):
-        return ''
-    return 'routed' if gateway else 'local'
-
-
-def _transfer_route(addresses: list, state: Dict) -> str:
-    """How this machine reaches the first of a private host's addresses, looked up once per turn; empty when unknown
-    or when the agent runs on a server, in a container or in CI."""
-    import ipaddress
-    if not addresses or any(os.environ.get(name) for name in _TRANSFER_REMOTE_ENV) or \
-            any(os.path.exists(path) for path in _TRANSFER_CONTAINER_FILES):
-        return ''
-    # Without its IPv6 scope, which may hold any text and would otherwise reach PowerShell's script.
-    address = ipaddress.ip_address(str(getattr(addresses[0], 'ipv4_mapped', None) or addresses[0]).split('%')[0])
-    key = ('route', str(address))
-    if key not in state:
-        platform = _transfer_platform()
-        # Route lookups use at most half the turn's budget, leaving the rest to the hosts' own lookups.
-        out = _transfer_run(_transfer_route_argv(address, platform), None, state,
-                            state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
-        state[key] = _transfer_route_kind(out, address, platform) if out else ''
-    return state[key]
-
-
 def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool = True) -> Optional[Dict]:
-    """One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial),
-    its address kind and, for a private one, how this machine routes to it. Without lookup only a literal dialled
-    address is classified and none is routed; an ssh, proxy or jump host's target never is."""
+    """One place a transfer reached: host as written without login, the host it connects to (ssh -G or curl's dial)
+    and its address kind. Without lookup only a literal dialled address is classified; an ssh, proxy or jump host's
+    target never is."""
     direction, destination, ssh_options = raw[:3]
     dial = raw[3] if len(raw) > 3 else None
     lookup = lookup and not (len(raw) > 4 and raw[4])
@@ -9548,8 +9508,7 @@ def _transfer_endpoint(raw: tuple, cwd: Optional[str], state: Dict, lookup: bool
     # A name without a dot is recorded by the full name the resolver completed it with, unless it is this machine.
     if lookup and found and not (dial and dial[1]) and address != 'loopback':
         resolved = _transfer_completed(resolved, found, state)
-    endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address,
-                'route': _transfer_route(found, state) if lookup and address in ('private', 'cgnat') else ''}
+    endpoint = {'direction': direction, 'host': host, 'resolved_host': resolved, 'address': address}
     return {k: v for k, v in endpoint.items() if v}
 
 
@@ -11341,7 +11300,6 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                 'git_branch': tool_branch
             }, log_entry.get('timestamp'))
             if tool_name in SHELL_TOOL_NAMES and isinstance(tool_input, dict):
-                tool_use_entry.update(detect_shell('claude-code', tool_name, event.get('cwd')))
                 transfer = _transfer(command, transfer_dir, transfer_state)
                 # Resolved from where the command STARTED, like the transfer above: _accounts replays the
                 # call's own cd, so the folder it ended in would move it a second time.
@@ -12937,7 +12895,8 @@ def _dispatch_discovery() -> None:
             popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                             "stdin": subprocess.DEVNULL, "close_fds": True,
                             "env": {**os.environ, "UNBOUND_API_KEY": api_key,
-                                    "UNBOUND_DOMAIN": backend_url}}
+                                    "UNBOUND_DOMAIN": backend_url,
+                                    "UNBOUND_SCAN_SOURCE": "session_start"}}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             else:
