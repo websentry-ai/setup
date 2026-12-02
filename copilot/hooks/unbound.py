@@ -11062,18 +11062,33 @@ _ACCOUNT_COMPOUND_WORDS = frozenset({
     '{', '}', '!', 'time', 'coproc'})
 
 
+def _account_command_word(argv) -> str:
+    """The program a simple command runs: its first word after `NAME=value` assignments and common wrappers."""
+    words = [str(word) for word in (argv or [])]
+    while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
+                     or words[0] in _ACCOUNT_COMPOUND_WORDS):
+        words = words[1:]
+    return words[0].rsplit('/', 1)[-1].lower() if words else ''
+
+
 def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     """The items of a command that exited 0, with the && links of its last list read as `;`: that list only exits 0
-    when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had."""
+    when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had, and the
+    whole line does when something in it could end the shell with 0 before the last step."""
     items = list(items or [])
-    # A backgrounded last list exits 0 by starting, which says nothing about what ran.
-    if not items or items[-1][0] != 'cmd' or items[-1][3] == '&':
+    # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function or an EXIT trap may
+    # end the shell with 0 part-way.
+    if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
+            item[0] == 'func' or (item[0] == 'cmd' and _account_command_word(item[1]) == 'trap') for item in items):
         return items
-    i = len(items) - 1
+    links, i = [], len(items) - 1
     while i >= 0:
         kind, argv, before = items[i][0], items[i][1], items[i][2]
         if kind != 'cmd' or not argv or argv[0] in _ACCOUNT_COMPOUND_WORDS:
             break
+        # A step that can end the shell with 0 leaves the steps after it unproven.
+        if i < len(items) - 1 and _account_command_word(argv) in _ACCOUNT_SHELL_ENDERS:
+            return items
         # The command's own `$(…)` words sit just before it, each opened with the command's operator.
         j, openers = i - 1, []
         while j >= 0 and items[j][0] == ')':
@@ -11088,42 +11103,20 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
             openers.append(k)
             j = k - 1
         if before == '&&':
-            for at in [i] + openers:
-                if items[at][2] == '&&':
-                    items[at] = items[at][:2] + (';',) + items[at][3:]
+            links += [at for at in [i] + openers if items[at][2] == '&&']
         elif before != '|':
             break
         i = j
+    for at in links:
+        items[at] = items[at][:2] + (';',) + items[at][3:]
     return items
 
 
-def _account_folder_kept(command: Optional[str]) -> bool:
-    """Whether a command that failed part-way still left the shell in its folder: true only when nothing in it can
-    change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
-    try:
-        items = _TransferLexer(command).read() if isinstance(command, str) else None
-        # PowerShell's `cd..` and `cd\` are functions, and `\` escapes in the shell reading, so they are matched as text.
-        if items is None or _ACCOUNT_POWERSHELL_UP.search(command):
-            return False
-        for kind, argv, *_rest in items:
-            if kind == 'func':
-                return False
-            words = [str(word) for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
-            # The command word comes after any `NAME=value` assignments and zsh's precommand modifiers.
-            while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in ('nocorrect', 'noglob')):
-                words = words[1:]
-            if kind == 'cmd' and words and words[0].lower() in _ACCOUNT_FOLDER_MOVERS:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-_ACCOUNT_FOLDER_MOVERS = frozenset({
-    'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
-    'push-location', 'pop-location', 'cd..', 'cd\\'})
-_ACCOUNT_POWERSHELL_UP = re.compile(r'(?<![\w.-])cd(?:\.\.|\\)', re.IGNORECASE)
 _ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
+_ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
+# The steps that may end the shell, or run code that does, with status 0.
+_ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
+                                   'invoke-expression'})
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
@@ -11454,7 +11447,6 @@ def _copilot_exited_zero(result_content) -> bool:
     return str(result_content or '').rstrip().endswith('<exited with exit code 0>')
 
 
-
 def map_copilot_tool(name, args, result_content, shell_state=None, root_projects=None,
                      mcp_servers=None, mcp_server_name=None, mcp_tool_name=None, cwd=None, ran=True, failed=False):
     """Map a Copilot tool call to a cursor-style tool_use entry.
@@ -11508,9 +11500,8 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
         if ran:  # a call that never ran is not looked up, and moved no folder
             transfer = _transfer(script, start_dir,
                                  shell_state.setdefault('transfers', {'budget': 3.0} if RUNNING_CLOUD else {}))
-            # How far a failed command got, and so its folder, is not known unless nothing in it could move it.
-            shell_state['transfer_dir'] = (start_dir if _account_folder_kept(script) else None) if failed else \
-                _transfer_next_cwd(script, start_dir)
+            # How far a failed command got, and so its folder, is not known.
+            shell_state['transfer_dir'] = None if failed else _transfer_next_cwd(script, start_dir)
             accounts = _accounts(script, start_dir, shell_state.setdefault(
                 'transfers', {'budget': 3.0} if RUNNING_CLOUD else {}),
                 succeeded=not failed and _copilot_exited_zero(result_content))
@@ -12211,8 +12202,7 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
                     shell_state.setdefault('transfer_dir', shell_state.get('dir'))
                     shell_state['dir'] = _next_shell_dir(script, shell_state.get('dir'))
                     if ran:
-                        kept = shell_state['transfer_dir'] if _account_folder_kept(script) else None
-                        shell_state['transfer_dir'] = kept if failed else \
+                        shell_state['transfer_dir'] = None if failed else \
                             _transfer_next_cwd(script, shell_state['transfer_dir'])
             continue
         mapped = map_copilot_tool(call['name'], call['arguments'], call['result'],

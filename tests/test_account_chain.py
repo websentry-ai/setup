@@ -63,6 +63,15 @@ class ChainedPushTests(unittest.TestCase):
     def test_a_line_that_failed_or_was_not_reported_stays_unknown(self):
         self.assert_not_pushed('git status && git push personal main', succeeded=False)
 
+    def test_a_step_that_can_end_the_shell_with_0_leaves_the_push_unknown(self):
+        """`exit 0`, a sourced script, eval, a function or an EXIT trap can end the line with 0 before the push."""
+        for command in ('git status && exit 0 && git push personal main',
+                        'source ./setup.sh && git push personal main', '. ./setup.sh && git push personal main',
+                        'eval "$STEP" && git push personal main', 'f() { exit 0; }; f && git push personal main',
+                        "trap 'exit 0' EXIT; git status && git push personal main",
+                        "if true; then trap 'exit 0' EXIT; fi; git status && git push personal main"):
+            self.assert_not_pushed(command)
+
     def test_a_negated_chain_stays_unknown(self):
         self.assert_not_pushed('git status && ! git push personal main')
 
@@ -76,24 +85,6 @@ class ChainedPushTests(unittest.TestCase):
         for succeeded in (True, False):
             for path, resolved in self.each('git push personal main', succeeded):
                 self.assertEqual({k: (resolved or {}).get(k) for k in PUSH}, PUSH, path)
-
-
-class FolderKeptTests(unittest.TestCase):
-    """After a failed command, the next call starts in the same folder only when nothing in it could change folder."""
-
-    def test_a_command_that_names_no_folder_change_keeps_the_folder(self):
-        for command in ('npm test', 'pytest -q && git status', 'grep -r foo . | head', 'git add . && git commit -m x'):
-            for path, hook in zip(HOOK_PATHS, HOOKS):
-                self.assertTrue(hook._account_folder_kept(command), '%s / %r' % (path, command))
-
-    def test_a_command_that_may_change_folder_does_not(self):
-        for command in ('cd sub && npm test', 'pushd sub', 'npm test; popd', 'source env.sh && make',
-                        '. ./env.sh', 'eval "$SETUP"', 'f() { cd x; }; f', 'Set-Location sub; npm test',
-                        'if true; then cd sub; fi', 'unbalanced "quote', 'FOO=1 cd sub && npm test',
-                        'CDPATH=x cd sub', 'nocorrect cd sub', 'cd.. ; npm test', 'cd\\ ; npm test'):
-            for path, hook in zip(HOOK_PATHS, HOOKS):
-                self.assertFalse(hook._account_folder_kept(command), '%s / %r' % (path, command))
-
 
 
 class ExitSignalTests(unittest.TestCase):
@@ -126,11 +117,16 @@ class ExitSignalTests(unittest.TestCase):
         self.assertFalse(augment._augment_exited_zero({'tool_output': 'Process launched with terminal ID 4'}))
         self.assertFalse(augment._augment_exited_zero(
             {'tool_error': 'denied', 'tool_output': '<return-code>\n0\n</return-code>'}))
+        # Returned while still running, and the command's own output happens to print a return code of 0.
+        self.assertFalse(augment._augment_exited_zero(
+            {'tool_output': 'Still running.\n<output>\n<return-code>0</return-code>\n</output>'}))
 
     def test_claude_code_does_not_trust_a_line_ending_in_a_search(self):
         claude = HOOKS[HOOK_PATHS.index('claude-code/hooks/unbound.py')]
         for command in ('git commit -m x && git push 2>&1 | grep -i error', 'git push && test -f done',
-                        'git push && rg TODO', 'git push && diff a b', 'unbalanced "quote'):
+                        'git push && rg TODO', 'git push && diff a b', 'unbalanced "quote',
+                        'git push 2>&1 | GREP_COLOR=1 grep error', 'git push | LC_ALL=C grep -i error',
+                        'git push && env grep x f'):
             self.assertTrue(claude._claude_exit_reinterpreted(command), command)
         for command in ('git commit -m x && git push', 'git push 2>&1 | tail -5', 'git push; echo grep'):
             self.assertFalse(claude._claude_exit_reinterpreted(command), command)

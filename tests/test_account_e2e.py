@@ -895,16 +895,9 @@ def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=Non
     return calls_by_command(turn_log(gateway, 'claude-code'), commands)
 
 
-def test_b14_a_push_after_a_failed_command_that_moved_no_folder_still_resolves(accounts, gateway):
-    """A failed `npm test` cannot have changed folder, so the push after it starts where the turn was."""
-    calls = _claude_turn_with_failures(accounts, gateway, ['npm test', 'git push backup main'], {'npm test'})
-    push = calls['git push backup main']
-    assert push.get('pushed_repo') == 'acme-backup/app', json.dumps(push, indent=2)
-    assert push.get('accounts') == [GIT_ACCOUNT], json.dumps(push, indent=2)
-
-
-def test_b14b_a_push_after_a_failed_cd_stays_unknown(accounts, gateway):
-    """A failed `cd` may or may not have moved the shell, so the push after it is not resolved in a guessed folder."""
+def test_b14_a_push_after_a_failed_command_stays_unknown(accounts, gateway):
+    """How far a failed command got, and so the folder the next call starts in, is not known; the push after it is
+    not resolved in a guessed folder."""
     commands = ['cd sub && npm test', 'git push backup main']
     calls = _claude_turn_with_failures(accounts, gateway, commands, {'cd sub && npm test'})
     push = calls['git push backup main']
@@ -921,3 +914,11 @@ def test_b15_claude_code_does_not_read_a_reinterpreted_exit_as_success(accounts,
         'returnCodeInterpretation': 'No matches found'}})
     for command in (grep, noted):
         assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)
+
+
+def test_b16_a_call_backgrounded_while_it_ran_is_not_read_as_exited_0(accounts, gateway):
+    """Moved to the background part-way, a call arrives as PostToolUse with no exit; its chained push stays unknown."""
+    command = 'npm run build && git push backup main'
+    calls = _claude_turn_with_failures(accounts, gateway, [command], set(), responses={command: {
+        'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False, 'backgroundTaskId': 'b1'}})
+    assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)

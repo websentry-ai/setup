@@ -10899,18 +10899,33 @@ _ACCOUNT_COMPOUND_WORDS = frozenset({
     '{', '}', '!', 'time', 'coproc'})
 
 
+def _account_command_word(argv) -> str:
+    """The program a simple command runs: its first word after `NAME=value` assignments and common wrappers."""
+    words = [str(word) for word in (argv or [])]
+    while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
+                     or words[0] in _ACCOUNT_COMPOUND_WORDS):
+        words = words[1:]
+    return words[0].rsplit('/', 1)[-1].lower() if words else ''
+
+
 def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     """The items of a command that exited 0, with the && links of its last list read as `;`: that list only exits 0
-    when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had."""
+    when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had, and the
+    whole line does when something in it could end the shell with 0 before the last step."""
     items = list(items or [])
-    # A backgrounded last list exits 0 by starting, which says nothing about what ran.
-    if not items or items[-1][0] != 'cmd' or items[-1][3] == '&':
+    # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function or an EXIT trap may
+    # end the shell with 0 part-way.
+    if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
+            item[0] == 'func' or (item[0] == 'cmd' and _account_command_word(item[1]) == 'trap') for item in items):
         return items
-    i = len(items) - 1
+    links, i = [], len(items) - 1
     while i >= 0:
         kind, argv, before = items[i][0], items[i][1], items[i][2]
         if kind != 'cmd' or not argv or argv[0] in _ACCOUNT_COMPOUND_WORDS:
             break
+        # A step that can end the shell with 0 leaves the steps after it unproven.
+        if i < len(items) - 1 and _account_command_word(argv) in _ACCOUNT_SHELL_ENDERS:
+            return items
         # The command's own `$(…)` words sit just before it, each opened with the command's operator.
         j, openers = i - 1, []
         while j >= 0 and items[j][0] == ')':
@@ -10925,42 +10940,20 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
             openers.append(k)
             j = k - 1
         if before == '&&':
-            for at in [i] + openers:
-                if items[at][2] == '&&':
-                    items[at] = items[at][:2] + (';',) + items[at][3:]
+            links += [at for at in [i] + openers if items[at][2] == '&&']
         elif before != '|':
             break
         i = j
+    for at in links:
+        items[at] = items[at][:2] + (';',) + items[at][3:]
     return items
 
 
-def _account_folder_kept(command: Optional[str]) -> bool:
-    """Whether a command that failed part-way still left the shell in its folder: true only when nothing in it can
-    change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
-    try:
-        items = _TransferLexer(command).read() if isinstance(command, str) else None
-        # PowerShell's `cd..` and `cd\` are functions, and `\` escapes in the shell reading, so they are matched as text.
-        if items is None or _ACCOUNT_POWERSHELL_UP.search(command):
-            return False
-        for kind, argv, *_rest in items:
-            if kind == 'func':
-                return False
-            words = [str(word) for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
-            # The command word comes after any `NAME=value` assignments and zsh's precommand modifiers.
-            while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in ('nocorrect', 'noglob')):
-                words = words[1:]
-            if kind == 'cmd' and words and words[0].lower() in _ACCOUNT_FOLDER_MOVERS:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-_ACCOUNT_FOLDER_MOVERS = frozenset({
-    'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
-    'push-location', 'pop-location', 'cd..', 'cd\\'})
-_ACCOUNT_POWERSHELL_UP = re.compile(r'(?<![\w.-])cd(?:\.\.|\\)', re.IGNORECASE)
 _ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
+_ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
+# The steps that may end the shell, or run code that does, with status 0.
+_ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
+                                   'invoke-expression'})
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
@@ -11296,7 +11289,7 @@ def _claude_exit_reinterpreted(command: Optional[str]) -> bool:
     try:
         items = _TransferLexer(command).read() if isinstance(command, str) else None
         last = [item for item in items or [] if item[0] == 'cmd' and item[1]]
-        return not last or str(last[-1][1][0]).rsplit('/', 1)[-1].lower() in _CLAUDE_EXIT_ONE_IS_NORMAL
+        return not last or _account_command_word(last[-1][1]) in _CLAUDE_EXIT_ONE_IS_NORMAL
     except Exception:
         return True
 
@@ -11393,16 +11386,15 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                 transfer = _transfer(command, transfer_dir, transfer_state)
                 # Resolved from where the command STARTED, like the transfer above: _accounts replays the
                 # call's own cd, so the folder it ended in would move it a second time.
-                background = tool_input.get('run_in_background') is True
                 response = tool_response if isinstance(tool_response, dict) else {}
-                succeeded = not failed and not background and response.get('interrupted') is not True and \
-                    not response.get('returnCodeInterpretation') and not _claude_exit_reinterpreted(command)
+                # Only a call that finished in the foreground with its exit read as is proves it exited 0.
+                succeeded = not failed and tool_input.get('run_in_background') is not True and not any(
+                    response.get(key) for key in ('interrupted', 'backgroundTaskId', 'backgroundedByUser',
+                                                  'returnCodeInterpretation')) and not _claude_exit_reinterpreted(command)
                 accounts = _accounts(command, transfer_dir, transfer_state, succeeded=succeeded)
-                # A background call runs in its own shell; how far a failed one got, and so its folder, is not known
-                # unless nothing in it could move it.
-                if not background:
-                    transfer_dir = (transfer_dir if _account_folder_kept(command) else None) if failed else \
-                        _transfer_next_cwd(command, transfer_dir)
+                # A background call runs in its own shell; how far a failed one got, and so its folder, is not known.
+                if tool_input.get('run_in_background') is not True:
+                    transfer_dir = None if failed else _transfer_next_cwd(command, transfer_dir)
                 turn_seeded = True
                 if transfer:
                     tool_use_entry['transfer'] = transfer
