@@ -82,6 +82,7 @@ def test_frozen_discovery_exec_contract(frozen_module, monkeypatch):
     assert cmd == [m.FROZEN_DISCOVERY_BIN, "--domain", "https://backend.example"]
     env = kwargs.get("env") or {}
     assert env.get("UNBOUND_API_KEY") == "contract-key"
+    assert env.get("UNBOUND_SCAN_SOURCE") == "session_start"
     assert "--api-key" not in cmd, "key must travel via env, never argv"
 
 

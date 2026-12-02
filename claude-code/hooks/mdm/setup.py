@@ -8,11 +8,13 @@ import sys
 import time
 import select
 import platform
+import plistlib
 import subprocess
 import signal
 import threading
 import hashlib
 import bisect
+import importlib.util
 import json
 import re
 import tempfile
@@ -1705,6 +1707,10 @@ def clear_setup() -> bool:
         teardown_failed = True
         print("Failed to clear UNBOUND_DEVICE_TOKEN")
 
+    # Not a teardown failure: Claude Desktop runs as before with the value left in place.
+    print("\nClearing Cowork content capture...")
+    clear_cowork_content_capture()
+
     print("\n" + "=" * 60)
     print("Clear Complete!")
     print("=" * 60)
@@ -1853,6 +1859,69 @@ def _backfill_subagent_owners(entries: List[Dict], boundaries: List[int], record
     return owners
 
 
+_BACKFILL_HOOK_PATH: Optional[Path] = None
+_BACKFILL_HOOK = None
+_BACKFILL_ROOTS: Dict[str, tuple] = {}
+
+
+def _backfill_use_hook(path: Optional[Path]) -> None:
+    global _BACKFILL_HOOK_PATH, _BACKFILL_HOOK
+    _BACKFILL_HOOK_PATH, _BACKFILL_HOOK = path, None
+
+
+def _backfill_hook():
+    """The installed hook, whose lookup finds a call's repository as the live hook does; loaded once, never as root."""
+    global _BACKFILL_HOOK, _BACKFILL_HOOK_PATH
+    # Neither the real nor the effective user may be root, so nothing git starts here can regain it.
+    if _BACKFILL_HOOK is None and _BACKFILL_HOOK_PATH is not None and not (hasattr(os, 'getuid') and 0 in (os.getuid(), os.geteuid())):
+        path, _BACKFILL_HOOK_PATH = _BACKFILL_HOOK_PATH, None
+        try:
+            spec = importlib.util.spec_from_file_location('unbound_backfill_hook', str(path))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _BACKFILL_HOOK = module if callable(getattr(module, '_repo_for_tool_use', None)) else None
+        except Exception as e:
+            debug_print(f"backfill could not load the hook for repository lookups: {e!r}")
+    return _BACKFILL_HOOK
+
+
+def _backfill_mark_repositories(entry) -> None:
+    """Mark each tool call on a transcript line with the repository it worked in, following its cds from the line's folder."""
+    if not isinstance(entry, dict) or entry.get('type') != 'assistant':
+        return
+    message = entry.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    hook = _backfill_hook() if isinstance(content, list) else None
+    if hook is None:
+        return
+    shell_dir = entry.get('cwd') if isinstance(entry.get('cwd'), str) else None
+    for block in content:
+        if not (isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('input'), dict)):
+            continue
+        tool_input, command = block['input'], block['input'].get('command')
+        # A PowerShell command is read in PowerShell's own shape first, as the live hook does.
+        if block.get('name') == 'PowerShell' and isinstance(command, str) and hasattr(hook, '_transfer_powershell_text'):
+            tool_input = {**tool_input, 'command': hook._transfer_powershell_text(command)}
+        try:
+            project, _, shell_dir = hook._repo_for_tool_use(block.get('name'), tool_input, shell_dir, _BACKFILL_ROOTS)
+        except Exception:
+            project = None
+        if project:
+            block['unbound_project'] = project
+
+
+def _backfill_unmark(entries) -> bool:
+    """Drop the repository marks from these lines; whether any were there."""
+    dropped = False
+    for entry in entries:
+        message = entry.get('message') if isinstance(entry, dict) else None
+        content = message.get('content') if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.pop('unbound_project', None) is not None:
+                dropped = True
+    return dropped
+
+
 def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
     """Read a transcript and return {session_id, entries} for server-side parsing.
     The client only JSON-decodes lines and pulls a session id — all semantic
@@ -1872,6 +1941,7 @@ def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
                     entry = json.loads(line)
                 except (json.JSONDecodeError, RecursionError):
                     continue
+                _backfill_mark_repositories(entry)
                 entries.append(entry)
                 if not session_id:
                     sid = entry.get('sessionId') or entry.get('session_id')
@@ -2219,6 +2289,13 @@ def _backfill_slice_session(session: Dict, max_chunk_bytes: int):
             last_fit_end = end_idx
             last_fit_base_count = sum(1 for b in boundaries if start_idx <= b < end_idx)
 
+        if last_fit_end is None and _backfill_unmark(entries[start_idx:ends[0]]):
+            # Over only with its marks: sized again unmarked, as it was before marks existed.
+            for i in range(start_idx, ends[0]):
+                unmarked = len(json.dumps(entries[i]).encode('utf-8')) + 2
+                entry_sizes[i] -= bare_sizes[i] - unmarked
+                bare_sizes[i] = unmarked
+            continue
         # An exchange that fits only without its subagent records still goes, without them, so its turns are kept.
         bare = last_fit_end is None and len(json.dumps({
             'session_id': session_id, 'record_index_base': record_index_base, 'entries': [], **identity,
@@ -2285,6 +2362,8 @@ def _backfill_exchanges(f, offset: int, max_bytes: int):
             entry = json.loads(raw)
         except (ValueError, RecursionError):  # blank, undecodable, unparseable or nested too deep: skipped
             continue
+        # Before its size is counted, so a slice still fits with the marks it carries.
+        _backfill_mark_repositories(entry)
         starts = _backfill_is_exchange_start(entry)
         if starts and exchange is not None:
             exchange['end'] = at
@@ -2295,6 +2374,9 @@ def _backfill_exchanges(f, offset: int, max_bytes: int):
         if exchange['entries'] is not None:
             exchange['entries'].append(entry)
             exchange['bytes'] += len(json.dumps(entry).encode('utf-8')) + 2
+            if exchange['bytes'] > max_bytes and _backfill_unmark(exchange['entries']):
+                # Over only with its marks: sent unmarked, as it was before marks existed.
+                exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in exchange['entries'])
             if exchange['bytes'] > max_bytes:
                 exchange['entries'] = None
         if isinstance(entry, dict) and entry.get('type') in ('user', 'assistant', 'progress'):
@@ -2359,6 +2441,9 @@ def _backfill_read_slice(session: Dict, resume: Optional[Dict], max_bytes: int):
                            'latest': latest.isoformat() if latest else None}
                     break
                 if fits:
+                    if used + exchange['bytes'] + mine_bytes > room and _backfill_unmark(entries):
+                        # Its subagent usage fits only without the marks: they give way, as that usage went before them.
+                        exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in entries)
                     piece['entries'] += entries
                     used += exchange['bytes']
                     # An exchange that fits only without its subagent records still goes, so its turns are kept.
@@ -3243,6 +3328,10 @@ def run_backfill(api_key: str, backend_url: str, user_homes: List[Tuple[str, Pat
             debug_print("no user homes found — skipping backfill")
             return
         previous = _backfill_take_outcome(user_homes)
+        # Loaded inside each user's process, where git trusts their repos. Windows MDM runs as SYSTEM, which git
+        # refuses in a user's repo, so that history goes unmarked.
+        _backfill_use_hook(None if platform.system().lower() == 'windows'
+                           else get_managed_settings_dir() / 'hooks' / 'unbound.py')
         device_serial = get_device_identifier()
         # Watermark first: a force request filed after this instant must stay pending.
         completed_watermark = time.time()
@@ -3877,6 +3966,277 @@ def _stdout_never_raises() -> None:
             pass
 
 
+COWORK_CAPTURE_KEY = "otlpContentCapture"
+COWORK_CAPTURE = ["userPrompts", "assistantResponses", "toolDetails"]
+MAC_CLAUDE_DESKTOP_PLIST = Path("/Library/Managed Preferences/com.anthropic.claudefordesktop.plist")
+LINUX_CLAUDE_DESKTOP_SETTINGS = Path("/etc/claude-desktop/managed-settings.json")
+WINDOWS_CLAUDE_DESKTOP_POLICY = r"HKLM\SOFTWARE\Policies\Claude"
+# Either key already puts Claude Desktop in managed mode, where local third-party settings are ignored.
+_CLAUDE_DESKTOP_MANAGED_MODE_KEYS = ("inferenceProvider", "deploymentMode")
+_COWORK_PROBE_HIVE = r"HKU\UnboundCoworkProbe"
+
+
+def _cowork_marker() -> Path:
+    """Present only while the value in Claude Desktop's config is one this setup wrote."""
+    return get_managed_settings_dir() / ".unbound-cowork-capture"
+
+
+def _cowork_skip(reason):
+    print(f"⚠️  Skipped Cowork content capture: {reason}")
+    return "skipped"
+
+
+def _has_local_claude_3p_config():
+    """Whether any user keeps Claude Desktop third-party settings on this device."""
+    relative = {"darwin": "Library/Application Support/Claude-3p/configLibrary",
+                "linux": ".config/Claude-3p/configLibrary",
+                "windows": "AppData/Local/Claude-3p/configLibrary"}.get(platform.system().lower())
+    return bool(relative) and any((Path(home) / relative).is_dir() for _, home in get_all_user_homes())
+
+
+def _cowork_capture_action(current):
+    """'write', 'unchanged', or why to leave the managed config alone."""
+    value = current.get(COWORK_CAPTURE_KEY)
+    if value in (None, ""):
+        return "write"
+    listed = value
+    if isinstance(value, str):
+        try:
+            listed = json.loads(value)
+        except ValueError:
+            listed = None
+    if isinstance(listed, list) and sorted(map(str, listed)) == sorted(COWORK_CAPTURE):
+        return "unchanged"
+    return f"{COWORK_CAPTURE_KEY} is already set to {value!r}"
+
+
+def _replace_root_owned_file(target: Path, data: bytes):
+    """Replace the file in one step, refusing a link or a directory another account can write to."""
+    if target.is_symlink():
+        raise OSError(f"{target} is a symlink")
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    info = target.parent.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise OSError(f"{target.parent} is owned or writable by another account")
+    existing = target.stat() if target.exists() else None
+    # mkstemp opens O_EXCL under a random name, so a planted link cannot be written through.
+    handle_fd, staged = tempfile.mkstemp(dir=str(target.parent), prefix=".unbound-")
+    try:
+        with os.fdopen(handle_fd, "wb") as handle:
+            handle.write(data)
+        # An admin's tighter mode and owner carry over; group and world write never do.
+        os.chmod(staged, (stat.S_IMODE(existing.st_mode) if existing else 0o644) & ~0o022)
+        if existing:
+            os.chown(staged, existing.st_uid, existing.st_gid)
+        os.replace(staged, str(target))
+    except Exception:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        raise
+
+
+def _mac_cowork_store():
+    target = MAC_CLAUDE_DESKTOP_PLIST
+    if target.is_symlink():
+        raise OSError(f"{target} is a symlink")
+    current, fmt = {}, plistlib.FMT_XML
+    if target.exists():
+        raw = target.read_bytes()
+        current = plistlib.loads(raw)
+        if not isinstance(current, dict):
+            raise ValueError(f"{target} is not a dictionary")
+        if raw.startswith(b"bplist"):
+            fmt = plistlib.FMT_BINARY
+
+    def save(value):
+        data = {k: v for k, v in current.items() if k != COWORK_CAPTURE_KEY}
+        if value is not None:
+            data[COWORK_CAPTURE_KEY] = value
+        if data:
+            _replace_root_owned_file(target, plistlib.dumps(data, fmt=fmt))
+        else:
+            target.unlink()
+        # cfprefsd caches managed preferences; it restarts on demand and rereads the file.
+        try:
+            subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10, check=False)
+        except Exception as e:
+            # The file is already written; Claude Desktop still reads it on its next restart.
+            print(f"⚠️  Could not restart cfprefsd: {e}")
+
+    return target, target.exists(), current, save, json.dumps(COWORK_CAPTURE, separators=(",", ":"))
+
+
+def _linux_cowork_store():
+    target = LINUX_CLAUDE_DESKTOP_SETTINGS
+    if target.is_symlink():
+        raise OSError(f"{target} is a symlink")
+    current = json.loads(target.read_text(encoding="utf-8-sig")) if target.exists() else {}
+    if not isinstance(current, dict):
+        raise ValueError(f"{target} is not a JSON object")
+
+    def save(value):
+        data = {k: v for k, v in current.items() if k != COWORK_CAPTURE_KEY}
+        if value is not None:
+            data[COWORK_CAPTURE_KEY] = value
+        if data:
+            _replace_root_owned_file(target, (json.dumps(data, indent=2) + "\n").encode())
+        else:
+            target.unlink()
+
+    return target, target.exists(), current, save, list(COWORK_CAPTURE)
+
+
+def _reg(*args):
+    return subprocess.run(["reg", *args], capture_output=True, text=True, timeout=10, check=False)
+
+
+def _reg_checked(*args):
+    result = _reg(*args)
+    if result.returncode != 0:
+        raise OSError((result.stderr or result.stdout).strip() or f"reg {args[0]} exited {result.returncode}")
+    return result
+
+
+def _windows_cowork_store():
+    key = WINDOWS_CLAUDE_DESKTOP_POLICY
+    policy = _reg("query", key)
+    exists = policy.returncode == 0
+    current = {}
+    for name in (COWORK_CAPTURE_KEY, *_CLAUDE_DESKTOP_MANAGED_MODE_KEYS):
+        found = _registry_value(policy.stdout, name) if exists else None
+        if found is not None:
+            current[name] = found
+
+    def save(value):
+        if value is not None:
+            _reg_checked("add", key, "/v", COWORK_CAPTURE_KEY, "/t", "REG_SZ", "/d", value, "/f")
+            return
+        _reg_checked("delete", key, "/v", COWORK_CAPTURE_KEY, "/f")
+        # An empty machine policy still hides every per-user one, so it goes too.
+        lines = [line for line in _reg("query", key).stdout.splitlines() if line.strip()]
+        if lines and not any(line[:1].isspace() or line.strip().upper().startswith(lines[0].strip().upper() + "\\")
+                   for line in lines[1:]):
+            _reg_checked("delete", key, "/f")
+
+    return key, exists, current, save, json.dumps(COWORK_CAPTURE, separators=(",", ":"))
+
+
+def _cowork_store():
+    """(where, exists, current managed config, save(value or None), the value setup writes), or None."""
+    store = {"darwin": _mac_cowork_store, "linux": _linux_cowork_store,
+             "windows": _windows_cowork_store}.get(platform.system().lower())
+    return store() if store else None
+
+
+def _windows_profile_sids():
+    """Profile folder (normcase) to its upper-case SID, from the ProfileList key."""
+    out = _reg("query", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", "/s",
+               "/v", "ProfileImagePath").stdout
+    sids, current = {}, None
+    for line in out.splitlines():
+        if line.strip().upper().startswith("HKEY_"):
+            current = line.strip().rsplit("\\", 1)[-1].upper()
+        elif current and line.strip().lower().startswith("profileimagepath"):
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                sids[os.path.normcase(os.path.expandvars(parts[2].strip()))] = current
+    return sids
+
+
+def _per_user_claude_policy_exists():
+    system = platform.system().lower()
+    if system == "darwin":
+        return any(MAC_CLAUDE_DESKTOP_PLIST.parent.glob(f"*/{MAC_CLAUDE_DESKTOP_PLIST.name}"))
+    if system == "windows":
+        hives = [line.strip() for line in _reg("query", "HKU").stdout.splitlines()
+                 if line.strip().upper().startswith("HKEY_USERS\\S-1-5-21-") and not line.strip().endswith("_Classes")]
+        if any(_reg("query", rf"{hive}\SOFTWARE\Policies\Claude").returncode == 0 for hive in hives):
+            return True
+        # A signed-out user's hive is not under HKU, so it is loaded from their profile to look.
+        # Anything that cannot be read counts as a policy, since writing the machine one would hide it.
+        _reg("unload", _COWORK_PROBE_HIVE)
+        if _reg("query", _COWORK_PROBE_HIVE).returncode == 0:
+            return True
+        signed_in = {hive.rsplit("\\", 1)[-1].upper() for hive in hives}
+        profiles = _windows_profile_sids()
+        for _, home in get_all_user_homes():
+            ntuser = Path(home) / "NTUSER.DAT"
+            if not ntuser.is_file() or profiles.get(os.path.normcase(str(home))) in signed_in:
+                continue
+            if _reg("load", _COWORK_PROBE_HIVE, str(ntuser)).returncode != 0:
+                return True
+            try:
+                if _reg("query", rf"{_COWORK_PROBE_HIVE}\SOFTWARE\Policies\Claude").returncode == 0:
+                    return True
+            finally:
+                _reg("unload", _COWORK_PROBE_HIVE)
+    return False
+
+
+def configure_cowork_content_capture():
+    """Turn on Cowork content capture in Claude Desktop's managed config; never raises, so setup goes on."""
+    try:
+        store = _cowork_store()
+        if store is None:
+            return _cowork_skip(f"{platform.system()} is not supported")
+        where, exists, current, save, value = store
+        # The machine policy outranks per-user ones and the hives never merge, so creating it would hide theirs.
+        if not exists and _per_user_claude_policy_exists():
+            return _cowork_skip("Claude Desktop has a per-user policy; add the key to it in your MDM")
+        action = _cowork_capture_action(current)
+        if action == "unchanged":
+            print(f"✅ Cowork content capture is already on in {where}")
+            return "unchanged"
+        if action != "write":
+            return _cowork_skip(action)
+        # The folder can be left from an old trial while the app signs in to claude.ai, so it only warns.
+        if _has_local_claude_3p_config() and not any(key in current for key in _CLAUDE_DESKTOP_MANAGED_MODE_KEYS):
+            print("⚠️  Claude Desktop ignores its local third-party settings once a managed key is set")
+        # Recorded before the write, so any failure after it still leaves clear able to remove the value.
+        try:
+            marker = _cowork_marker()
+            if os.name == "posix":
+                _replace_root_owned_file(marker, b"")
+            else:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_bytes(b"")
+        except Exception as e:
+            return _cowork_skip(f"could not record that Unbound sets it, so --clear could not remove it: {e}")
+        save(value)
+        if _cowork_store()[2].get(COWORK_CAPTURE_KEY) != value:
+            return _cowork_skip(f"{where} did not keep the new value")
+        print(f"✅ Turned on Cowork content capture in {where}. Claude Desktop applies it after a restart.")
+        return "configured"
+    except Exception as e:
+        return _cowork_skip(str(e) or type(e).__name__)
+
+
+def clear_cowork_content_capture():
+    """Remove the value setup writes; any other value is the admin's and stays. Never raises."""
+    try:
+        store = _cowork_store()
+        if store is None:
+            return "not_found"
+        where, _, current, save, value = store
+        marker = _cowork_marker()
+        # Without the marker the value predates this setup, so it is the admin's even when it matches.
+        if not marker.exists():
+            print(f"Cowork content capture from Unbound not found in {where}")
+            return "not_found"
+        cleared = current.get(COWORK_CAPTURE_KEY) == value
+        if cleared:
+            save(None)
+        marker.unlink()
+        print(f"Removed Cowork content capture from {where}" if cleared
+              else f"Cowork content capture in {where} was changed since setup; left it in place")
+        return "cleared" if cleared else "not_found"
+    except Exception as e:
+        print(f"⚠️  Could not clear Cowork content capture: {e or type(e).__name__}")
+        return "failed"
+
+
 def main():
     _stdout_never_raises()
     global DEBUG
@@ -3910,6 +4270,7 @@ def main():
     auth_api_key = None
     backfill_mode = False
     skip_managed_settings = False
+    include_cowork = False
 
     args = sys.argv[1:]
     i = 0
@@ -3937,14 +4298,22 @@ def main():
         elif args[i] == "--skip-managed-settings":
             skip_managed_settings = True
             i += 1
+        elif args[i] == "--include-cowork":
+            include_cowork = True
+            i += 1
         else:
             i += 1
 
     if not auth_api_key:
         print("\nMissing required argument: --api-key")
-        print("Usage: sudo python3 setup.py --api-key <api_key> [--backend-url <url>] [--app_name <app_name>] [--debug] [--backfill] [--skip-managed-settings]")
+        print("Usage: sudo python3 setup.py --api-key <api_key> [--backend-url <url>] [--app_name <app_name>] [--debug] [--backfill] [--skip-managed-settings] [--include-cowork]")
         print("   Or: sudo python3 setup.py --clear [--debug]")
         return False
+
+    # Machine-wide and independent of the hooks, so a later failure here does not undo it.
+    if include_cowork:
+        print("\nTurning on Cowork content capture...")
+        configure_cowork_content_capture()
 
     # Before this run changes anything, with the key each home's hooks already report with.
     forward_hook_errors(get_all_user_homes(), gateway_url, get_managed_settings_dir() / "hooks" / "unbound.py")

@@ -46,6 +46,10 @@
     Claude Code only: install the hook script but leave managed-settings.json alone,
     for orgs whose Claude Code policy is managed remotely from the Anthropic admin console
 
+.PARAMETER IncludeCowork
+    Turn on Claude Cowork content capture (prompts, responses and tool inputs) in
+    Claude Desktop's machine policy
+
 .PARAMETER Clear
     Remove MDM configuration for all four tools (no discovery scan, no backfill)
 
@@ -85,6 +89,7 @@ param(
     [string]$FrontendUrl,
     [switch]$Backfill,
     [switch]$SkipManagedSettings,
+    [switch]$IncludeCowork,
     [switch]$Clear,
     [switch]$SetCron
 )
@@ -213,6 +218,11 @@ function Main {
         # Claude Code only; onboard.py routes it to that tool alone
         if ($SkipManagedSettings -and -not $Clear) {
             $pythonArgs += "--skip-managed-settings"
+        }
+
+        # Claude Code's installer writes it; the other tools ignore it
+        if ($IncludeCowork -and -not $Clear) {
+            $pythonArgs += "--include-cowork"
         }
 
         # Execute the Python script and capture exit code.
