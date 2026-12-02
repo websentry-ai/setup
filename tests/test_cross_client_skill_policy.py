@@ -167,8 +167,13 @@ class CrossClientSkillLifecycleTests(unittest.TestCase):
                 ok = MagicMock(returncode=0, stdout=json.dumps(plan).encode())
                 with patch.object(module.subprocess, "run", return_value=ok) as run:
                     self.assertEqual(module._request_skill_sync("secret", {"app_label": name}), plan)
-                self.assertIn("curl", run.call_args.args[0])
-                self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"app_label": name})
+                argv = run.call_args.args[0]
+                config = run.call_args.kwargs["input"].decode()
+                self.assertIn("curl", argv)
+                self.assertIn("--max-filesize", argv)
+                self.assertFalse(any("secret" in arg for arg in argv))
+                self.assertIn('header = "Authorization: Bearer secret"', config)
+                self.assertIn('data-binary = "{\\"app_label\\": \\"%s\\"}"' % name, config)
 
                 failed = MagicMock(returncode=22, stdout=b"")
                 with patch.object(module.subprocess, "run", return_value=failed):

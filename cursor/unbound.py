@@ -381,14 +381,23 @@ def _skills_lock_release(lock_fd):
         pass
 
 
+def _curl_config_value(value):
+    # curl -K strings unescape backslash sequences, so escape them for the JSON body to survive.
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
 def _request_skill_sync(api_key, payload):
+    # Header and body go in a curl config on stdin, so the key never shows in the process list.
+    config = (
+        'header = ' + _curl_config_value(f'Authorization: Bearer {api_key}') + '\n'
+        'header = "Content-Type: application/json"\n'
+        'data-binary = ' + _curl_config_value(json.dumps(payload)) + '\n'
+    )
     try:
         result = subprocess.run(
-            ['curl', '-fsS', '-X', 'POST',
-             '-H', f'Authorization: Bearer {api_key}',
-             '-H', 'Content-Type: application/json',
-             '--data-binary', '@-', '--', f'{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync'],
-            input=json.dumps(payload).encode('utf-8'), capture_output=True,
+            ['curl', '-fsS', '--max-filesize', str(4 * 1024 * 1024 + 1), '-K', '-',
+             '--', f'{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync'],
+            input=config.encode('utf-8'), capture_output=True,
             timeout=SKILLS_SYNC_TIMEOUT_SECONDS,
             # The sync child is detached with no console, so curl.exe would open its own window.
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
