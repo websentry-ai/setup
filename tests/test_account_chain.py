@@ -44,6 +44,9 @@ class ChainedPushTests(unittest.TestCase):
     def test_a_chain_after_a_brace_group_resolves(self):
         self.assert_pushed('{ git status; git log -1; } && git push personal main')
 
+    def test_a_chain_after_a_subshell_resolves(self):
+        self.assert_pushed('(cd sub && git status) && git push personal main')
+
     # -- what the exit does not prove stays unknown --------------------------------------------------------------
 
     def test_a_push_before_an_or_stays_unknown(self):
@@ -64,13 +67,16 @@ class ChainedPushTests(unittest.TestCase):
         self.assert_not_pushed('git status && git push personal main', succeeded=False)
 
     def test_a_step_that_can_end_the_shell_with_0_leaves_the_push_unknown(self):
-        """`exit 0`, a sourced script, eval, a function or an EXIT trap can end the line with 0 before the push."""
+        """`exit 0`, `exec`, a sourced script, eval, a function or an EXIT trap can end the line with 0 before the push."""
         for command in ('git status && exit 0 && git push personal main',
                         'source ./setup.sh && git push personal main', '. ./setup.sh && git push personal main',
                         'eval "$STEP" && git push personal main', 'f() { exit 0; }; f && git push personal main',
                         "trap 'exit 0' EXIT; git status && git push personal main",
                         "if true; then trap 'exit 0' EXIT; fi; git status && git push personal main",
-                        'function TRAPEXIT { exit 0; }; git status && git push personal main'):
+                        'function TRAPEXIT { exit 0; }; git status && git push personal main',
+                        'source ./env.sh; git status && git push personal main',
+                        'if test -f x; then . ./x.sh; fi && git push personal main',
+                        'exec true; git status && git push personal main'):
             self.assert_not_pushed(command)
 
     def test_a_negated_chain_stays_unknown(self):

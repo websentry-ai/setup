@@ -22,9 +22,8 @@ HOOK_PATHS = [
 HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
-# The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
-# change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '80d2b229d1ec68716c9b42a8bc4682f9378b17636c190f773ece2ff8312063ea'
+# The digest of the shared account block, so a change to it is a deliberate one.
+BLOCK_SHA256 = '1c74ead2614a166a221d578a08f15e6ae0278b34248ef10de612664cfbd5fb0a'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -193,7 +192,7 @@ class AccountResolutionTests(unittest.TestCase):
         self.assertEqual(len(set(blocks.values())), 1, 'the account block has diverged between hooks')
         digest = hashlib.sha256(next(iter(blocks.values())).encode()).hexdigest()
         self.assertEqual(digest, BLOCK_SHA256,
-                         'the account block changed: update BLOCK_SHA256 here and in the cursor-plugin repo')
+                         'the account block changed: update BLOCK_SHA256')
 
     # -- what each call resolves to -------------------------------------------
 

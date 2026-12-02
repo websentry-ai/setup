@@ -9565,7 +9565,7 @@ def _with_call_ts(entry: Dict, stamp: Any) -> Dict:
 # --- end transfer resolution ---
 
 
-# KEEP IN SYNC: account resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
+# KEEP IN SYNC: account resolution — byte-identical in every agent hook, do not diverge.
 # --- Account resolution: which account each platform command acted as, identity fields only, fail-open ---
 
 # Only these commands are ever run; everything else is refused. All are local, and none of them prints a credential.
@@ -10913,22 +10913,21 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had, and the
     whole line does when something in it could end the shell with 0 before the last step."""
     items = list(items or [])
-    # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function or an EXIT trap may
-    # end the shell with 0 part-way.
+    # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function, an EXIT trap, or an
+    # exit, source or eval anywhere before the last step may end the shell with 0 part-way.
     if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
-            item[0] == 'func' or (item[0] == 'cmd' and item[1] and (str(item[1][0]) == 'function'
-                                                       or _account_command_word(item[1]) == 'trap')) for item in items):
+            item[0] == 'func' or (item[0] == 'cmd' and item[1] and (
+                str(item[1][0]) == 'function' or _account_command_word(item[1]) in _ACCOUNT_SHELL_ENDERS))
+            for item in items[:-1]):
         return items
     links, i = [], len(items) - 1
     while i >= 0:
         kind, argv, before = items[i][0], items[i][1], items[i][2]
         if kind != 'cmd' or not argv or argv[0] in _ACCOUNT_COMPOUND_WORDS:
             break
-        # A step that can end the shell with 0 leaves the steps after it unproven.
-        if i < len(items) - 1 and _account_command_word(argv) in _ACCOUNT_SHELL_ENDERS:
-            return items
-        # The command's own `$(…)` words sit just before it, each opened with the command's operator.
-        j, openers = i - 1, []
+        # The command's own `$(…)` words sit just before it, each opened with the command's operator; a `( … )`
+        # subshell there is the previous step, so the walk ends after this one.
+        j, openers, subshell = i - 1, [], False
         while j >= 0 and items[j][0] == ')':
             depth, k = 0, j
             while k >= 0:
@@ -10936,13 +10935,18 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
                 if depth == 0:
                     break
                 k -= 1
-            if k < 0 or items[k][0] != '$(':
+            if k < 0:
                 return items
+            if items[k][0] == '(':
+                subshell = True
+                break
             openers.append(k)
             j = k - 1
         if before == '&&':
             links += [at for at in [i] + openers if items[at][2] == '&&']
         elif before != '|':
+            break
+        if subshell:
             break
         i = j
     for at in links:
@@ -10954,7 +10958,7 @@ _ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 _ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
 # The steps that may end the shell, or run code that does, with status 0.
 _ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
-                                   'invoke-expression'})
+                                   'invoke-expression', 'trap'})
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
