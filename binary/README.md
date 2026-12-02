@@ -11,7 +11,7 @@ unbound-hook setup --api-key <admin_key>
                    [--app_name <name>] [--backfill] [--tools t1,t2]
                    [--skip-managed-settings]   # claude-code only
 unbound-hook backfill (--all | --user <name>) [--dry-run] [--tools claude-code,codex]
-unbound-hook clear
+unbound-hook clear [--initiated-by mdm]
 unbound-hook --version                 # pkg postinstall pre-warm contract
 ```
 
@@ -129,7 +129,12 @@ staging → Task-row-idempotent import, plus the per-home mtime cutoffs.
 `clear` reuses each module's `clear_setup()` (env vars, managed settings,
 codex feature flag, copilot per-user files, cursor restart) and then removes
 the legacy LaunchAgents. Parity: like python `--clear`, it keeps
-`~/.unbound/config.json`.
+`~/.unbound/config.json`. Before each tool's clear deletes anything, it posts
+`/api/v1/setup/removed/` once per device key and writes a root-only receipt
+(`/Library/Application Support/Unbound/removals/<tool_type>.json`) that the
+next `setup` sends as `removal` and deletes after a 2xx. The MDM wrappers pass
+`--initiated-by mdm`; an unattended root run with it is reported as an admin
+removal, anything else (sudo, a terminal) as a user removal.
 
 ## Build & test
 

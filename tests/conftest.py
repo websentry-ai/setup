@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -18,6 +19,9 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 
 _CACHE = {}
+
+# A clear writes, and a setup run reads, a machine-wide removal receipt: never the real one from a test.
+_REMOVALS_SANDBOX = tempfile.mkdtemp(prefix="unbound-test-removals-")
 
 
 def load_module(relpath: str):
@@ -40,6 +44,8 @@ def load_module(relpath: str):
     # is asserted from source in test_setup_contract.
     if hasattr(module, "BACKFILL_ENABLED"):
         module.BACKFILL_ENABLED = True
+    if hasattr(module, "REMOVALS_DIR"):
+        module.REMOVALS_DIR = _REMOVALS_SANDBOX
     _CACHE[key] = module
     return module
 
@@ -55,6 +61,17 @@ def _run_clock_starts_with_the_test(monkeypatch):
     for module in list(_CACHE.values()):
         if hasattr(module, "_SCRIPT_START"):
             monkeypatch.setattr(module, "_SCRIPT_START", time.time())
+
+
+@pytest.fixture(autouse=True)
+def _removals_stay_in_the_sandbox(tmp_path_factory, monkeypatch):
+    """Each test gets its own receipt folder and none of the clear's removal variables."""
+    for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID", "UNBOUND_REMOVAL_OFFLINE"):
+        monkeypatch.delenv(name, raising=False)
+    removals = tmp_path_factory.mktemp("removals")
+    for module in list(_CACHE.values()):
+        if hasattr(module, "REMOVALS_DIR"):
+            monkeypatch.setattr(module, "REMOVALS_DIR", str(removals))
 
 
 # CI splits the suite across TEST_SHARD_TOTAL runners; this one runs shard TEST_SHARD_INDEX (from 0).

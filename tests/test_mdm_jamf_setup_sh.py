@@ -15,6 +15,7 @@ from tests.test_mdm_onboard_sh import (
     BASELINE_ARGV,
     BASH,
     HOOK_STUB,
+    OLD_CLEAR_HOOK_STUB,
     STUBS,
     TENANT_FRONTEND,
     VERSION,
@@ -57,6 +58,11 @@ class Sandbox:
         }
         return subprocess.run([BASH, str(self.script), *args], env=env,
                               capture_output=True, text=True, timeout=60)
+
+    def hook_env(self):
+        """'<UNBOUND_MDM_KEY> <UNBOUND_MDM_BACKEND_URL>' as each hook call saw them."""
+        log = self.root / "hook-env.log"
+        return log.read_text().splitlines() if log.exists() else []
 
     def _records(self, name):
         log = self.root / name
@@ -175,13 +181,37 @@ def test_frontend_url_reaches_setup_as_one_unexpanded_argument(sandbox):
 
 
 @pytest.mark.parametrize("key", ["K", ""])
-def test_clear_tears_down_without_network(sandbox, key):
+def test_clear_marks_the_removal_as_the_mdm_s_and_sends_nothing_itself(sandbox, key):
+    """The binary's clear sends the uninstall event, with the device keys it finds; the script sends nothing."""
     result = sandbox.run(*jamf(key, "", "", "", "clear"))
     assert result.returncode == 0, result.stderr
     assert "UNBOUND_CLEAR_OK" in result.stdout
-    assert sandbox.hook_calls() == [["clear"]]
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]]
     assert not sandbox.prefix.exists()
     assert sandbox.curl_calls() == []
+
+
+@pytest.mark.parametrize("key, backend, seen", [
+    ("MDM-KEY", "", "MDM-KEY https://backend.getunbound.ai"),
+    ("MDM-KEY", "backend.example.com/", "MDM-KEY https://backend.example.com"),
+    ("", "", "<unset> <unset>"),
+])
+def test_clear_hands_the_admin_key_and_its_backend_over_in_env_never_argv(sandbox, key, backend, seen):
+    result = sandbox.run(*jamf(key, "", backend, "", "clear"))
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"]], "the key is never on argv"
+    assert sandbox.hook_env() == [seen]
+
+
+def test_clear_falls_back_to_a_plain_clear_on_an_older_runtime(tmp_path):
+    """A runtime from before --initiated-by exits 2 on it; the teardown must still run."""
+    sandbox = Sandbox(tmp_path, hook_body=OLD_CLEAR_HOOK_STUB)
+    result = sandbox.run(*jamf("K", "", "", "", "clear"))
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [["clear", "--initiated-by", "mdm"], ["clear"]]
+    assert (tmp_path / "old-clear-ran").exists()
+    assert "binary teardown complete" in result.stdout
+    assert "UNBOUND_CLEAR_OK" in result.stdout
 
 
 @pytest.mark.parametrize("backend, expected", [
