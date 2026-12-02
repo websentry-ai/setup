@@ -1,13 +1,13 @@
 # claude-code-mdm-setup
 
-MDM setup requires root. Pass the script to `python3 -c` via command substitution — bash process substitution `<(...)` does not survive the `sudo` boundary and fails with `Bad file descriptor`.
+MDM setup requires root. Pipe the script into `sudo python3 -I -` — bash process substitution `<(...)` does not survive the `sudo` boundary and fails with `Bad file descriptor`.
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/claude-code/gateway/mdm-install)" --api-key YOUR_ADMIN_API_KEY
+curl -fsSL https://getunbound.ai/setup/claude-code/gateway/mdm-install | sudo python3 -I - --api-key YOUR_ADMIN_API_KEY
 ```
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/claude-code/gateway/mdm/setup.py)" --api-key YOUR_ADMIN_API_KEY
+curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/claude-code/gateway/mdm/setup.py | sudo python3 -I - --api-key YOUR_ADMIN_API_KEY
 ```
 
 ### Optional Parameters
@@ -20,9 +20,9 @@ sudo python3 -c "$(curl -fsSL https://raw.githubusercontent.com/websentry-ai/set
 ### Clearing Setup
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/claude-code/gateway/mdm-install)" --clear
+curl -fsSL https://getunbound.ai/setup/claude-code/gateway/mdm-install | sudo python3 -I - --clear
 ```
 
 ```bash
-sudo python3 -c "$(curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/claude-code/gateway/mdm/setup.py)" --clear
+curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/claude-code/gateway/mdm/setup.py | sudo python3 -I - --clear
 ```
