@@ -2,6 +2,7 @@
 resolves; anything that line's exit does not prove stays as unknown as before. Checked on all five Python hooks."""
 import json
 import unittest
+from unittest.mock import patch
 
 from tests import test_account_resolution as base
 from tests.test_account_resolution import HOOK_PATHS, HOOKS
@@ -78,8 +79,16 @@ class ChainedPushTests(unittest.TestCase):
                         'source ./env.sh; git status && git push personal main',
                         'if test -f x; then . ./x.sh; fi && git push personal main',
                         'exec true; git status && git push personal main',
-                        'git status && bye && git push personal main'):
+                        'git status && bye && git push personal main',
+                        '{ function f { exit 0; }; }; f && git push personal main',
+                        'x=1 function f { exit 0; }; f && git push personal main',
+                        'X=exit; git status && $X 0 && git push personal main',
+                        'git status && "$DONE" && git push personal main', '$(echo exit) 0 && git push personal main'):
             self.assert_not_pushed(command)
+
+    def test_an_exit_with_a_non_zero_status_does_not_block_the_push(self):
+        """`cd dir || exit 1` cannot end the line with 0, so the chain after it still resolves."""
+        self.assert_pushed('cd . || exit 1\ngit status && git push personal main')
 
     def test_a_negated_chain_stays_unknown(self):
         self.assert_not_pushed('git status && ! git push personal main')
@@ -111,6 +120,15 @@ class ExitSignalTests(unittest.TestCase):
         self.assertFalse(codex._codex_exited_zero('no header at all'))
         # No header delimiter, so the whole text may be the command's own output.
         self.assertFalse(codex._codex_exited_zero('Process exited with code 0\n'))
+
+    def test_codex_and_augment_on_windows_are_not_read_as_exited_0(self):
+        """Their Windows shell is PowerShell, whose exit for a chain that stopped part-way is not confirmed."""
+        codex = HOOKS[HOOK_PATHS.index('codex/hooks/unbound.py')]
+        augment = HOOKS[HOOK_PATHS.index('augment/hooks/unbound.py')]
+        with patch.object(codex.os, 'name', 'nt'):
+            self.assertFalse(codex._codex_exited_zero('Process exited with code 0\nOutput:\nok\n'))
+        with patch.object(augment.os, 'name', 'nt'):
+            self.assertFalse(augment._augment_exited_zero({'tool_output': '<return-code>0</return-code>\n<output>\n</output>'}))
 
     def test_copilot_needs_its_own_exit_0_at_the_end(self):
         copilot = HOOKS[HOOK_PATHS.index('copilot/hooks/unbound.py')]

@@ -9432,6 +9432,25 @@ def _account_command_word(argv) -> str:
     return words[0].rsplit('/', 1)[-1].lower() if words else ''
 
 
+def _account_may_end_with_0(argv) -> bool:
+    """Whether a step could end the shell with 0 before the steps after it: it defines a function, its command is only
+    known at run time, or it exits, sources or evals (an exit with a literal non-zero status cannot)."""
+    words = [str(word) for word in (argv or [])]
+    while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
+                     or words[0] in _ACCOUNT_COMPOUND_WORDS):
+        if words[0] == 'function':
+            return True
+        words = words[1:]
+    if not words:
+        return False
+    name = words[0].rsplit('/', 1)[-1].lower()
+    if name.startswith('$') or '\x00' in name:
+        return True
+    if name in ('exit', 'return', 'logout') and len(words) > 1 and words[1].isdigit():
+        return int(words[1]) % 256 == 0
+    return name in _ACCOUNT_SHELL_ENDERS
+
+
 def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     """The items of a command that exited 0, with the && links of its last list read as `;`: that list only exits 0
     when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had, and the
@@ -9440,9 +9459,7 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function, an EXIT trap, or an
     # exit, source or eval anywhere before the last step may end the shell with 0 part-way.
     if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
-            item[0] == 'func' or (item[0] == 'cmd' and item[1] and (
-                str(item[1][0]) == 'function' or _account_command_word(item[1]) in _ACCOUNT_SHELL_ENDERS))
-            for item in items[:-1]):
+            item[0] == 'func' or (item[0] == 'cmd' and _account_may_end_with_0(item[1])) for item in items[:-1]):
         return items
     links, i = [], len(items) - 1
     while i >= 0:
@@ -9816,7 +9833,8 @@ _CODEX_NOT_RUN_OUTPUTS = ('Command blocked by PreToolUse hook', 'Tool call block
 def _codex_exited_zero(output) -> bool:
     """Whether Codex's own header says the command exited 0; the command's output after it may print anything."""
     header, found, _ = str(output or '').partition('Output:\n')
-    return bool(found) and re.search(r'^Process exited with code 0\s*$', header, re.MULTILINE) is not None
+    # On Windows the command runs in PowerShell, whose exit for a chain that stopped part-way is not confirmed.
+    return os.name != 'nt' and bool(found) and re.search(r'^Process exited with code 0\s*$', header, re.MULTILINE) is not None
 
 
 def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp: Optional[str] = None, session_cwd: Optional[str] = None) -> List[Dict]:
