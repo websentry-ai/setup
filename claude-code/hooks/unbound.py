@@ -10958,7 +10958,7 @@ _ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 _ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
 # The steps that may end the shell, or run code that does, with status 0.
 _ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
-                                   'invoke-expression', 'trap'})
+                                   'invoke-expression', 'trap', 'bye'})
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,

@@ -1,5 +1,6 @@
 """A line the agent reports exited 0 ran every step of its last && chain, so a push chained after another command
 resolves; anything that line's exit does not prove stays as unknown as before. Checked on all five Python hooks."""
+import json
 import unittest
 
 from tests import test_account_resolution as base
@@ -76,7 +77,8 @@ class ChainedPushTests(unittest.TestCase):
                         'function TRAPEXIT { exit 0; }; git status && git push personal main',
                         'source ./env.sh; git status && git push personal main',
                         'if test -f x; then . ./x.sh; fi && git push personal main',
-                        'exec true; git status && git push personal main'):
+                        'exec true; git status && git push personal main',
+                        'git status && bye && git push personal main'):
             self.assert_not_pushed(command)
 
     def test_a_negated_chain_stays_unknown(self):
@@ -96,6 +98,7 @@ class ChainedPushTests(unittest.TestCase):
 
 class ExitSignalTests(unittest.TestCase):
     """Each agent's sign that a line exited 0; anything short of its own exit 0 reads as not succeeded."""
+    setUp = base.AccountResolutionTests.setUp
 
     def test_codex_reads_only_its_own_header(self):
         codex = HOOKS[HOOK_PATHS.index('codex/hooks/unbound.py')]
@@ -116,6 +119,15 @@ class ExitSignalTests(unittest.TestCase):
         # An async or still-running call returns before any exit.
         self.assertFalse(copilot._copilot_exited_zero('started in the background'))
         self.assertFalse(copilot._copilot_exited_zero('<exited with exit code 0>\nmore output after it'))
+
+    def test_copilot_does_not_read_a_powershell_exit_0_as_the_chain_running(self):
+        copilot = HOOKS[HOOK_PATHS.index('copilot/hooks/unbound.py')]
+        command = 'git status && git push personal main'
+        for tool, expected in (('bash', True), ('powershell', False)):
+            with self.subTest(tool=tool):
+                mapped = copilot.map_copilot_tool(tool, {'command': command}, 'ok\n<exited with exit code 0>',
+                                                  shell_state={'dir': self.repo}, root_projects={})
+                self.assertEqual('jdoe-dev/app' in json.dumps(mapped), expected, json.dumps(mapped)[:300])
 
     def test_augment_needs_a_reported_return_code_of_0(self):
         augment = HOOKS[HOOK_PATHS.index('augment/hooks/unbound.py')]

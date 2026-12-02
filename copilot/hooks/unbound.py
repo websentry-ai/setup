@@ -11121,7 +11121,7 @@ _ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 _ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
 # The steps that may end the shell, or run code that does, with status 0.
 _ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
-                                   'invoke-expression', 'trap'})
+                                   'invoke-expression', 'trap', 'bye'})
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
@@ -11509,7 +11509,8 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
             shell_state['transfer_dir'] = None if failed else _transfer_next_cwd(script, start_dir)
             accounts = _accounts(script, start_dir, shell_state.setdefault(
                 'transfers', {'budget': 3.0} if RUNNING_CLOUD else {}),
-                succeeded=not failed and _copilot_exited_zero(result_content))
+                # How a PowerShell session's exit reflects a chain that stopped part-way is not known.
+                succeeded=not failed and not _runs_powershell(name, cwd) and _copilot_exited_zero(result_content))
     elif name in READ_TOOLS:
         file_path = args.get('filePath') or args.get('path') or args.get('file_path') or ''
         entry = {
