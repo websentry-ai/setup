@@ -93,6 +93,11 @@ class ChainedPushTests(unittest.TestCase):
         """`cd dir || exit 1` cannot end the line with 0, so the chain after it still resolves."""
         self.assert_pushed('cd . || exit 1\ngit status && git push personal main')
 
+    def test_an_exit_with_a_non_ascii_digit_keeps_the_rest_of_the_call(self):
+        """`²` passes str.isdigit but not int(); the call still resolves instead of losing everything."""
+        for path, resolved in self.each('true || exit ²; git push personal main'):
+            self.assertEqual((resolved or {}).get('pushed_repo'), 'jdoe-dev/app', path)
+
     def test_ordinary_steps_before_the_push_do_not_block_it(self):
         for command in ('[ -d .git ] && git status && git push personal main',
                         'npm test && ./scripts/check.sh && python3 -m pytest -q && git push personal main',

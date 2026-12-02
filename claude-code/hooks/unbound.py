@@ -10923,7 +10923,7 @@ def _account_may_end_with_0(argv) -> bool:
     name = words[0].rsplit('/', 1)[-1].lower()
     if not _ACCOUNT_PLAIN_NAME.match(name):
         return True
-    if name in ('exit', 'return', 'logout') and len(words) > 1 and words[1].isdigit():
+    if name in ('exit', 'return', 'logout') and len(words) > 1 and re.fullmatch(r'[0-9]+', words[1]):
         return int(words[1]) % 256 == 0
     return name in _ACCOUNT_SHELL_ENDERS
 
@@ -11414,9 +11414,10 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                 response = tool_response if isinstance(tool_response, dict) else {}
                 # Only a call that finished in the foreground with its exit read as is proves it exited 0.
                 # The PowerShell tool exits with $LASTEXITCODE, which a later failing cmdlet leaves at 0.
-                succeeded = not failed and tool_name != 'PowerShell' and tool_input.get('run_in_background') is not True and not any(
-                    response.get(key) for key in ('interrupted', 'backgroundTaskId', 'backgroundedByUser',
-                                                  'returnCodeInterpretation')) and not _claude_exit_reinterpreted(command)
+                reinterpreted = bool(_ACCOUNT_TRIGGERS.search(str(command or ''))) and _claude_exit_reinterpreted(command)
+                succeeded = (not failed and tool_name != 'PowerShell' and tool_input.get('run_in_background') is not True
+                             and not reinterpreted and not any(response.get(key) for key in (
+                                 'interrupted', 'backgroundTaskId', 'backgroundedByUser', 'returnCodeInterpretation')))
                 accounts = _accounts(command, transfer_dir, transfer_state, succeeded=succeeded)
                 # A background call runs in its own shell; how far a failed one got, and so its folder, is not known.
                 if tool_input.get('run_in_background') is not True:

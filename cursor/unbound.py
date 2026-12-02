@@ -9305,7 +9305,7 @@ def _account_may_end_with_0(argv) -> bool:
     name = words[0].rsplit('/', 1)[-1].lower()
     if not _ACCOUNT_PLAIN_NAME.match(name):
         return True
-    if name in ('exit', 'return', 'logout') and len(words) > 1 and words[1].isdigit():
+    if name in ('exit', 'return', 'logout') and len(words) > 1 and re.fullmatch(r'[0-9]+', words[1]):
         return int(words[1]) % 256 == 0
     return name in _ACCOUNT_SHELL_ENDERS
 
