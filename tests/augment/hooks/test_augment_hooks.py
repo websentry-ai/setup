@@ -35,6 +35,8 @@ def _load_mdm():
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # The key fetch retries after a random wait of up to this many seconds, which a test would sit through.
+    mod.MDM_RETRY_JITTER_SECONDS = 0
     return mod
 
 
