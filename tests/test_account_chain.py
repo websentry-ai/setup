@@ -171,6 +171,11 @@ class ExitSignalTests(unittest.TestCase):
         # An async or still-running call returns before any exit.
         self.assertFalse(copilot._copilot_exited_zero('started in the background'))
         self.assertFalse(copilot._copilot_exited_zero('<exited with exit code 0>\nmore output after it'))
+        # Since 1.0.60 a finished call ends with its shell's id instead.
+        self.assertTrue(copilot._copilot_exited_zero('main -> main\n<shellId: 0 completed with exit code 0>'))
+        self.assertFalse(copilot._copilot_exited_zero('main -> main\n<shellId: 0 completed with exit code 128>'))
+        self.assertFalse(copilot._copilot_exited_zero('<command started in background with shellId: 3>'))
+        self.assertFalse(copilot._copilot_exited_zero('<shellId: 0 completed with exit code 0>\nmore output after it'))
 
     def test_copilot_does_not_read_a_powershell_exit_0_as_the_chain_running(self):
         copilot = HOOKS[HOOK_PATHS.index('copilot/hooks/unbound.py')]

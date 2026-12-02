@@ -11467,9 +11467,14 @@ _ACCOUNT_TOOL_PATHS_MAX = 200
 # --- end account resolution ---
 
 
+# Copilot's own last line on a finished shell call: `<exited with exit code N>` before 1.0.60, and
+# `<shellId: ID completed with exit code N>` since.
+_COPILOT_EXIT_0 = re.compile(r'<(?:exited|shellId: [^<>\s]+ completed) with exit code 0>\Z')
+
+
 def _copilot_exited_zero(result_content) -> bool:
     """Whether a shell result ends with Copilot's own exit 0; an async or still-running call carries no exit."""
-    return str(result_content or '').rstrip().endswith('<exited with exit code 0>')
+    return _COPILOT_EXIT_0.search(str(result_content or '').rstrip()) is not None
 
 
 def map_copilot_tool(name, args, result_content, shell_state=None, root_projects=None,

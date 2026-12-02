@@ -379,7 +379,9 @@ def turn_copilot(turn, sandbox, commands, session, t0, pre):
             {'type': 'tool.execution_start', 'id': 's%d' % i, 'timestamp': _stamp(t0, 1 + i),
              'data': {'toolCallId': call_id, 'toolName': call['tool_name'], 'arguments': arguments}},
             {'type': 'tool.execution_complete', 'id': 'c%d' % i, 'timestamp': _stamp(t0, 1.5 + i),
-             'data': {'toolCallId': call_id, 'success': True, 'result': {'content': '<exited with exit code 0>'}}}]
+             'data': {'toolCallId': call_id, 'success': True,
+                      # What Copilot 1.0.60 and later end a finished shell call with.
+                      'result': {'content': '<shellId: 0 completed with exit code 0>'}}}]
     lines.append({'type': 'assistant.message', 'id': 'end', 'timestamp': _stamp(t0, 2 + len(commands)),
                   'data': {'content': REPLY, 'model': 'claude-sonnet-4.5'}})
     with open(events, 'a') as handle:
