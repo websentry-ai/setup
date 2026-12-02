@@ -11056,9 +11056,75 @@ _ACCOUNT_POWERSHELL_ENV = re.compile(
     r'|SetEnvironmentVariable\(\s*[\'"]([A-Za-z_]\w*)', re.IGNORECASE)
 
 
-def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True) -> Optional[Dict]:
+# Words that open or close a compound command or change how its status reads; a chain that reaches one is left as read.
+_ACCOUNT_COMPOUND_WORDS = frozenset({
+    'if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select', 'function',
+    '{', '}', '!', 'time', 'coproc'})
+
+
+def _account_chain_ran(items: List[tuple]) -> List[tuple]:
+    """The items of a command that exited 0, with the && links of its last list read as `;`: that list only exits 0
+    when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had."""
+    items = list(items or [])
+    # A backgrounded last list exits 0 by starting, which says nothing about what ran.
+    if not items or items[-1][0] != 'cmd' or items[-1][3] == '&':
+        return items
+    i = len(items) - 1
+    while i >= 0:
+        kind, argv, before = items[i][0], items[i][1], items[i][2]
+        if kind != 'cmd' or not argv or argv[0] in _ACCOUNT_COMPOUND_WORDS:
+            break
+        # The command's own `$(…)` words sit just before it, each opened with the command's operator.
+        j, openers = i - 1, []
+        while j >= 0 and items[j][0] == ')':
+            depth, k = 0, j
+            while k >= 0:
+                depth += 1 if items[k][0] == ')' else -1 if items[k][0] in ('(', '$(') else 0
+                if depth == 0:
+                    break
+                k -= 1
+            if k < 0 or items[k][0] != '$(':
+                return items
+            openers.append(k)
+            j = k - 1
+        if before == '&&':
+            for at in [i] + openers:
+                if items[at][2] == '&&':
+                    items[at] = items[at][:2] + (';',) + items[at][3:]
+        elif before != '|':
+            break
+        i = j
+    return items
+
+
+def _account_folder_kept(command: Optional[str]) -> bool:
+    """Whether a command that failed part-way still left the shell in its folder: true only when nothing in it can
+    change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
+    try:
+        items = _TransferLexer(command).read() if isinstance(command, str) else None
+        if items is None:
+            return False
+        for kind, argv, *_rest in items:
+            if kind == 'func':
+                return False
+            words = [word for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
+            if kind == 'cmd' and words and str(words[0]).lower() in _ACCOUNT_FOLDER_MOVERS:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+_ACCOUNT_FOLDER_MOVERS = frozenset({
+    'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
+    'push-location', 'pop-location'})
+
+
+def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
+              succeeded: bool = False) -> Optional[Dict]:
     """The accounts a shell call acted as, and the repository a push reached; None when it names no platform. A call
-    that may not have run (`sure` false) resolves nothing but still counts as a switch. Never raises."""
+    that may not have run (`sure` false) resolves nothing but still counts as a switch; one the agent reports exited
+    0 (`succeeded`) ran every step of its last && chain. Never raises."""
     try:
         if not isinstance(command, str) or not command.strip():
             return None
@@ -11079,7 +11145,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             sure = False
         # Nothing is seeded from an earlier call: each command runs in its own shell, so only its own text
         # and the hook's ambient environment decide who ran it.
-        shell = _transfer_shell(_TransferLexer(command).read() or [], cwd, {}, 0)
+        items = _TransferLexer(command).read() or []
+        shell = _transfer_shell(_account_chain_ran(items) if succeeded and sure else items, cwd, {}, 0)
         found, pushes, named = [], [], []
         state['account_implicit_call'] = []
         # Accounts are read when the turn ends, so one an earlier call took from the active configuration is the
@@ -11429,10 +11496,11 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
         if ran:  # a call that never ran is not looked up, and moved no folder
             transfer = _transfer(script, start_dir,
                                  shell_state.setdefault('transfers', {'budget': 3.0} if RUNNING_CLOUD else {}))
-            # How far a failed command got, and so its folder, is not known.
-            shell_state['transfer_dir'] = None if failed else _transfer_next_cwd(script, start_dir)
+            # How far a failed command got, and so its folder, is not known unless nothing in it could move it.
+            shell_state['transfer_dir'] = (start_dir if _account_folder_kept(script) else None) if failed else \
+                _transfer_next_cwd(script, start_dir)
             accounts = _accounts(script, start_dir, shell_state.setdefault(
-                'transfers', {'budget': 3.0} if RUNNING_CLOUD else {}))
+                'transfers', {'budget': 3.0} if RUNNING_CLOUD else {}), succeeded=not failed)
     elif name in READ_TOOLS:
         file_path = args.get('filePath') or args.get('path') or args.get('file_path') or ''
         entry = {
@@ -12130,7 +12198,8 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
                     shell_state.setdefault('transfer_dir', shell_state.get('dir'))
                     shell_state['dir'] = _next_shell_dir(script, shell_state.get('dir'))
                     if ran:
-                        shell_state['transfer_dir'] = None if failed else \
+                        kept = shell_state['transfer_dir'] if _account_folder_kept(script) else None
+                        shell_state['transfer_dir'] = kept if failed else \
                             _transfer_next_cwd(script, shell_state['transfer_dir'])
             continue
         mapped = map_copilot_tool(call['name'], call['arguments'], call['result'],
