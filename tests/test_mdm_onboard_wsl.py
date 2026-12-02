@@ -215,7 +215,7 @@ class TestMain(unittest.TestCase):
     def _main(self, argv, system="Windows", failing=()):
         with mock.patch.object(onboard.platform, "system", return_value=system), \
                 mock.patch.object(onboard, "check_admin_privileges", return_value=True), \
-                mock.patch.object(onboard, "run_tool", side_effect=lambda name, url, args: name not in failing), \
+                mock.patch.object(onboard, "run_tool", side_effect=lambda name, url, args, env=None: name not in failing), \
                 mock.patch.object(onboard, "should_install_pi", return_value=False), \
                 mock.patch.object(onboard, "fetch_device_owner_key", return_value=None), \
                 mock.patch.object(onboard, "install_wsl_logon_task", return_value=True) as install, \

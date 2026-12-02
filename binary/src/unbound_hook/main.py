@@ -56,7 +56,7 @@ Usage:
                                           internal: detached claude.ai connector URL cache refresh
   unbound-hook setup --api-key <key> [options]
   unbound-hook backfill (--all | --user <name>) [--dry-run] [options]
-  unbound-hook clear
+  unbound-hook clear [--initiated-by mdm]
   unbound-hook --version
 """ % __version__
 
