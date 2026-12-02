@@ -46,9 +46,13 @@
     Claude Code only: install the hook script but leave managed-settings.json alone,
     for orgs whose Claude Code policy is managed remotely from the Anthropic admin console
 
+.PARAMETER SkipCowork
+    Leave Claude Cowork content capture off. Onboarding turns it on in Claude Desktop's
+    machine policy by default
+
 .PARAMETER IncludeCowork
-    Turn on Claude Cowork content capture (prompts, responses and tool inputs) in
-    Claude Desktop's machine policy
+    Deprecated and ignored: Cowork content capture is on by default. Still accepted so
+    existing MDM policies keep working.
 
 .PARAMETER Clear
     Remove MDM configuration for all four tools (no discovery scan, no backfill)
@@ -89,6 +93,7 @@ param(
     [string]$FrontendUrl,
     [switch]$Backfill,
     [switch]$SkipManagedSettings,
+    [switch]$SkipCowork,
     [switch]$IncludeCowork,
     [switch]$Clear,
     [switch]$SetCron
@@ -189,6 +194,12 @@ function Main {
 
         if ($Clear) {
             $pythonArgs += "--clear"
+            $pythonArgs += "--initiated-by"
+            $pythonArgs += "mdm"
+            # The admin key goes to the clear in env, never argv; onboard.py takes it out of env.
+            if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
+                $env:UNBOUND_MDM_KEY = $ApiKey
+            }
         } else {
             $pythonArgs += "--api-key"
             $pythonArgs += $ApiKey
@@ -220,9 +231,9 @@ function Main {
             $pythonArgs += "--skip-managed-settings"
         }
 
-        # Claude Code's installer writes it; the other tools ignore it
-        if ($IncludeCowork -and -not $Clear) {
-            $pythonArgs += "--include-cowork"
+        # Claude Code's installer reads it; the other tools ignore it
+        if ($SkipCowork -and -not $Clear) {
+            $pythonArgs += "--skip-cowork"
         }
 
         # Execute the Python script and capture exit code.
@@ -244,6 +255,7 @@ function Main {
         }
 
     } finally {
+        Remove-Item Env:UNBOUND_MDM_KEY -ErrorAction SilentlyContinue
         # Clean up temporary files
         if (Test-Path $tempFile) {
             Remove-Item $tempFile -ErrorAction SilentlyContinue

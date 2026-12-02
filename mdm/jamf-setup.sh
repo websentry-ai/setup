@@ -73,6 +73,21 @@ run_with_timeout() {
   return "$rc"
 }
 
+# A runtime released before clear took --initiated-by exits 2 on it, so run the plain clear then.
+# The admin key and the admin's backend go to the clear in env, never argv, and only to that one command; the
+# clear sends the key nowhere else. An older runtime ignores both.
+clear_with_binary() {
+  local rc=0
+  if [[ -n "${API_KEY:-}" ]]; then
+    UNBOUND_MDM_KEY="$API_KEY" UNBOUND_MDM_BACKEND_URL="$(normalize_url "$BACKEND_URL")" \
+      run_with_timeout 300 "$1" clear --initiated-by mdm || rc=$?
+  else
+    run_with_timeout 300 "$1" clear --initiated-by mdm || rc=$?
+  fi
+  [[ $rc -eq 2 ]] || return "$rc"
+  run_with_timeout 300 "$1" clear
+}
+
 # Each slot accepts generic booleans plus only its own token.
 is_clear_token()        { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|clear|--clear) return 0;; *) return 1;; esac; }
 is_backfill_token()     { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|backfill|--backfill) return 0;; *) return 1;; esac; }
@@ -82,7 +97,7 @@ is_skip_managed_token() { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower
 
 if is_clear_token "${8:-}"; then
   CURRENT_STEP="clear"
-  if [[ -x "$HOOK" ]] && run_with_timeout 300 "$HOOK" clear; then
+  if [[ -x "$HOOK" ]] && clear_with_binary "$HOOK"; then
     echo "binary teardown complete"
   else
     echo "binary unavailable or failed; removing runtime files only"

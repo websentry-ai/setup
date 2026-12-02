@@ -4131,7 +4131,9 @@ def _sync_skills_once(api_key: str) -> None:
     if lock_fd is None:
         return
     try:
-        payload = json.dumps({'installed': installed_skill_report()})
+        # Both labels share this folder, so the gateway syncs claude-code and cowork as one skill set.
+        payload = json.dumps({'installed': installed_skill_report(),
+                              'app_label': os.environ.get('UNBOUND_SKILL_SYNC_APP_LABEL') or 'claude-code'})
         result = subprocess.run(
             ["curl", "-fsSL", "-X", "POST",
              "-H", f"Authorization: Bearer {api_key}",
@@ -4152,7 +4154,7 @@ def _sync_skills_once(api_key: str) -> None:
         _skills_lock_release(lock_fd)
 
 
-def _dispatch_skills_sync(api_key: str) -> None:
+def _dispatch_skills_sync(api_key: str, app_label: str = 'claude-code') -> None:
     # Detached: the blocking PreToolUse path must not wait on a reconcile.
     try:
         if not api_key:
@@ -4174,7 +4176,7 @@ def _dispatch_skills_sync(api_key: str) -> None:
             'stdout': subprocess.DEVNULL,
             'stderr': subprocess.DEVNULL,
             'close_fds': True,
-            'env': {**os.environ, 'UNBOUND_DEVICE_TOKEN': api_key},
+            'env': {**os.environ, 'UNBOUND_DEVICE_TOKEN': api_key, 'UNBOUND_SKILL_SYNC_APP_LABEL': app_label},
         }
         if os.name == 'nt':
             popen_kwargs['creationflags'] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -4450,7 +4452,7 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
             finally:
                 _skills_lock_release(prune_lock)
     if api_response.get('sync_skills'):
-        _dispatch_skills_sync(api_key)
+        _dispatch_skills_sync(api_key, _unbound_app_label(event))
 
     return transform_response_for_claude(api_response)
 
@@ -5204,7 +5206,7 @@ def _apply_prompt_skill_actions(event: Dict, api_response, api_key: str) -> None
                 finally:
                     _skills_lock_release(prune_lock)
         if api_response.get('sync_skills'):
-            _dispatch_skills_sync(api_key)
+            _dispatch_skills_sync(api_key, _unbound_app_label(event))
     except Exception as exc:
         log_error(f"prompt skill actions failed: {exc}", 'skill_injection')
 
@@ -12974,7 +12976,7 @@ def main():
             _dispatch_discovery()
             # The refresh's own Claude Code process: keep it out of the gateway and don't start another refresh.
             if not os.environ.get(CLAUDE_AI_CONNECTORS_REFRESH_ENV):
-                _dispatch_skills_sync(api_key)
+                _dispatch_skills_sync(api_key, _unbound_app_label(event))
                 # Compaction keeps the same process and connectors, and the session's map.
                 if event.get('source') != 'compact':
                     _dispatch_claude_ai_connectors_refresh(session_id or '')

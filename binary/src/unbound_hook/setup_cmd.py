@@ -56,7 +56,7 @@ USAGE = (
     "           [--backend-url <url>] [--gateway-url <url>] [--frontend-url <url>]\n"
     "           [--app_name <name>] [--backfill] [--tools t1,t2,...]\n"
     "           [--skip-managed-settings]   # claude-code only\n"
-    "           [--include-cowork]          # Claude Desktop content capture\n"
+    "           [--skip-cowork]             # leave Claude Desktop content capture off\n"
 )
 
 
@@ -69,7 +69,7 @@ def _parse_args(argv):
         "app_name": None,
         "backfill": False,
         "skip_managed_settings": False,
-        "include_cowork": False,
+        "skip_cowork": False,
         "tools": list(SETUP_TOOLS),
     }
     i = 0
@@ -95,8 +95,11 @@ def _parse_args(argv):
             # Read by the claude-code adapter alone; the other tools' managed
             # configs are unrelated to the Claude Code remote policy.
             opts["skip_managed_settings"] = True; i += 1
+        elif a == "--skip-cowork":
+            opts["skip_cowork"] = True; i += 1
         elif a == "--include-cowork":
-            opts["include_cowork"] = True; i += 1
+            # Capture is on by default now; still accepted so commands copied before then keep working.
+            i += 1
         elif a == "--tools" and i + 1 < len(argv):
             opts["tools"] = [t.strip() for t in argv[i + 1].split(",") if t.strip()]
             i += 2
@@ -242,7 +245,7 @@ def _tool_installed(tool, user_homes) -> bool:
 
 def _tool_reporter(opts, m, tool, api_key, **fields):
     """This tool's report call, kept in opts so run() can still report a setup that raises after it."""
-    report = functools.partial(_report, m, tool, api_key, **fields)
+    report = functools.partial(_report, m, tool, api_key, mdm_key=opts.get("api_key"), **fields)
     opts.setdefault("tool_reporters", {})[tool] = report
     return report
 
@@ -258,13 +261,16 @@ def _report_failed_setup(opts, tool, reason) -> tuple:
     return "deferred", reason
 
 
-def _report(m, tool, api_key, status, reason=None, installed=True, **fields):
+def _report(m, tool, api_key, status, reason=None, installed=True, mdm_key=None, **fields):
     """This tool's setup/complete call for the run; returns the (status, reason) it sent. Configured on a Mac
     without the tool (installed False, from the run's one check) reads skipped: its config is still written,
-    so the hook works once the tool arrives."""
+    so the hook works once the tool arrives. A receipt an earlier MDM clear left goes along as removal; an admin
+    removal's is first sent again with mdm_key, the run's admin key."""
     if status == "configured" and not installed:
         status, reason = "skipped", f"{m.TOOL_NAME} is not installed"
-    m.notify_setup_complete(api_key, _TOOL_TYPES[tool], status=status, reason=reason, **fields)
+    m.report_with_removal_receipt(_TOOL_TYPES[tool], lambda **removal: m.notify_setup_complete(
+        api_key, _TOOL_TYPES[tool], status=status, reason=reason, **fields, **removal),
+        mdm_key=mdm_key, backend_url=fields.get("backend_url"))
     return status, reason
 
 
@@ -1439,8 +1445,8 @@ def _install_antigravity_hooks_for_user(m, username, home_dir) -> bool:
 
 def _setup_claude_code(opts):
     m = _module("claude-code")
-    # Machine-wide and never raises, so it runs before the steps that can defer this tool.
-    if opts.get("include_cowork"):
+    # On by default; machine-wide and never raises, so it runs before the steps that can defer this tool.
+    if not opts.get("skip_cowork"):
         m.configure_cowork_content_capture()
     base, gateway = _normalized_urls(m, opts)
     device_id = m.get_device_identifier()
