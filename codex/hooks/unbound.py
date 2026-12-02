@@ -9440,7 +9440,8 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function or an EXIT trap may
     # end the shell with 0 part-way.
     if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
-            item[0] == 'func' or (item[0] == 'cmd' and _account_command_word(item[1]) == 'trap') for item in items):
+            item[0] == 'func' or (item[0] == 'cmd' and item[1] and (str(item[1][0]) == 'function'
+                                                       or _account_command_word(item[1]) == 'trap')) for item in items):
         return items
     links, i = [], len(items) - 1
     while i >= 0:
@@ -9810,8 +9811,8 @@ _CODEX_NOT_RUN_OUTPUTS = ('Command blocked by PreToolUse hook', 'Tool call block
 
 def _codex_exited_zero(output) -> bool:
     """Whether Codex's own header says the command exited 0; the command's output after it may print anything."""
-    header = str(output or '').split('Output:\n', 1)[0]
-    return re.search(r'^Process exited with code 0\s*$', header, re.MULTILINE) is not None
+    header, found, _ = str(output or '').partition('Output:\n')
+    return bool(found) and re.search(r'^Process exited with code 0\s*$', header, re.MULTILINE) is not None
 
 
 def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp: Optional[str] = None, session_cwd: Optional[str] = None) -> List[Dict]:

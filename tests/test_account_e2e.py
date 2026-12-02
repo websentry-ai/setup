@@ -862,9 +862,9 @@ def test_b13_a_push_chained_after_another_command_sends_its_repository_and_commi
     assert_no_secret(gateway)
 
 
-def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None):
-    """One Claude Code turn where each command in `failed` is reported through PostToolUseFailure, and any in
-    `responses` succeeds with that tool_response."""
+def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
+    """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
+    and any in `responses` succeeds with that tool_response."""
     session, t0 = str(uuid.uuid4()), datetime.now(timezone.utc)
     turn = Turn(HOOKS['claude-code'], env_for(sandbox, gateway), sandbox['project'])
     project = str(sandbox['project'])
@@ -875,7 +875,7 @@ def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=Non
               'message': {'role': 'user', 'content': PROMPT}}]
     for i, command in enumerate(commands):
         tool_id = 'toolu_fail_%02d' % i
-        call = {**base, 'tool_name': 'Bash', 'tool_input': {'command': command}, 'tool_use_id': tool_id}
+        call = {**base, 'tool_name': tool, 'tool_input': {'command': command}, 'tool_use_id': tool_id}
         if command in failed:
             turn.fire({**call, 'hook_event_name': 'PostToolUseFailure', 'error': 'Exit code 1'})
         else:
@@ -884,7 +884,7 @@ def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=Non
         lines += [
             {'type': 'assistant', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 2 + 2 * i),
              'uuid': 'a%d' % i, 'message': {'id': 'msg_%d' % i, 'role': 'assistant', 'model': 'claude-sonnet-4-5',
-                                             'content': [{'type': 'tool_use', 'id': tool_id, 'name': 'Bash',
+                                             'content': [{'type': 'tool_use', 'id': tool_id, 'name': tool,
                                                           'input': {'command': command}}],
                                              'usage': {'input_tokens': 10, 'output_tokens': 5}}},
             {'type': 'user', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 3 + 2 * i),
@@ -921,4 +921,11 @@ def test_b16_a_call_backgrounded_while_it_ran_is_not_read_as_exited_0(accounts, 
     command = 'npm run build && git push backup main'
     calls = _claude_turn_with_failures(accounts, gateway, [command], set(), responses={command: {
         'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False, 'backgroundTaskId': 'b1'}})
+    assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)
+
+
+def test_b17_a_claude_code_powershell_exit_0_is_not_read_as_the_chain_running(accounts, gateway):
+    """The PowerShell tool exits with $LASTEXITCODE, which stays 0 when a cmdlet fails and stops the chain."""
+    command = 'git status && Get-Item ./missing && git push backup main'
+    calls = _claude_turn_with_failures(accounts, gateway, [command], set(), tool='PowerShell')
     assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)

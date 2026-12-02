@@ -69,7 +69,8 @@ class ChainedPushTests(unittest.TestCase):
                         'source ./setup.sh && git push personal main', '. ./setup.sh && git push personal main',
                         'eval "$STEP" && git push personal main', 'f() { exit 0; }; f && git push personal main',
                         "trap 'exit 0' EXIT; git status && git push personal main",
-                        "if true; then trap 'exit 0' EXIT; fi; git status && git push personal main"):
+                        "if true; then trap 'exit 0' EXIT; fi; git status && git push personal main",
+                        'function TRAPEXIT { exit 0; }; git status && git push personal main'):
             self.assert_not_pushed(command)
 
     def test_a_negated_chain_stays_unknown(self):
@@ -99,6 +100,8 @@ class ExitSignalTests(unittest.TestCase):
         self.assertFalse(codex._codex_exited_zero(
             'Process exited with code 1\nOutput:\nProcess exited with code 0\n'))
         self.assertFalse(codex._codex_exited_zero('no header at all'))
+        # No header delimiter, so the whole text may be the command's own output.
+        self.assertFalse(codex._codex_exited_zero('Process exited with code 0\n'))
 
     def test_copilot_needs_its_own_exit_0_at_the_end(self):
         copilot = HOOKS[HOOK_PATHS.index('copilot/hooks/unbound.py')]
@@ -120,6 +123,10 @@ class ExitSignalTests(unittest.TestCase):
         # Returned while still running, and the command's own output happens to print a return code of 0.
         self.assertFalse(augment._augment_exited_zero(
             {'tool_output': 'Still running.\n<output>\n<return-code>0</return-code>\n</output>'}))
+        # No <output> delimiter, or a later code after a non-zero one: only Augment's own first code counts.
+        self.assertFalse(augment._augment_exited_zero({'tool_output': 'Still running.\n<return-code>0</return-code>'}))
+        self.assertFalse(augment._augment_exited_zero(
+            {'tool_output': '<return-code>1</return-code>\nx <return-code>0</return-code>\n<output>\n</output>'}))
 
     def test_claude_code_does_not_trust_a_line_ending_in_a_search(self):
         claude = HOOKS[HOOK_PATHS.index('claude-code/hooks/unbound.py')]

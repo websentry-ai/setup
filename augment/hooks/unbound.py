@@ -9240,7 +9240,8 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function or an EXIT trap may
     # end the shell with 0 part-way.
     if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
-            item[0] == 'func' or (item[0] == 'cmd' and _account_command_word(item[1]) == 'trap') for item in items):
+            item[0] == 'func' or (item[0] == 'cmd' and item[1] and (str(item[1][0]) == 'function'
+                                                       or _account_command_word(item[1]) == 'trap')) for item in items):
         return items
     links, i = [], len(items) - 1
     while i >= 0:
@@ -9618,8 +9619,9 @@ def _augment_call_ran(error) -> Optional[bool]:
 def _augment_exited_zero(ev: Dict) -> bool:
     """Whether a launch-process call waited and reported a return code of 0; one that returned while still running,
     or with an error, reports none."""
-    header = str(ev.get('tool_output') or '').split('<output>', 1)[0]
-    return not ev.get('tool_error') and re.search(r'<return-code>\s*0\s*</return-code>', header) is not None
+    header, found, _ = str(ev.get('tool_output') or '').partition('<output>')
+    code = re.search(r'<return-code>\s*(\d+)\s*</return-code>', header)
+    return bool(found) and not ev.get('tool_error') and code is not None and code.group(1) == '0'
 
 
 def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optional[str] = None) -> Optional[Dict]:

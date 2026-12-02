@@ -11079,7 +11079,8 @@ def _account_chain_ran(items: List[tuple]) -> List[tuple]:
     # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function or an EXIT trap may
     # end the shell with 0 part-way.
     if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
-            item[0] == 'func' or (item[0] == 'cmd' and _account_command_word(item[1]) == 'trap') for item in items):
+            item[0] == 'func' or (item[0] == 'cmd' and item[1] and (str(item[1][0]) == 'function'
+                                                       or _account_command_word(item[1]) == 'trap')) for item in items):
         return items
     links, i = [], len(items) - 1
     while i >= 0:
