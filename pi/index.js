@@ -1406,7 +1406,6 @@ function buildTurnLogBody(record, opts) {
       if (ts !== void 0) entry.ts = ts;
       const transfer = toolUseId === "" ? void 0 : opts?.transfers?.get(toolUseId);
       if (transfer !== void 0) entry.transfer = transfer;
-      Object.assign(entry, detectShell(entry.tool_name));
       return entry;
     });
   } catch {
@@ -1943,7 +1942,6 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import {
   closeSync,
   constants,
-  existsSync as existsSync2,
   fstatSync,
   mkdtempSync,
   openSync,
@@ -1960,8 +1958,6 @@ import { homedir as homedir2, tmpdir as tmpdir2, userInfo } from "node:os";
 import { basename, delimiter as delimiter2, dirname as dirname3, isAbsolute as isAbsolute3, join as join6, normalize, sep } from "node:path";
 var ALLOWED_RUNS = [
   ["ssh", "-G"],
-  ["route", "-n", "get"],
-  ["ip", "-o", "route", "get"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"],
   ["scutil", "--dns"]
 ];
@@ -2251,31 +2247,6 @@ var PS_ALIASES = {
   sv: "sessionvariable",
   rhv: "responseheadersvariable"
 };
-var TUNNEL = /^(utun|ipsec|tun|wg|wireguard|tailscale|zt|cscotun|gpd|vti|nordlynx)/;
-var VM_BRIDGE = /^(bridge1\d\d|vmenet|vmnet|vboxnet|docker|br-|veth|virbr|lxcbr|lxdbr|cni|podman|incusbr)/;
-var POINT_TO_POINT = /^(ppp|tap)/;
-var WINDOWS_TUNNEL = new RegExp(
-  "vpn|wintun|wireguard|tailscale|zerotier|anyconnect|globalprotect|pangp|fortinet|forticlient|juniper|pulse secure|ivanti|zscaler|netskope|openvpn|tap-windows|wan miniport \\((ikev2|l2tp|sstp|pptp)\\)|cloudflare warp|nordlynx|check point|sonicwall",
-  "i"
-);
-var WINDOWS_VM = /vethernet \((wsl|default switch|nat|internal)|host-only|vmnet|docker/i;
-var WINDOWS_POINT_TO_POINT = /wan miniport|teredo|isatap|ip-https/i;
-var WINDOWS_ROUTE = (address) => `$s = @(Find-NetRoute -RemoteIPAddress '${address}' -ErrorAction Stop); $r = $s[-1]; $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -IncludeHidden -ErrorAction SilentlyContinue; ($r.NextHop, $r.InterfaceAlias, $a.InterfaceDescription, $s[0].IPAddress) -join [char]9`;
-var REMOTE_ENV = [
-  "SSH_CONNECTION",
-  "SSH_CLIENT",
-  "SSH_TTY",
-  "CODESPACES",
-  "GITPOD_WORKSPACE_ID",
-  "CODER",
-  "CLOUD_SHELL",
-  "REMOTE_CONTAINERS",
-  "KUBERNETES_SERVICE_HOST",
-  "CI",
-  "CLAUDE_CODE_REMOTE",
-  "WSL_DISTRO_NAME"
-];
-var CONTAINER_FILES = ["/.dockerenv", "/run/.containerenv"];
 var ADDRESS_KINDS = [
   ["loopback", ["127.0.0.0/8", "0.0.0.0/32", "::1/128", "::/128"]],
   ["private", ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]],
@@ -5455,56 +5426,6 @@ function sameAddress(a, b) {
   const left = canonical(a);
   return left !== void 0 && left === canonical(b);
 }
-function routeArgv(address, platform2) {
-  if (platform2 === "win32") return ["powershell", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ROUTE(address)];
-  if (platform2 === "darwin") return ["route", "-n", "get", ...isIP(address) === 6 ? ["-inet6"] : [], address];
-  return ["ip", "-o", "route", "get", address];
-}
-function routeKind(out, address, platform2) {
-  let iface;
-  let own;
-  let gateway;
-  if (platform2 === "win32") {
-    const parts = out.trim().split("	");
-    if (parts.length !== 4 || parts[0] === "") return void 0;
-    const [hop = "", alias = "", description = "", source = ""] = parts;
-    const names = `${alias} ${description}`;
-    if (sameAddress(source, address) || WINDOWS_VM.test(names)) return "machine";
-    if (WINDOWS_TUNNEL.test(names)) return "vpn";
-    if (WINDOWS_POINT_TO_POINT.test(names)) return void 0;
-    return hop === "0.0.0.0" || hop === "::" ? "local" : "routed";
-  }
-  if (platform2 === "darwin") {
-    const fields = new Map(out.split(/\r?\n/).map((line) => {
-      const at = line.indexOf(":");
-      return at < 0 ? [line.trim(), ""] : [line.slice(0, at).trim(), line.slice(at + 1).trim()];
-    }));
-    const flags = (fields.get("flags") ?? "").replace(/^<|>$/g, "").split(",");
-    [iface, own, gateway] = [fields.get("interface") ?? "", flags.includes("LOCAL"), flags.includes("GATEWAY")];
-  } else {
-    const words2 = out.split(/\s+/).filter((w) => w !== "");
-    if (words2.length === 0 || ["unreachable", "blackhole", "prohibit", "throw"].includes(words2[0])) return void 0;
-    const dev = words2.slice(0, -1).indexOf("dev");
-    [iface, own, gateway] = [dev < 0 ? "" : words2[dev + 1], words2[0] === "local", words2.includes("via")];
-  }
-  if (iface === "") return void 0;
-  if (own || VM_BRIDGE.test(iface)) return "machine";
-  if (TUNNEL.test(iface)) return "vpn";
-  if (POINT_TO_POINT.test(iface)) return void 0;
-  return gateway ? "routed" : "local";
-}
-async function route(found, state) {
-  if (found.length === 0 || REMOTE_ENV.some((name) => state.env[name]) || state.containerFiles.some((f) => existsSync2(f))) {
-    return void 0;
-  }
-  const address = ipv4Mapped(found[0].split("%")[0]);
-  if (isIP(address) === 0) return void 0;
-  if (!state.routes.has(address)) {
-    const out = await run(routeArgv(address, state.platform), state, state.budgetMs / 2);
-    state.routes.set(address, out === void 0 ? void 0 : routeKind(out, address, state.platform));
-  }
-  return state.routes.get(address);
-}
 async function endpoint(raw, cwd, state, sure = true) {
   const [direction, rawDestination, sshOptions, dial, proxied] = raw;
   let lookup = sure && proxied !== true;
@@ -5529,8 +5450,7 @@ async function endpoint(raw, cwd, state, sure = true) {
   if (lookup && found.length > 0 && !(dial !== void 0 && dial[1].length > 0) && kind !== "loopback") {
     resolved = await completed(resolved, found, state);
   }
-  const via = lookup && (kind === "private" || kind === "cgnat") ? await route(found, state) : void 0;
-  const out = { host, resolved_host: resolved, address: kind, ...via === void 0 ? {} : { route: via } };
+  const out = { host, resolved_host: resolved, address: kind };
   return direction === "out" || direction === "in" ? { direction, ...out } : out;
 }
 async function transferOf(command2, cwd, state, sure = true) {
@@ -5580,13 +5500,10 @@ async function resolveTransfers(calls, cwd, opts = {}) {
       env: opts.env ?? process.env,
       now,
       deadline: now() + (opts.budgetMs ?? TURN_BUDGET_MS),
-      budgetMs: opts.budgetMs ?? TURN_BUDGET_MS,
       home: opts.home ?? accountHome(),
       sshHosts: /* @__PURE__ */ new Map(),
       addresses: /* @__PURE__ */ new Map(),
-      routes: /* @__PURE__ */ new Map(),
       platform: opts.platform ?? process.platform,
-      containerFiles: opts.containerFiles ?? CONTAINER_FILES,
       // Every call's input, so a turn that names an ssh config makes no ssh lookups.
       turnText: calls.map((call) => {
         try {

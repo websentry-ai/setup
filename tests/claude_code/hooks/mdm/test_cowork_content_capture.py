@@ -1,4 +1,4 @@
-"""--include-cowork turns on Cowork content capture in Claude Desktop's managed config.
+"""MDM onboarding turns on Cowork content capture in Claude Desktop's managed config unless --skip-cowork is passed.
 
 Each OS writer runs for real against a sandbox path: the plist or JSON file is read, merged and
 replaced on disk, and only reg.exe and killall are faked. Every failure must come back as
@@ -603,6 +603,13 @@ def main_run(monkeypatch):
     return run
 
 
-def test_main_runs_the_capture_only_when_asked(main_run):
-    assert main_run() == (False, [])
+def test_main_turns_capture_on_by_default(main_run):
+    assert main_run() == (False, [True])
+
+
+def test_main_skips_capture_with_skip_cowork(main_run):
+    assert main_run("--skip-cowork") == (False, [])
+
+
+def test_main_still_accepts_the_old_include_flag(main_run):
     assert main_run("--include-cowork") == (False, [True])
