@@ -9463,13 +9463,17 @@ def _account_folder_kept(command: Optional[str]) -> bool:
     change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
     try:
         items = _TransferLexer(command).read() if isinstance(command, str) else None
-        if items is None:
+        # PowerShell's `cd..` and `cd\` are functions, and `\` escapes in the shell reading, so they are matched as text.
+        if items is None or _ACCOUNT_POWERSHELL_UP.search(command):
             return False
         for kind, argv, *_rest in items:
             if kind == 'func':
                 return False
-            words = [word for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
-            if kind == 'cmd' and words and str(words[0]).lower() in _ACCOUNT_FOLDER_MOVERS:
+            words = [str(word) for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
+            # The command word comes after any `NAME=value` assignments and zsh's precommand modifiers.
+            while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in ('nocorrect', 'noglob')):
+                words = words[1:]
+            if kind == 'cmd' and words and words[0].lower() in _ACCOUNT_FOLDER_MOVERS:
                 return False
         return True
     except Exception:
@@ -9478,7 +9482,9 @@ def _account_folder_kept(command: Optional[str]) -> bool:
 
 _ACCOUNT_FOLDER_MOVERS = frozenset({
     'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
-    'push-location', 'pop-location'})
+    'push-location', 'pop-location', 'cd..', 'cd\\'})
+_ACCOUNT_POWERSHELL_UP = re.compile(r'(?<![\w.-])cd(?:\.\.|\\)', re.IGNORECASE)
+_ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
@@ -9809,6 +9815,13 @@ _CODEX_NOT_RUN_OUTPUTS = ('Command blocked by PreToolUse hook', 'Tool call block
                           'exec command rejected by user', 'rejected by user', 'Command denied by sandbox')
 
 
+def _codex_exited_zero(output) -> bool:
+    """Whether Codex's own header says the command exited 0; the command's output after it may print anything."""
+    header = str(output or '').split('Output:\n', 1)[0]
+    return re.search(r'^Process exited with code 0\s*$', header, re.MULTILINE) is not None
+
+
+
 def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp: Optional[str] = None, session_cwd: Optional[str] = None) -> List[Dict]:
     """Parse Codex transcript for function_call/function_call_output pairs.
 
@@ -9923,8 +9936,7 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 # A call with no output, or one blocked or rejected before it ran, is not looked up.
                 ran = call_id in function_outputs and not str(output).startswith(_CODEX_NOT_RUN_OUTPUTS)
                 transfer = _transfer(command, start, transfer_state) if ran else None
-                # Exited 0 only when Codex says so; output with no exit line says nothing about it.
-                succeeded = ran and re.search(r'Process exited with code 0\s*(?:\n|$)', str(output)) is not None
+                succeeded = ran and _codex_exited_zero(output)
                 accounts = _accounts(command, start, transfer_state, succeeded=succeeded) if ran else None
                 # Parse exec_command output format to extract clean stdout and exit_code
                 stdout = output

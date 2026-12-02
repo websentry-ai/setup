@@ -9321,13 +9321,17 @@ def _account_folder_kept(command: Optional[str]) -> bool:
     change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
     try:
         items = _TransferLexer(command).read() if isinstance(command, str) else None
-        if items is None:
+        # PowerShell's `cd..` and `cd\` are functions, and `\` escapes in the shell reading, so they are matched as text.
+        if items is None or _ACCOUNT_POWERSHELL_UP.search(command):
             return False
         for kind, argv, *_rest in items:
             if kind == 'func':
                 return False
-            words = [word for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
-            if kind == 'cmd' and words and str(words[0]).lower() in _ACCOUNT_FOLDER_MOVERS:
+            words = [str(word) for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
+            # The command word comes after any `NAME=value` assignments and zsh's precommand modifiers.
+            while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in ('nocorrect', 'noglob')):
+                words = words[1:]
+            if kind == 'cmd' and words and words[0].lower() in _ACCOUNT_FOLDER_MOVERS:
                 return False
         return True
     except Exception:
@@ -9336,7 +9340,9 @@ def _account_folder_kept(command: Optional[str]) -> bool:
 
 _ACCOUNT_FOLDER_MOVERS = frozenset({
     'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
-    'push-location', 'pop-location'})
+    'push-location', 'pop-location', 'cd..', 'cd\\'})
+_ACCOUNT_POWERSHELL_UP = re.compile(r'(?<![\w.-])cd(?:\.\.|\\)', re.IGNORECASE)
+_ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,

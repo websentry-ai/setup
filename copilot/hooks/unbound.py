@@ -11102,13 +11102,17 @@ def _account_folder_kept(command: Optional[str]) -> bool:
     change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
     try:
         items = _TransferLexer(command).read() if isinstance(command, str) else None
-        if items is None:
+        # PowerShell's `cd..` and `cd\` are functions, and `\` escapes in the shell reading, so they are matched as text.
+        if items is None or _ACCOUNT_POWERSHELL_UP.search(command):
             return False
         for kind, argv, *_rest in items:
             if kind == 'func':
                 return False
-            words = [word for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
-            if kind == 'cmd' and words and str(words[0]).lower() in _ACCOUNT_FOLDER_MOVERS:
+            words = [str(word) for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
+            # The command word comes after any `NAME=value` assignments and zsh's precommand modifiers.
+            while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in ('nocorrect', 'noglob')):
+                words = words[1:]
+            if kind == 'cmd' and words and words[0].lower() in _ACCOUNT_FOLDER_MOVERS:
                 return False
         return True
     except Exception:
@@ -11117,7 +11121,9 @@ def _account_folder_kept(command: Optional[str]) -> bool:
 
 _ACCOUNT_FOLDER_MOVERS = frozenset({
     'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
-    'push-location', 'pop-location'})
+    'push-location', 'pop-location', 'cd..', 'cd\\'})
+_ACCOUNT_POWERSHELL_UP = re.compile(r'(?<![\w.-])cd(?:\.\.|\\)', re.IGNORECASE)
+_ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
@@ -11443,6 +11449,12 @@ _ACCOUNT_TOOL_PATHS_MAX = 200
 # --- end account resolution ---
 
 
+def _copilot_exited_zero(result_content) -> bool:
+    """Whether a shell result ends with Copilot's own exit 0; an async or still-running call carries no exit."""
+    return str(result_content or '').rstrip().endswith('<exited with exit code 0>')
+
+
+
 def map_copilot_tool(name, args, result_content, shell_state=None, root_projects=None,
                      mcp_servers=None, mcp_server_name=None, mcp_tool_name=None, cwd=None, ran=True, failed=False):
     """Map a Copilot tool call to a cursor-style tool_use entry.
@@ -11500,7 +11512,8 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
             shell_state['transfer_dir'] = (start_dir if _account_folder_kept(script) else None) if failed else \
                 _transfer_next_cwd(script, start_dir)
             accounts = _accounts(script, start_dir, shell_state.setdefault(
-                'transfers', {'budget': 3.0} if RUNNING_CLOUD else {}), succeeded=not failed)
+                'transfers', {'budget': 3.0} if RUNNING_CLOUD else {}),
+                succeeded=not failed and _copilot_exited_zero(result_content))
     elif name in READ_TOOLS:
         file_path = args.get('filePath') or args.get('path') or args.get('file_path') or ''
         entry = {

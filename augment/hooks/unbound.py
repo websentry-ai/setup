@@ -9263,13 +9263,17 @@ def _account_folder_kept(command: Optional[str]) -> bool:
     change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
     try:
         items = _TransferLexer(command).read() if isinstance(command, str) else None
-        if items is None:
+        # PowerShell's `cd..` and `cd\` are functions, and `\` escapes in the shell reading, so they are matched as text.
+        if items is None or _ACCOUNT_POWERSHELL_UP.search(command):
             return False
         for kind, argv, *_rest in items:
             if kind == 'func':
                 return False
-            words = [word for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
-            if kind == 'cmd' and words and str(words[0]).lower() in _ACCOUNT_FOLDER_MOVERS:
+            words = [str(word) for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
+            # The command word comes after any `NAME=value` assignments and zsh's precommand modifiers.
+            while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in ('nocorrect', 'noglob')):
+                words = words[1:]
+            if kind == 'cmd' and words and words[0].lower() in _ACCOUNT_FOLDER_MOVERS:
                 return False
         return True
     except Exception:
@@ -9278,7 +9282,9 @@ def _account_folder_kept(command: Optional[str]) -> bool:
 
 _ACCOUNT_FOLDER_MOVERS = frozenset({
     'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
-    'push-location', 'pop-location'})
+    'push-location', 'pop-location', 'cd..', 'cd\\'})
+_ACCOUNT_POWERSHELL_UP = re.compile(r'(?<![\w.-])cd(?:\.\.|\\)', re.IGNORECASE)
+_ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
@@ -9616,6 +9622,14 @@ def _augment_call_ran(error) -> Optional[bool]:
     return False if _AUGMENT_NEVER_RAN.search(text) else None
 
 
+def _augment_exited_zero(ev: Dict) -> bool:
+    """Whether a launch-process call waited and reported a return code of 0; one that returned while still running,
+    or with an error, reports none."""
+    return not ev.get('tool_error') and re.search(
+        r'<return-code>\s*0\s*</return-code>', str(ev.get('tool_output') or '')) is not None
+
+
+
 def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optional[str] = None) -> Optional[Dict]:
     """Build the end-of-turn exchange for the audit endpoint from Augment's Stop
     event. With includeConversationData set (block-level Stop metadata), Augment
@@ -9673,9 +9687,8 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 if transfer:
                     shaped['transfer'] = transfer
                 if ran is not False:
-                    # No error at all is the only sign it exited 0; a non-zero exit carries its return code as one.
                     _with_accounts(shaped, _accounts(shaped['tool_input'].get('command'), start, transfer_state,
-                                                     sure=ran is True, succeeded=not ev.get('tool_error')),
+                                                     sure=ran is True, succeeded=_augment_exited_zero(ev)),
                                    transfer_state)
             elif _augment_call_ran(ev.get('tool_error')) is not False:
                 _account_tool_writes(shaped.get('tool_name'), shaped.get('tool_input'), transfer_state)

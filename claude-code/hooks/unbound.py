@@ -10939,13 +10939,17 @@ def _account_folder_kept(command: Optional[str]) -> bool:
     change folder — no cd, pushd, popd, source, eval, exec or function, nor their PowerShell names."""
     try:
         items = _TransferLexer(command).read() if isinstance(command, str) else None
-        if items is None:
+        # PowerShell's `cd..` and `cd\` are functions, and `\` escapes in the shell reading, so they are matched as text.
+        if items is None or _ACCOUNT_POWERSHELL_UP.search(command):
             return False
         for kind, argv, *_rest in items:
             if kind == 'func':
                 return False
-            words = [word for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
-            if kind == 'cmd' and words and str(words[0]).lower() in _ACCOUNT_FOLDER_MOVERS:
+            words = [str(word) for word in (argv or []) if word not in _ACCOUNT_COMPOUND_WORDS]
+            # The command word comes after any `NAME=value` assignments and zsh's precommand modifiers.
+            while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in ('nocorrect', 'noglob')):
+                words = words[1:]
+            if kind == 'cmd' and words and words[0].lower() in _ACCOUNT_FOLDER_MOVERS:
                 return False
         return True
     except Exception:
@@ -10954,7 +10958,9 @@ def _account_folder_kept(command: Optional[str]) -> bool:
 
 _ACCOUNT_FOLDER_MOVERS = frozenset({
     'cd', 'pushd', 'popd', 'chdir', 'source', '.', 'eval', 'exec', 'builtin', 'command', 'set-location', 'sl',
-    'push-location', 'pop-location'})
+    'push-location', 'pop-location', 'cd..', 'cd\\'})
+_ACCOUNT_POWERSHELL_UP = re.compile(r'(?<![\w.-])cd(?:\.\.|\\)', re.IGNORECASE)
+_ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
@@ -11280,6 +11286,21 @@ _ACCOUNT_TOOL_PATHS_MAX = 200
 # --- end account resolution ---
 
 
+# Claude Code reports exit 1 of a line ending in one of these as "no matches", not as a failure, so such a line's
+# PostToolUse does not prove it exited 0.
+_CLAUDE_EXIT_ONE_IS_NORMAL = frozenset({'grep', 'egrep', 'fgrep', 'rg', 'ag', 'diff', 'cmp', 'test', '[', '[[', 'find'})
+
+
+def _claude_exit_reinterpreted(command: Optional[str]) -> bool:
+    """Whether the last command of a line is one whose exit 1 Claude Code reports as success."""
+    try:
+        items = _TransferLexer(command).read() if isinstance(command, str) else None
+        last = [item for item in items or [] if item[0] == 'cmd' and item[1]]
+        return not last or str(last[-1][1][0]).rsplit('/', 1)[-1].lower() in _CLAUDE_EXIT_ONE_IS_NORMAL
+    except Exception:
+        return True
+
+
 def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str] = None, transcript_assistant_messages: Optional[List[str]] = None, model: Optional[str] = None, usage: Optional[Dict] = None, request_initialized: Optional[str] = None, request_completed: Optional[str] = None, cwd: Optional[str] = None, queued_prompts: Optional[List[str]] = None, agent_messages: Optional[List[str]] = None) -> Optional[Dict]:
     messages = []
     user_prompts = []
@@ -11373,7 +11394,9 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                 # Resolved from where the command STARTED, like the transfer above: _accounts replays the
                 # call's own cd, so the folder it ended in would move it a second time.
                 background = tool_input.get('run_in_background') is True
-                succeeded = not failed and not background and tool_response.get('interrupted') is not True
+                response = tool_response if isinstance(tool_response, dict) else {}
+                succeeded = not failed and not background and response.get('interrupted') is not True and \
+                    not response.get('returnCodeInterpretation') and not _claude_exit_reinterpreted(command)
                 accounts = _accounts(command, transfer_dir, transfer_state, succeeded=succeeded)
                 # A background call runs in its own shell; how far a failed one got, and so its folder, is not known
                 # unless nothing in it could move it.

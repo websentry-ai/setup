@@ -862,8 +862,9 @@ def test_b13_a_push_chained_after_another_command_sends_its_repository_and_commi
     assert_no_secret(gateway)
 
 
-def _claude_turn_with_failures(sandbox, gateway, commands, failed):
-    """One Claude Code turn where each command in `failed` is reported through PostToolUseFailure."""
+def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None):
+    """One Claude Code turn where each command in `failed` is reported through PostToolUseFailure, and any in
+    `responses` succeeds with that tool_response."""
     session, t0 = str(uuid.uuid4()), datetime.now(timezone.utc)
     turn = Turn(HOOKS['claude-code'], env_for(sandbox, gateway), sandbox['project'])
     project = str(sandbox['project'])
@@ -878,8 +879,8 @@ def _claude_turn_with_failures(sandbox, gateway, commands, failed):
         if command in failed:
             turn.fire({**call, 'hook_event_name': 'PostToolUseFailure', 'error': 'Exit code 1'})
         else:
-            turn.fire({**call, 'hook_event_name': 'PostToolUse', 'tool_response': {
-                'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False}})
+            turn.fire({**call, 'hook_event_name': 'PostToolUse', 'tool_response': (responses or {}).get(command, {
+                'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False})})
         lines += [
             {'type': 'assistant', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 2 + 2 * i),
              'uuid': 'a%d' % i, 'message': {'id': 'msg_%d' % i, 'role': 'assistant', 'model': 'claude-sonnet-4-5',
@@ -908,3 +909,15 @@ def test_b14b_a_push_after_a_failed_cd_stays_unknown(accounts, gateway):
     calls = _claude_turn_with_failures(accounts, gateway, commands, {'cd sub && npm test'})
     push = calls['git push backup main']
     assert 'pushed_repo' not in push and 'accounts' not in push, json.dumps(push, indent=2)
+
+
+def test_b15_claude_code_does_not_read_a_reinterpreted_exit_as_success(accounts, gateway):
+    """Claude Code reports exit 1 of a trailing grep as "no matches", so a commit that failed and stopped the push
+    still arrives as PostToolUse; that push, and one it reinterpreted outright, stay unknown."""
+    grep = 'git add -A && git commit -m x && git push backup main 2>&1 | grep -i error'
+    noted = 'git status && git push backup main'
+    calls = _claude_turn_with_failures(accounts, gateway, [grep, noted], set(), responses={noted: {
+        'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False,
+        'returnCodeInterpretation': 'No matches found'}})
+    for command in (grep, noted):
+        assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)

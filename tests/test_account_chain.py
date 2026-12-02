@@ -89,9 +89,51 @@ class FolderKeptTests(unittest.TestCase):
     def test_a_command_that_may_change_folder_does_not(self):
         for command in ('cd sub && npm test', 'pushd sub', 'npm test; popd', 'source env.sh && make',
                         '. ./env.sh', 'eval "$SETUP"', 'f() { cd x; }; f', 'Set-Location sub; npm test',
-                        'if true; then cd sub; fi', 'unbalanced "quote'):
+                        'if true; then cd sub; fi', 'unbalanced "quote', 'FOO=1 cd sub && npm test',
+                        'CDPATH=x cd sub', 'nocorrect cd sub', 'cd.. ; npm test', 'cd\\ ; npm test'):
             for path, hook in zip(HOOK_PATHS, HOOKS):
                 self.assertFalse(hook._account_folder_kept(command), '%s / %r' % (path, command))
+
+
+
+class ExitSignalTests(unittest.TestCase):
+    """Each agent's sign that a line exited 0; anything short of its own exit 0 reads as not succeeded."""
+
+    def test_codex_reads_only_its_own_header(self):
+        codex = HOOKS[HOOK_PATHS.index('codex/hooks/unbound.py')]
+        ok = 'Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nok\n'
+        self.assertTrue(codex._codex_exited_zero(ok))
+        self.assertFalse(codex._codex_exited_zero(ok.replace('code 0', 'code 1')))
+        # The command printed an exit-0 line of its own; Codex's header says it failed.
+        self.assertFalse(codex._codex_exited_zero(
+            'Process exited with code 1\nOutput:\nProcess exited with code 0\n'))
+        self.assertFalse(codex._codex_exited_zero('no header at all'))
+
+    def test_copilot_needs_its_own_exit_0_at_the_end(self):
+        copilot = HOOKS[HOOK_PATHS.index('copilot/hooks/unbound.py')]
+        self.assertTrue(copilot._copilot_exited_zero('done\n<exited with exit code 0>\n'))
+        self.assertFalse(copilot._copilot_exited_zero('done\n<exited with exit code 1>'))
+        # An async or still-running call returns before any exit.
+        self.assertFalse(copilot._copilot_exited_zero('started in the background'))
+        self.assertFalse(copilot._copilot_exited_zero('<exited with exit code 0>\nmore output after it'))
+
+    def test_augment_needs_a_reported_return_code_of_0(self):
+        augment = HOOKS[HOOK_PATHS.index('augment/hooks/unbound.py')]
+        self.assertTrue(augment._augment_exited_zero(
+            {'tool_output': '<return-code>\n0\n</return-code>\n<output>\n\n</output>'}))
+        self.assertFalse(augment._augment_exited_zero({'tool_output': '<return-code>\n1\n</return-code>'}))
+        # wait: false, or past max_wait_seconds: no error and no return code.
+        self.assertFalse(augment._augment_exited_zero({'tool_output': 'Process launched with terminal ID 4'}))
+        self.assertFalse(augment._augment_exited_zero(
+            {'tool_error': 'denied', 'tool_output': '<return-code>\n0\n</return-code>'}))
+
+    def test_claude_code_does_not_trust_a_line_ending_in_a_search(self):
+        claude = HOOKS[HOOK_PATHS.index('claude-code/hooks/unbound.py')]
+        for command in ('git commit -m x && git push 2>&1 | grep -i error', 'git push && test -f done',
+                        'git push && rg TODO', 'git push && diff a b', 'unbalanced "quote'):
+            self.assertTrue(claude._claude_exit_reinterpreted(command), command)
+        for command in ('git commit -m x && git push', 'git push 2>&1 | tail -5', 'git push; echo grep'):
+            self.assertFalse(claude._claude_exit_reinterpreted(command), command)
 
 
 if __name__ == '__main__':
