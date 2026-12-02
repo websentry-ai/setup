@@ -64,15 +64,31 @@ Each step runs in its own subprocess so a failure in one doesn't abort the
 others. A summary at the end lists which steps succeeded and which failed.
 """
 
-import json
+import sys
+
+# This runs as root, so drop the current and the script's folder from the import path before
+# importing anything else (os is not preloaded under -S).
+if __name__ == "__main__":
+    if not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)):
+        del sys.path[0]
+    sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+
 import os
+
+if __name__ == "__main__":
+    try:
+        _cwd = os.path.realpath(os.getcwd())
+        sys.path[:] = [p for p in sys.path if os.path.realpath(p) != _cwd]
+    except OSError:
+        pass
+
+import json
 import platform
 import random
 import shutil
 import signal
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.parse
@@ -236,7 +252,7 @@ def fetch_script(url: str) -> bytes:
     when curl fails (`$(…)` returns empty, `python3 -c ""` exits 0)."""
     # -q first: this download is executed as root, so it must not inherit
     # TLS-weakening defaults (e.g. `insecure`) from an ambient curlrc.
-    cmd = ["curl", "-q", "-fsSL", "--max-time", "30",
+    cmd = ["curl", "-q", "-fsSL", "--proto-redir", "=https", "--max-time", "30",
            "-H", "User-Agent: unbound-mdm-onboard/1.1", "--", url]
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=45)
@@ -264,11 +280,13 @@ def run_tool(name: str, url: str, args: list, env=None) -> bool:
         print(f"❌ [{name}] failed to download from {url}: {e}", file=sys.stderr)
         return False
 
-    fd, tmp_path = tempfile.mkstemp(
-        suffix=".py", prefix=f"unbound-mdm-{name.lower().replace(' ', '-')}-",
-    )
+    # A private directory, so no other local user can plant or swap the installer root runs.
+    tmp_dir = tempfile.mkdtemp(prefix=f"unbound-mdm-{name.lower().replace(' ', '-')}-")
+    tmp_path = os.path.join(tmp_dir, "setup.py")
     try:
-        with os.fdopen(fd, "wb") as f:
+        # O_EXCL: Windows mkdtemp before Python 3.12.4 doesn't restrict the folder.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(tmp_path, flags, 0o600), "wb") as f:
             f.write(script)
         # Use sys.executable so we run with the same Python that's executing
         # this wrapper — avoids `python3` vs `python` vs `py` PATH issues
@@ -278,7 +296,7 @@ def run_tool(name: str, url: str, args: list, env=None) -> bool:
                    else SUBPROCESS_TIMEOUT_SECONDS)
         try:
             result = subprocess.run(
-                [sys.executable, tmp_path] + args, timeout=timeout, env=env,
+                [sys.executable, "-I", tmp_path] + args, timeout=timeout, env=env,
             )
             return result.returncode == 0
         except subprocess.TimeoutExpired:
@@ -288,10 +306,7 @@ def run_tool(name: str, url: str, args: list, env=None) -> bool:
             )
             return False
     finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _terminate_discovery_tree(proc, grace: int = DISCOVERY_KILL_GRACE_SECONDS) -> None:
