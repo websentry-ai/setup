@@ -43,6 +43,9 @@ class Run:
         self.stub("write_unbound_config_for_user", True)
         self.stub("detect_install_state", "fresh")
         self.stub("hook_script_hash", "h" * 64)
+        # Writes Claude Desktop's machine-wide config; covered on its own in the claude-code mdm tests.
+        if hasattr(m, "configure_cowork_content_capture"):
+            self.stub("configure_cowork_content_capture", "skipped")
         monkeypatch.setattr(m, "notify_setup_complete", lambda key, tool_type, **k: self.reports.append(
             dict(k, api_key=key, tool_type=tool_type)))
         monkeypatch.setattr(m, "tool_installed", lambda homes, *a, **k: self.installed)

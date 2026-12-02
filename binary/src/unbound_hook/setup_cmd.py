@@ -56,7 +56,7 @@ USAGE = (
     "           [--backend-url <url>] [--gateway-url <url>] [--frontend-url <url>]\n"
     "           [--app_name <name>] [--backfill] [--tools t1,t2,...]\n"
     "           [--skip-managed-settings]   # claude-code only\n"
-    "           [--include-cowork]          # Claude Desktop content capture\n"
+    "           [--skip-cowork]             # leave Claude Desktop content capture off\n"
 )
 
 
@@ -69,7 +69,7 @@ def _parse_args(argv):
         "app_name": None,
         "backfill": False,
         "skip_managed_settings": False,
-        "include_cowork": False,
+        "skip_cowork": False,
         "tools": list(SETUP_TOOLS),
     }
     i = 0
@@ -95,8 +95,11 @@ def _parse_args(argv):
             # Read by the claude-code adapter alone; the other tools' managed
             # configs are unrelated to the Claude Code remote policy.
             opts["skip_managed_settings"] = True; i += 1
+        elif a == "--skip-cowork":
+            opts["skip_cowork"] = True; i += 1
         elif a == "--include-cowork":
-            opts["include_cowork"] = True; i += 1
+            # Capture is on by default now; still accepted so commands copied before then keep working.
+            i += 1
         elif a == "--tools" and i + 1 < len(argv):
             opts["tools"] = [t.strip() for t in argv[i + 1].split(",") if t.strip()]
             i += 2
@@ -1439,8 +1442,8 @@ def _install_antigravity_hooks_for_user(m, username, home_dir) -> bool:
 
 def _setup_claude_code(opts):
     m = _module("claude-code")
-    # Machine-wide and never raises, so it runs before the steps that can defer this tool.
-    if opts.get("include_cowork"):
+    # On by default; machine-wide and never raises, so it runs before the steps that can defer this tool.
+    if not opts.get("skip_cowork"):
         m.configure_cowork_content_capture()
     base, gateway = _normalized_urls(m, opts)
     device_id = m.get_device_identifier()
