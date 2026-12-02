@@ -12,9 +12,19 @@ on:
   push:
     branches: [staging, main]
 
+# A newer push to the same PR makes the older run moot; other runs get their own group, so none is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
+  test-shard:
+    name: test-shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -24,18 +34,42 @@ jobs:
           python-version: "3.12"
 
       - name: Install pytest
-        run: pip install pytest==9.0.2
+        run: pip install pytest==9.0.2 pytest-xdist==3.8.0
 
       # The repo-gate fixtures run `git init` in a temp dir; nothing commits, so
       # no identity is needed. This only silences the default-branch hint.
       - name: Quiet the git default-branch hint
         run: git config --global init.defaultBranch main
 
-      # Runs `tests` and `binary/tests` per pytest.ini. The binary parity cases
-      # skip themselves when no signed binary is present, which is the case here;
-      # the release workflow runs them against the real build.
+      # Runs this shard's part of `tests` and `binary/tests` (pytest.ini), split by
+      # tests/test_durations.json in tests/conftest.py. Four workers: the public-repo
+      # runners have 4 vCPUs. The binary parity cases skip themselves without a
+      # signed binary; the release workflow runs them against the real build.
       - name: Run the test suite
-        run: python -m pytest -q
+        env:
+          TEST_SHARD_INDEX: ${{ matrix.shard }}
+          TEST_SHARD_TOTAL: ${{ strategy.job-total }}
+          TEST_DURATIONS_OUT: test-durations-${{ matrix.shard }}.json
+        run: python -m pytest -q -n 4
+
+      # Refresh tests/test_durations.json from these with tests/update_test_durations.py when shards drift apart.
+      - name: Upload test durations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-durations-${{ matrix.shard }}
+          path: test-durations-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # One stable check name for branch protection to require, however many shards run.
+  test:
+    needs: test-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All shards passed
+        run: '[ "${{ needs.test-shard.result }}" = "success" ]'
 
   # Hooks also run on Windows laptops. The full suite assumes POSIX shells, so
   # this job runs the suites that cover repo and branch capture on Windows paths,
