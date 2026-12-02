@@ -253,10 +253,11 @@ def fetch_script(url: str) -> bytes:
     return body
 
 
-def run_tool(name: str, url: str, args: list) -> bool:
+def run_tool(name: str, url: str, args: list, env=None) -> bool:
     """Downloads and runs one per-tool MDM script in its own subprocess. Each
     tool gets a fresh interpreter so module-level globals (DEBUG flags, cached
-    config, …) can't leak between tools. Returns True on success."""
+    config, …) can't leak between tools. env, when given, is the child's whole
+    environment. Returns True on success."""
     try:
         script = fetch_script(url)
     except Exception as e:
@@ -277,7 +278,7 @@ def run_tool(name: str, url: str, args: list) -> bool:
                    else SUBPROCESS_TIMEOUT_SECONDS)
         try:
             result = subprocess.run(
-                [sys.executable, tmp_path] + args, timeout=timeout,
+                [sys.executable, tmp_path] + args, timeout=timeout, env=env,
             )
             return result.returncode == 0
         except subprocess.TimeoutExpired:
@@ -609,6 +610,9 @@ def parse_args(argv: list) -> tuple:
             is_clear = True
         mdm_args.append(token)
         i += 1
+    # Each installer reports an unattended root clear with this flag as an admin removal.
+    if is_clear and "--initiated-by" not in mdm_args:
+        mdm_args += ["--initiated-by", "mdm"]
     return api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings
 
 
@@ -888,6 +892,17 @@ def main() -> int:
         return 1
 
     api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings = parse_args(args)
+    # onboard.ps1 hands the admin key over in env; it leaves env before anything runs.
+    mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None) or api_key
+    # Each clear gets the admin key in its env, never on argv, with the admin's backend, the only place the clear
+    # sends it; no other child gets either.
+    tool_env = None
+    if is_clear and mdm_key:
+        tool_env = {**os.environ, "UNBOUND_MDM_KEY": mdm_key}
+        if backend_url:
+            tool_env["UNBOUND_MDM_BACKEND_URL"] = backend_url
+    if is_clear and "--api-key" in mdm_args:
+        del mdm_args[mdm_args.index("--api-key"):mdm_args.index("--api-key") + 2]
 
     # Validate flags. --clear short-circuits the key checks: nothing to
     # authenticate, just remove the configuration.
@@ -923,7 +938,7 @@ def main() -> int:
         print(f"\n{'=' * 60}\n[{name}] MDM setup\n{'=' * 60}\n")
         tool_args = tool_arguments(mdm_args, supports_backfill, supports_skip_settings,
                                    skip_managed_settings)
-        if not run_tool(name, url, tool_args):
+        if not run_tool(name, url, tool_args, env=tool_env):
             failures.append(name)
         else:
             installed.append(url)
@@ -935,7 +950,7 @@ def main() -> int:
     if is_clear or should_install_pi():
         print(f"\n{'=' * 60}\n[{pi_name}] MDM setup\n{'=' * 60}\n")
         pi_args = tool_arguments(mdm_args, pi_backfill, pi_skip_settings, skip_managed_settings)
-        if not run_tool(pi_name, pi_url, pi_args):
+        if not run_tool(pi_name, pi_url, pi_args, env=tool_env):
             failures.append(pi_name)
         else:
             installed.append(pi_url)
