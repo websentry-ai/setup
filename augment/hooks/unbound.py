@@ -9233,8 +9233,9 @@ def _account_command_word(argv) -> str:
 
 
 def _account_may_end_with_0(argv) -> bool:
-    """Whether a step could end the shell with 0 before the steps after it: it defines a function, its command is only
-    known at run time, or it exits, sources or evals (an exit with a literal non-zero status cannot)."""
+    """Whether a step could end the shell with 0 before the steps after it: it defines a function, its command is not a
+    plain name (a variable, a substitution, a wrapper option), or it exits, sources, evals or aliases (an exit with a
+    literal non-zero status cannot)."""
     words = [str(word) for word in (argv or [])]
     while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
                      or words[0] in _ACCOUNT_COMPOUND_WORDS):
@@ -9244,7 +9245,7 @@ def _account_may_end_with_0(argv) -> bool:
     if not words:
         return False
     name = words[0].rsplit('/', 1)[-1].lower()
-    if name.startswith('$') or '\x00' in name:
+    if not _ACCOUNT_PLAIN_NAME.match(name):
         return True
     if name in ('exit', 'return', 'logout') and len(words) > 1 and words[1].isdigit():
         return int(words[1]) % 256 == 0
@@ -9299,7 +9300,9 @@ _ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
 _ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
 # The steps that may end the shell, or run code that does, with status 0.
 _ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
-                                   'invoke-expression', 'trap', 'bye'})
+                                   'invoke-expression', 'trap', 'bye',
+                                   'alias'})
+_ACCOUNT_PLAIN_NAME = re.compile(r'^(?:[a-z0-9_][a-z0-9_.+-]*|\[\[?)$')
 
 
 def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,

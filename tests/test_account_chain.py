@@ -83,12 +83,21 @@ class ChainedPushTests(unittest.TestCase):
                         '{ function f { exit 0; }; }; f && git push personal main',
                         'x=1 function f { exit 0; }; f && git push personal main',
                         'X=exit; git status && $X 0 && git push personal main',
-                        'git status && "$DONE" && git push personal main', '$(echo exit) 0 && git push personal main'):
+                        'git status && "$DONE" && git push personal main', '$(echo exit) 0 && git push personal main',
+                        'X=xit; git status && e$X 0 && git push personal main',
+                        'git status && command -p exit 0 && git push personal main',
+                        "alias x='exit 0'\nx && git push personal main"):
             self.assert_not_pushed(command)
 
     def test_an_exit_with_a_non_zero_status_does_not_block_the_push(self):
         """`cd dir || exit 1` cannot end the line with 0, so the chain after it still resolves."""
         self.assert_pushed('cd . || exit 1\ngit status && git push personal main')
+
+    def test_ordinary_steps_before_the_push_do_not_block_it(self):
+        for command in ('[ -d .git ] && git status && git push personal main',
+                        'npm test && ./scripts/check.sh && python3 -m pytest -q && git push personal main',
+                        'LC_ALL=C git status && env FOO=1 git log -1 && git push personal main'):
+            self.assert_pushed(command)
 
     def test_a_negated_chain_stays_unknown(self):
         self.assert_not_pushed('git status && ! git push personal main')
