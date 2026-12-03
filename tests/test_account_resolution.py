@@ -23,12 +23,11 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = 'db557b6bda758793d6bfd53679bfdf1a2f4ff8d7c010c8063d0beeb6d2d151d7'
+BLOCK_SHA256 = '2ac0e1f2325575d2062c1b946f2525efe4680076452fa1dd30512e02bfe06954'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
-# A `git` stand-in: answers `config --get`, `config --name-only --list`, `remote get-url --push` and `symbolic-ref`
-# from FAKE_GIT_ANSWERS,
+# A `git` stand-in: answers `config --get`, `remote get-url --push` and `symbolic-ref` from FAKE_GIT_ANSWERS,
 # honours GIT_CONFIG_GLOBAL as git does, and logs every call.
 FAKE_GIT = '''#!{python}
 import json, os, re, sys
@@ -67,13 +66,6 @@ if args[:2] == ['config', '--get']:
         print(answers[name])
         sys.exit(0)
     sys.exit(1)
-if args[:3] == ['config', '--name-only', '--list']:
-    # Key names only, as git lists them: every dotted answer and every indexed key.
-    for key in sorted(k for k in answers if '.' in k):
-        print(key.lower())
-    for n in range(int(os.environ.get('GIT_CONFIG_COUNT') or 0)):
-        print(os.environ.get('GIT_CONFIG_KEY_%d' % n, '').lower())
-    sys.exit(0)
 if args[:2] == ['remote', '-v']:
     # The checkout's remotes, from FAKE_GIT_ANSWERS['remote.<name>.url'], listed by name as git does.
     for key in sorted(k for k in answers if k.startswith('remote.') and k.endswith('.url')):
@@ -230,16 +222,17 @@ class AccountResolutionTests(unittest.TestCase):
             self.assertNotIn('/app/', resolved['pushed_repo'], path)
             self.assertFalse(resolved['pushed_repo'].endswith('/'), path)
 
-    def test_the_committer_identity_is_a_separate_fact_from_the_repository(self):
+    def test_a_push_carries_its_repository_and_no_committer_email(self):
         for path, resolved in self.each('git push personal main'):
-            self.assertEqual(resolved['accounts'],
-                             [{'platform': 'git', 'email': 'jdoe@gmail.com', 'source': 'command'}], path)
-            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
+            self.assertEqual(resolved, {'pushed_repo': 'jdoe-dev/app', 'pushed_remote': 'personal'}, path)
+        self.assertNotIn(['git', 'config', '--get', 'user.email'], self.runs())
 
-    def test_a_commit_carries_the_committer_identity_and_no_repository(self):
-        for path, resolved in self.each('git commit -m "wip"'):
-            self.assertEqual(resolved, {'accounts': [{'platform': 'git', 'email': 'jdoe@gmail.com',
-                                                      'source': 'command'}]}, path)
+    def test_a_commit_resolves_nothing_and_reads_no_git_config(self):
+        """The committer email is personal data nothing reads, so it is neither looked up nor sent."""
+        for command in ('git commit -m "wip"', 'git commit -m one && git merge feature', 'git pull'):
+            for path, resolved in self.each(command):
+                self.assertIsNone(resolved, '%s / %s' % (path, command))
+        self.assertEqual([argv for argv in self.runs() if argv[:2] == ['git', 'config']], [])
 
     def test_a_purely_local_git_call_resolves_nothing_and_runs_nothing(self):
         for path, resolved in self.each('git status --short'):
@@ -260,11 +253,6 @@ class AccountResolutionTests(unittest.TestCase):
     def test_a_repo_url_names_the_host_it_points_at(self):
         for path, resolved in self.each('gh pr view --repo https://github.acme.com/acme/app'):
             self.assertEqual(resolved['accounts'][0]['host'], 'github.acme.com', path)
-
-    def test_an_unset_committer_identity_resolves_to_unknown(self):
-        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps({'branch': 'main'})}):
-            for path, resolved in self.each('git commit -m wip'):
-                self.assertIsNone(resolved, path)
 
     def test_a_token_in_the_environment_leaves_the_login_unknown(self):
         with patch.dict(os.environ, {'GH_TOKEN': FAKE_TOKEN}):
@@ -289,11 +277,11 @@ class AccountResolutionTests(unittest.TestCase):
                 self.assertIsNone(resolved, path)
 
     def test_an_unreadable_indexed_config_pair_refuses_the_lookup(self):
-        """A substituted GIT_CONFIG_KEY_n may override the committer, so nothing is read from the file instead."""
-        for command in ('GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$(cat k) GIT_CONFIG_VALUE_0=me@x.com git commit -m a',
-                        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email GIT_CONFIG_VALUE_0=$(cat v) git commit -m a'):
+        """A substituted GIT_CONFIG_KEY_n may override where a push goes, so nothing is read from the file instead."""
+        for command in ('GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$(cat k) GIT_CONFIG_VALUE_0=personal git push',
+                        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.pushDefault GIT_CONFIG_VALUE_0=$(cat v) git push'):
             for path, resolved in self.each(command):
-                self.assertNotIn('accounts', resolved or {}, '%s / %s' % (path, command))
+                self.assertNotIn('pushed_repo', resolved or {}, '%s / %s' % (path, command))
         self.assertEqual([argv for argv in self.runs() if argv[:2] == ['git', 'config']], [])
 
     # -- the push remote follows git's own order -------------------------------
@@ -309,29 +297,18 @@ class AccountResolutionTests(unittest.TestCase):
 
     def test_an_explicitly_unset_variable_does_not_fall_back_to_the_hooks_own(self):
         """`env -u` and `unset` leave the shell without it, which is not the same as never having had it."""
-        with patch.dict(os.environ, {'GIT_COMMITTER_EMAIL': 'hook@example.com'}):
-            for path, resolved in self.each('env -u GIT_COMMITTER_EMAIL git commit -m wip'):
-                self.assertEqual(resolved['accounts'][0]['email'], 'jdoe@gmail.com', path)
+        other = Path(self.home, 'hook.gitconfig')
+        other.write_text('[remote]\n    pushDefault = personal\n')
+        with patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(other)}):
+            for path, resolved in self.each('env -u GIT_CONFIG_GLOBAL git push'):
+                self.assertEqual(resolved['pushed_repo'], 'acme/app', path)
 
     def test_nothing_is_looked_up_from_a_folder_we_do_not_know(self):
         """git reads its configuration from the folder it runs in, so an unknown folder resolves nothing."""
         for path, hook in zip(HOOK_PATHS, HOOKS):
-            resolved = hook._accounts('git commit -m wip', None, {})
+            resolved = hook._accounts('git push personal main', None, {})
             self.assertIsNone(resolved, path)
         self.assertEqual(self.runs(), [])
-
-    def test_a_subcommands_own_option_is_not_read_as_gits(self):
-        """`git commit -C <commit>` reuses that commit's message; it is not git's global `-C <dir>`."""
-        for path, resolved in self.each('git commit -C HEAD~1 --amend'):
-            self.assertEqual(resolved['accounts'][0]['email'], 'jdoe@gmail.com', path)
-        # Nothing ran in a folder the option named, because it never named one.
-        for entry in self._run_entries():
-            self.assertEqual(os.path.realpath(entry['cwd']), os.path.realpath(self.repo))
-
-    def test_a_committer_identity_set_from_a_substitution_is_unknown(self):
-        """It is set to something this process cannot see, which is not the same as unset."""
-        for path, resolved in self.each('GIT_COMMITTER_EMAIL=$(id -un)@acme.com git commit -m wip'):
-            self.assertIsNone(resolved, path)
 
     def test_a_token_with_a_literal_prefix_and_a_substitution_is_still_a_token(self):
         for path, resolved in self.each('GH_TOKEN=gho_$(cat ~/.suffix) gh pr list'):
@@ -353,12 +330,12 @@ class AccountResolutionTests(unittest.TestCase):
 
     def test_a_config_steering_variable_we_cannot_read_refuses_the_lookup(self):
         """A substituted `GIT_CONFIG_GLOBAL` would make git answer from the default file instead."""
-        for path, resolved in self.each('GIT_CONFIG_GLOBAL=$(mktemp) git commit -m wip'):
+        for path, resolved in self.each('GIT_CONFIG_GLOBAL=$(mktemp) git push'):
             self.assertIsNone(resolved, path)
         self.assertEqual(self.runs(), [])
 
-    def test_an_override_we_cannot_read_leaves_the_identity_unknown(self):
-        for path, resolved in self.each('git --config-env=user.email=MISSING commit -m wip'):
+    def test_an_override_we_cannot_read_leaves_the_push_unknown(self):
+        for path, resolved in self.each('git --config-env=branch.main.pushRemote=MISSING push'):
             self.assertIsNone(resolved, path)
 
     def test_a_named_repository_is_not_resolved_against_this_folders_remote(self):
@@ -372,9 +349,8 @@ class AccountResolutionTests(unittest.TestCase):
     def test_gits_environment_configuration_steers_the_lookup(self):
         """`GIT_CONFIG_COUNT` with indexed pairs is how git takes configuration from the environment."""
         for path, resolved in self.each(
-                'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email GIT_CONFIG_VALUE_0=env@acme.com '
-                'git commit -m wip'):
-            self.assertEqual(resolved['accounts'][0]['email'], 'env@acme.com', path)
+                'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.pushDefault GIT_CONFIG_VALUE_0=personal git push'):
+            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_the_checkouts_remote_outranks_gh_host(self):
         """gh reads the repository's own remote before falling back to GH_HOST."""
@@ -389,33 +365,18 @@ class AccountResolutionTests(unittest.TestCase):
         """`unset GIT_CONFIG_GLOBAL` must not share an answer with a call that never had it."""
         hook = HOOKS[0]
         state = {}
-        self.resolve(hook, 'git commit -m one', state)
-        self.resolve(hook, 'unset GIT_CONFIG_GLOBAL; git commit -m two', state)
-        # Asked again rather than answered from the first call's memo. (Each call reads committer.email
-        # then user.email, so one lookup per call is two commands.)
-        asked = [call for call in self.runs() if call[-1] == 'user.email']
+        self.resolve(hook, 'git push', state)
+        self.resolve(hook, 'unset GIT_CONFIG_GLOBAL; git push', state)
+        # Asked again rather than answered from the first call's memo.
+        asked = [call for call in self.runs() if call[-1] == 'remote.pushDefault']
         self.assertEqual(len(asked), 2, self.runs())
 
-    def test_the_committer_email_setting_comes_before_user_email(self):
-        """git gives `committer.email` precedence over `user.email`."""
-        answers = {'user.email': 'base@example.com', 'committer.email': 'actual@example.com', 'branch': 'main'}
-        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': __import__('json').dumps(answers)}):
-            for path, resolved in self.each('git commit -m wip'):
-                self.assertEqual(resolved['accounts'][0]['email'], 'actual@example.com', path)
-
     def test_an_explicitly_empty_git_config_global_is_not_the_default_file(self):
-        """Set empty, git reads no global file; the walk cannot tell that from `unset`, so the committer is unknown."""
-        for command in ('GIT_CONFIG_GLOBAL= git commit -m wip', 'GIT_CONFIG_GLOBAL="" git commit -m wip',
-                        'export GIT_CONFIG_SYSTEM=; git commit -m wip'):
+        """Set empty, git reads no global file; the walk cannot tell that from `unset`, so the push is unknown."""
+        for command in ('GIT_CONFIG_GLOBAL= git push', 'GIT_CONFIG_GLOBAL="" git push',
+                        'export GIT_CONFIG_SYSTEM=; git push'):
             for path, resolved in self.each(command):
-                self.assertNotIn('accounts', resolved or {}, '%s / %s' % (path, command))
-
-    def test_an_explicit_identity_survives_a_switch_that_drops_the_same_configured_one(self):
-        """The second commit named its committer outright, so the later config write does not unsettle it."""
-        command = ('git commit -m one; GIT_COMMITTER_EMAIL=jdoe@gmail.com git commit -m two; '
-                   'git config user.email jdoe@gmail.com')
-        for path, resolved in self.each(command):
-            self.assertEqual(resolved['accounts'][0]['email'], 'jdoe@gmail.com', path)
+                self.assertNotIn('pushed_repo', resolved or {}, '%s / %s' % (path, command))
 
     def test_a_powershell_assignment_resolves_nothing_but_its_switch_still_counts(self):
         for path, hook in zip(HOOK_PATHS, HOOKS):
@@ -434,32 +395,35 @@ class AccountResolutionTests(unittest.TestCase):
             self.assertEqual(before.get('accounts'), [], path)
 
     def test_an_unexpanded_variable_is_never_an_identity_or_a_config_file(self):
-        """The walk leaves `$EMAIL` as text; git sees whatever it expands to, so the committer is unknown."""
-        for command in ('GIT_COMMITTER_EMAIL=$EMAIL git commit -m a', 'GIT_COMMITTER_EMAIL="${EMAIL}" git commit -m a',
-                        'git -c user.email=$EMAIL commit -m a', 'GIT_CONFIG_GLOBAL=$CFG git commit -m a'):
+        """The walk leaves `$REMOTE` as text; git sees whatever it expands to, so where the push went is unknown."""
+        for command in ('git -c branch.main.pushRemote=$REMOTE push', 'GIT_CONFIG_GLOBAL=$CFG git push',
+                        'GH_HOST=$HOST gh api user'):
             for path, resolved in self.each(command):
-                self.assertNotIn('accounts', resolved or {}, '%s / %s' % (path, command))
+                self.assertIsNone(resolved, '%s / %s' % (path, command))
 
     def test_a_configured_value_is_read_as_git_prints_it(self):
         """git's output is final, so a `$` in it is literal; a value that is not one word is unknown, not absent."""
         answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
-        answers['user.email'] = 'build$bot@example.com'
+        answers['remote.pushDefault'] = 'build$bot'
+        answers['remote.build$bot'] = 'https://github.com/acme/bot.git'
         with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
-            for path, resolved in self.each('git commit -m a'):
-                self.assertEqual(resolved['accounts'][0]['email'], 'build$bot@example.com', path)
-        for committer in ('Build Bot', 'build@example.com\nother@example.com'):
-            answers['committer.email'] = committer
+            for path, resolved in self.each('git push'):
+                self.assertEqual(resolved['pushed_repo'], 'acme/bot', path)
+        for remote in ('Build Bot', 'personal\norigin'):
+            answers['remote.pushDefault'] = remote
             with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
-                for path, resolved in self.each('git commit -m a'):
-                    self.assertNotIn('accounts', resolved or {}, '%s / %r' % (path, committer))
+                for path, resolved in self.each('git push'):
+                    self.assertNotIn('pushed_repo', resolved or {}, '%s / %r' % (path, remote))
 
     def test_a_variable_the_shell_unset_does_not_reach_the_lookup(self):
         """Removing it from the child's environment, not just from our own reading of it."""
         other = Path(self.home, 'hook.gitconfig')
-        other.write_text('[user]\n    email = hook@example.com\n')
+        other.write_text('[remote]\n    pushDefault = personal\n')
         with patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(other)}):
-            for path, resolved in self.each('unset GIT_CONFIG_GLOBAL; git commit -m wip'):
-                self.assertEqual(resolved['accounts'][0]['email'], 'jdoe@gmail.com', path)
+            for path, resolved in self.each('git push'):
+                self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
+            for path, resolved in self.each('unset GIT_CONFIG_GLOBAL; git push'):
+                self.assertEqual(resolved['pushed_repo'], 'acme/app', path)
 
     def test_an_optional_value_flag_does_not_swallow_the_remote(self):
         """`--force-with-lease` takes an optional value, so bare the next word is the remote."""
@@ -471,9 +435,9 @@ class AccountResolutionTests(unittest.TestCase):
             self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_a_config_env_override_is_honoured(self):
-        """`--config-env=user.email=VAR` names a configuration value held in a variable."""
-        for path, resolved in self.each('VAR=ci@acme.com git --config-env=user.email=VAR commit -m wip'):
-            self.assertEqual(resolved['accounts'][0]['email'], 'ci@acme.com', path)
+        """`--config-env=branch.main.pushRemote=VAR` names a configuration value held in a variable."""
+        for path, resolved in self.each('VAR=personal git --config-env=branch.main.pushRemote=VAR push'):
+            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_a_push_naming_no_remote_and_no_setting_uses_origin(self):
         for path, resolved in self.each('git push'):
@@ -489,17 +453,21 @@ class AccountResolutionTests(unittest.TestCase):
         never used.
         """
         other = Path(self.home, 'work.gitconfig')
-        other.write_text('[user]\n    email = jdoe@acme.com\n')
+        other.write_text('[remote]\n    pushDefault = personal\n')
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
             self.resolve(hook, 'export GIT_CONFIG_GLOBAL=%s' % other, state)
-            self.resolve(hook, 'export GIT_COMMITTER_EMAIL=ci@acme.com', state)
-            resolved = self.resolve(hook, 'git commit -m wip', state)
-            self.assertEqual(resolved['accounts'][0]['email'], 'jdoe@gmail.com', path)
+            self.resolve(hook, 'export GH_HOST=github.acme.com', state)
+            resolved = self.resolve(hook, 'git push', state)
+            self.assertEqual(resolved['pushed_repo'], 'acme/app', path)
+            resolved = self.resolve(hook, 'gh api user', state)
+            self.assertEqual(resolved['accounts'][0]['host'], 'github.com', path)
 
     def test_an_inline_assignment_decides_the_call_it_prefixes(self):
-        for path, resolved in self.each('GIT_COMMITTER_EMAIL=ci@acme.com git commit -m wip'):
-            self.assertEqual(resolved['accounts'][0]['email'], 'ci@acme.com', path)
+        other = Path(self.home, 'work.gitconfig')
+        other.write_text('[remote]\n    pushDefault = personal\n')
+        for path, resolved in self.each('GIT_CONFIG_GLOBAL=%s git push' % other):
+            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     # -- git's own options decide which checkout and which configuration ------
 
@@ -512,40 +480,38 @@ class AccountResolutionTests(unittest.TestCase):
             for path, resolved in self.each('git -C %s push personal main' % other):
                 self.assertEqual(resolved['pushed_repo'], 'acme/other-app', path)
 
-    def test_a_c_config_override_beats_the_configured_identity(self):
-        for path, resolved in self.each('git -c user.email=ci@acme.com commit -m wip'):
-            self.assertEqual(resolved['accounts'][0]['email'], 'ci@acme.com', path)
-        # The override answers it outright, so git is never asked for user.email.
-        self.assertNotIn(['git', 'config', '--get', 'user.email'], self.runs())
-
-    def test_the_author_email_does_not_stand_in_for_the_committer(self):
-        """`GIT_AUTHOR_EMAIL` sets the author; git still commits as `user.email`."""
-        for path, resolved in self.each('GIT_AUTHOR_EMAIL=external@example.com git commit -m wip'):
-            self.assertEqual(resolved['accounts'][0]['email'], 'jdoe@gmail.com', path)
+    def test_a_c_config_override_beats_the_configured_push_remote(self):
+        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
+        answers['branch.main.pushRemote'] = 'origin'
+        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
+            for path, resolved in self.each('git -c branch.main.pushRemote=personal push'):
+                self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
+        # The override answers it outright, so git is never asked for it.
+        self.assertNotIn(['git', 'config', '--get', 'branch.main.pushRemote'], self.runs())
 
     def test_two_calls_with_different_config_files_resolve_separately(self):
-        """The memo keys on the environment, or the second call reuses the first one's identity."""
+        """The memo keys on the environment, or the second call reuses the first one's answer."""
         work = Path(self.home, 'work.gitconfig')
-        work.write_text('[user]\n    email = jdoe@acme.com\n')
+        work.write_text('[remote]\n    pushDefault = personal\n')
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            first = self.resolve(hook, 'git commit -m one', state)
-            second = self.resolve(hook, 'GIT_CONFIG_GLOBAL=%s git commit -m two' % work, state)
-            self.assertEqual(first['accounts'][0]['email'], 'jdoe@gmail.com', path)
-            self.assertEqual(second['accounts'][0]['email'], 'jdoe@acme.com', path)
+            first = self.resolve(hook, 'git push', state)
+            second = self.resolve(hook, 'GIT_CONFIG_GLOBAL=%s git push' % work, state)
+            self.assertEqual(first['pushed_repo'], 'acme/app', path)
+            self.assertEqual(second['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_nothing_is_resolved_after_a_source_or_an_eval(self):
-        """The sourced text may have set the committer or a token to anything.
+        """The sourced text may have set git's configuration or a token to anything.
 
         Sequenced with `;`, so the git call surely runs and is not skipped for being uncertain.
         """
-        for path, resolved in self.each('source ./.env; git commit -m wip'):
+        for path, resolved in self.each('source ./.env; git push personal main'):
             self.assertIsNone(resolved, path)
         for path, resolved in self.each('eval "$(cat setup.sh)"; gh pr list'):
             self.assertIsNone(resolved, path)
 
     def test_a_call_run_as_another_user_resolves_that_users_identity_not_ours(self):
-        for path, resolved in self.each('sudo -u deploy git commit -m wip'):
+        for path, resolved in self.each('sudo -u deploy git push personal main'):
             self.assertIsNone(resolved, path)
 
     def test_a_command_that_rewires_its_remote_leaves_the_repository_unknown(self):
@@ -567,51 +533,47 @@ class AccountResolutionTests(unittest.TestCase):
         self.assertEqual([argv for argv in self.runs() if argv[0] == 'gh'], [])
 
     def test_a_command_that_cleared_its_environment_does_not_inherit_ours(self):
-        """`env -i` means the child sees nothing this process holds, so our own committer must not stand in."""
-        os.environ['GIT_COMMITTER_EMAIL'] = 'hook@unbound.test'
-        for path, resolved in self.each('env -i git commit -m wip'):
+        """`env -i` means the child sees nothing this process holds, so our own configuration must not stand in."""
+        other = Path(self.home, 'hook.gitconfig')
+        other.write_text('[remote]\n    pushDefault = personal\n')
+        os.environ['GIT_CONFIG_GLOBAL'] = str(other)
+        for path, resolved in self.each('env -i git push'):
             self.assertIsNone(resolved, path)
 
     def test_two_calls_with_different_indexed_config_resolve_separately(self):
         """git's `GIT_CONFIG_COUNT` pairs travel with the lookup, so the memo has to key on them too."""
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            first = self.resolve(hook, 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email '
-                                       'GIT_CONFIG_VALUE_0=a@acme.com git commit -m one', state)
-            second = self.resolve(hook, 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email '
-                                        'GIT_CONFIG_VALUE_0=b@acme.com git commit -m two', state)
-            self.assertEqual(first['accounts'][0]['email'], 'a@acme.com', path)
-            self.assertEqual(second['accounts'][0]['email'], 'b@acme.com', path)
-
-    def test_an_unknown_committer_still_records_where_the_push_went(self):
-        """Who committed and where the push went are two facts; one unknown does not unsettle the other."""
-        for path, resolved in self.each('GIT_COMMITTER_EMAIL=$(cat .email) git push origin main'):
-            self.assertEqual(resolved['pushed_repo'], 'acme/app', path)
-            self.assertNotIn('accounts', resolved, path)
+            first = self.resolve(hook, 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.pushDefault '
+                                       'GIT_CONFIG_VALUE_0=personal git push', state)
+            second = self.resolve(hook, 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.pushDefault '
+                                        'GIT_CONFIG_VALUE_0=origin git push', state)
+            self.assertEqual(first['pushed_repo'], 'jdoe-dev/app', path)
+            self.assertEqual(second['pushed_repo'], 'acme/app', path)
 
     def test_a_home_the_call_chooses_decides_which_config_is_read(self):
         """git reads `$HOME/.gitconfig`, so a `HOME` the call sets has to reach the lookup and its memo."""
         other = tempfile.mkdtemp()
-        Path(other, '.gitconfig').write_text('[user]\n    email = home@acme.com\n')
-        for path, resolved in self.each('HOME=%s git commit -m wip' % other):
-            self.assertEqual(resolved['accounts'][0]['email'], 'home@acme.com', path)
+        Path(other, '.gitconfig').write_text('[remote]\n    pushDefault = personal\n')
+        for path, resolved in self.each('HOME=%s git push' % other):
+            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_a_config_path_with_a_space_still_steers_the_lookup(self):
         """A path is not an identity: `GIT_CONFIG_GLOBAL=/Work Config/gitconfig` is one value, spaces and all."""
         folder = Path(tempfile.mkdtemp(), 'Work Config')
         folder.mkdir()
         config = Path(folder, 'gitconfig')
-        config.write_text('[user]\n    email = spaced@acme.com\n')
-        for path, resolved in self.each("GIT_CONFIG_GLOBAL='%s' git commit -m wip" % config):
-            self.assertEqual(resolved['accounts'][0]['email'], 'spaced@acme.com', path)
+        config.write_text('[remote]\n    pushDefault = personal\n')
+        for path, resolved in self.each("GIT_CONFIG_GLOBAL='%s' git push" % config):
+            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_a_cleared_environment_does_not_reuse_an_earlier_answer(self):
-        """The memo keys on the cleared marker, or the `env -i` call answers with the identity before it."""
+        """The memo keys on the cleared marker, or the `env -i` call answers with the destination before it."""
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            first = self.resolve(hook, 'git commit -m one', state)
-            second = self.resolve(hook, 'env -i git commit -m two', state)
-            self.assertEqual(first['accounts'][0]['email'], 'jdoe@gmail.com', path)
+            first = self.resolve(hook, 'git push personal main', state)
+            second = self.resolve(hook, 'env -i git push personal main', state)
+            self.assertEqual(first['pushed_repo'], 'jdoe-dev/app', path)
             self.assertIsNone(second, path)
 
     def test_a_push_to_a_url_records_that_url_as_the_destination(self):
@@ -619,11 +581,6 @@ class AccountResolutionTests(unittest.TestCase):
         for path, resolved in self.each('git push https://github.com/acme/app.git main'):
             self.assertEqual(resolved['pushed_repo'], 'acme/app', path)
             self.assertNotIn('pushed_remote', resolved, path)
-
-    def test_a_committer_override_we_cannot_read_is_not_the_configured_address(self):
-        """git commits as the value it was given, so `user.email` is not the answer when we cannot read it."""
-        for path, resolved in self.each('git -c committer.email=$(cat .who) commit -m wip'):
-            self.assertIsNone(resolved, path)
 
     def test_a_push_remote_we_cannot_read_is_never_origin(self):
         """A configured remote we cannot read leaves the destination unknown; `origin` was never reached."""
@@ -659,8 +616,8 @@ class AccountResolutionTests(unittest.TestCase):
         self.assertNotIn(['git', 'remote', '-v'], self.runs())
 
     def test_a_call_that_adds_its_own_config_files_resolves_nothing(self):
-        """git loads what an include names; this lookup cannot, so the committer it would use is unknown."""
-        for path, resolved in self.each('git -c include.path=/tmp/extra.gitconfig commit -m wip'):
+        """git loads what an include names; this lookup cannot, so where the push went is unknown."""
+        for path, resolved in self.each('git -c include.path=/tmp/extra.gitconfig push personal main'):
             self.assertIsNone(resolved, path)
 
     def test_the_lookups_share_the_turn_budget_rather_than_starting_a_second(self):
@@ -796,10 +753,13 @@ class AccountResolutionTests(unittest.TestCase):
         # An assignment of a name that decides nothing leaves the call resolvable.
         for path, resolved in self.each("$env:NODE_ENV = 'test'; gh pr create"):
             self.assertEqual(resolved['accounts'][0]['login'], 'jdoe', path)
+        # The committer email no longer decides anything, so setting it leaves a push resolvable.
+        for path, resolved in self.each("$env:GIT_COMMITTER_EMAIL = 'x@acme.com'; git push personal main"):
+            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_the_windows_executable_names_are_still_git_and_gh(self):
         """`git.exe` and `Gh.exe` are the same programs the walk already lowercases and strips."""
-        for command in ('git.exe commit -m wip', 'Gh.exe pr list'):
+        for command in ('git.exe push personal main', 'Gh.exe pr list'):
             for path, resolved in self.each(command):
                 self.assertIsNotNone(resolved, '%s / %s' % (path, command))
 
@@ -864,11 +824,11 @@ class AccountResolutionTests(unittest.TestCase):
                 self.assertEqual(resolved['accounts'][0]['login'], 'j.doe', '%s / %s' % (path, command))
 
     def test_every_powershell_form_of_setting_an_identity_variable_is_refused(self):
-        for command in ('${env:GIT_COMMITTER_EMAIL} = "x@acme.com"; git commit -m a',
-                        'Set-Item Env:GIT_COMMITTER_EMAIL "x@acme.com"; git commit -m a',
+        for command in ('${env:GIT_CONFIG_GLOBAL} = "work.gitconfig"; git push',
+                        'Set-Item Env:GIT_CONFIG_GLOBAL "work.gitconfig"; git push',
                         'Set-Item -Path "Env:GH_HOST" github.acme.com; gh pr list',
                         '[Environment]::SetEnvironmentVariable("GH_TOKEN", "t"); gh pr list',
-                        'Set-Item -LiteralPath Env:GIT_COMMITTER_EMAIL x@acme.com; git commit -m a'):
+                        'Set-Item -LiteralPath Env:GIT_CONFIG_GLOBAL work.gitconfig; git push'):
             for path, resolved in self.each(command):
                 self.assertIsNone(resolved, '%s / %s' % (path, command))
 
@@ -877,29 +837,32 @@ class AccountResolutionTests(unittest.TestCase):
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
             login = hook._accounts('gh api user', self.repo, state)
-            commit = hook._accounts('git commit -m one', self.repo, state)
+            push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
             hook._accounts('sudo -u deploy gh auth switch --user bot', self.repo, state)
-            hook._accounts('sudo -u deploy git config --global user.email deploy@acme.com', self.repo, state)
+            hook._accounts('sudo -u deploy git config --global remote.origin.url https://x.example.com/a/b.git',
+                           self.repo, state)
             hook._accounts('gh --help auth switch', self.repo, state)
             self.assertEqual(login['accounts'][0]['login'], 'jdoe', path)
-            self.assertEqual(commit['accounts'][0]['email'], 'jdoe@gmail.com', path)
-            hook._accounts('sudo -u deploy git config user.email deploy@acme.com', self.repo, state)
-            self.assertEqual(commit.get('accounts'), [], path)
+            self.assertEqual(push['pushed_repo'], 'acme/app', path)
+            hook._accounts('sudo -u deploy git config remote.origin.url https://x.example.com/a/b.git',
+                           self.repo, state)
+            self.assertNotIn('pushed_repo', push, path)
 
     def test_a_config_read_with_a_value_pattern_is_not_a_switch(self):
-        """`git config --get user.email '<pattern>'` and its siblings only read, whatever follows the key."""
-        for read in ("git config --get user.email '.*@acme.com'", "git config --get-all user.email x",
-                     "git config --get-regexp 'user.email' '.*'"):
+        """`git config --get remote.origin.url '<pattern>'` and its siblings only read, whatever follows the key."""
+        for read in ("git config --get remote.origin.url '.*acme.*'", "git config --get-all remote.origin.url x",
+                     "git config --get-regexp 'remote.origin.url' '.*'"):
             for path, hook in zip(HOOK_PATHS, HOOKS):
                 state = {}
-                commit = hook._accounts('git commit -m one', self.repo, state)
+                push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
                 hook._accounts(read, self.repo, state)
-                self.assertEqual(commit['accounts'][0]['email'], 'jdoe@gmail.com', '%s / %s' % (path, read))
+                self.assertEqual(push['pushed_repo'], 'acme/app', '%s / %s' % (path, read))
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            commit = hook._accounts('git commit -m one', self.repo, state)
-            hook._accounts('sudo -u deploy git -C /srv/other config user.email deploy@acme.com', self.repo, state)
-            self.assertEqual(commit['accounts'][0]['email'], 'jdoe@gmail.com', path)
+            push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
+            hook._accounts('sudo -u deploy git -C /srv/other config remote.origin.url https://x.example.com/a/b.git',
+                           self.repo, state)
+            self.assertEqual(push['pushed_repo'], 'acme/app', path)
 
     def test_the_short_no_value_flags_of_pr_merge_and_review_leave_the_url_the_operand(self):
         for command in ('gh pr merge -s https://github.acme.com/acme/app/pull/5',
@@ -921,26 +884,16 @@ class AccountResolutionTests(unittest.TestCase):
                 self.assertEqual([first['accounts'][0]['login'], second['accounts'][0]['login']],
                                  ['jdoe', 'jdoe-work'], path)
 
-    def test_a_committer_set_later_in_the_turn_leaves_the_earlier_commit_unknown(self):
-        for path, hook in zip(HOOK_PATHS, HOOKS):
-            state = {}
-            before = hook._accounts('git commit -m one', self.repo, state)
-            hook._accounts('git config user.email work@acme.com', self.repo, state)
-            self.assertEqual(before.get('accounts'), [], path)
-
-    def test_editing_a_git_config_file_leaves_the_earlier_commit_and_push_unknown(self):
-        """A shell or file-tool write to a git config file can change the committer and every push, as a
-        `git config` write does."""
+    def test_editing_a_git_config_file_leaves_the_earlier_push_unknown(self):
+        """A shell or file-tool write to a git config file can change every push, as a `git config` write does."""
         for path, hook in zip(HOOK_PATHS, HOOKS):
             for edit in (lambda state: hook._accounts("sed -i 's/jdoe/work/' ~/.gitconfig", self.repo, state),
                          lambda state: hook._account_tool_writes(
                              'Edit', {'file_path': os.path.join(self.repo, '.git', 'config')}, state)):
                 state = {}
-                commit = hook._accounts('git commit -m one', self.repo, state)
                 push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
-                self.assertTrue(commit['accounts'] and push.get('pushed_repo'), path)
+                self.assertTrue(push.get('pushed_repo'), path)
                 edit(state)
-                self.assertEqual(commit.get('accounts'), [], path)
                 self.assertNotIn('pushed_repo', push, path)
 
     def test_editing_gh_hosts_leaves_the_earlier_login_unknown(self):
@@ -954,26 +907,24 @@ class AccountResolutionTests(unittest.TestCase):
     def test_reading_a_git_config_file_is_not_a_switch(self):
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            commit = hook._accounts('git commit -m one', self.repo, state)
+            push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
             hook._accounts('cat ~/.gitconfig', self.repo, state)
             hook._account_tool_writes('Read', {'file_path': '/home/j/.gitconfig'}, state)
             # Content that only mentions the file, as a README might, changes nothing.
             hook._account_tool_writes('Write', {'file_path': '/tmp/README.md', 'content': 'edit ~/.gitconfig'}, state)
-            self.assertEqual(commit['accounts'][0]['email'], 'jdoe@gmail.com', path)
+            self.assertEqual(push['pushed_repo'], 'acme/app', path)
 
-    def test_a_turn_with_no_switch_keeps_every_account(self):
-        """Reading the committer setting is not a switch."""
+    def test_a_turn_with_no_switch_keeps_every_push(self):
+        """Reading a remote setting is not a switch, and nor is writing the committer one any more."""
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            before = hook._accounts('git commit -m one', self.repo, state)
-            hook._accounts('git config user.email', self.repo, state)
-            self.assertEqual(before['accounts'][0]['email'], 'jdoe@gmail.com', path)
-
-    def test_a_fetch_or_clone_records_no_committer(self):
-        """Neither makes a commit, so no committer acted."""
-        for command in ('git fetch origin', 'git clone https://github.com/acme/app.git'):
-            for path, resolved in self.each(command):
-                self.assertNotIn('accounts', resolved or {}, '%s / %s' % (path, command))
+            push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
+            login = hook._accounts('gh pr list', self.repo, state)
+            for call in ('git config remote.origin.url', 'git config user.email work@acme.com',
+                         'git config --remove-section user'):
+                hook._accounts(call, self.repo, state)
+            self.assertEqual(push['pushed_repo'], 'acme/app', path)
+            self.assertEqual(login['accounts'][0]['login'], 'jdoe', path)
 
     def test_gh_reads_the_checkout_remote_in_its_own_order(self):
         """gh prefers `upstream`, then `github`, then `origin`, then the rest; not `origin` alone."""
@@ -989,14 +940,14 @@ class AccountResolutionTests(unittest.TestCase):
             for path, resolved in self.each('gh pr list'):
                 self.assertEqual(resolved['accounts'][0]['host'], 'github.acme.com', path)
 
-    def test_config_parameters_set_on_the_command_decide_the_committer(self):
+    def test_config_parameters_set_on_the_command_decide_the_push_remote(self):
         """`GIT_CONFIG_PARAMETERS` is how `git -c` reaches git, so it reaches the lookup too."""
-        for path, resolved in self.each("GIT_CONFIG_PARAMETERS=\"'user.email'='ci@acme.com'\" git commit -m wip"):
-            self.assertEqual(resolved['accounts'][0]['email'], 'ci@acme.com', path)
+        for path, resolved in self.each("GIT_CONFIG_PARAMETERS=\"'remote.pushDefault'='personal'\" git push"):
+            self.assertEqual(resolved['pushed_repo'], 'jdoe-dev/app', path)
 
     def test_skipping_the_system_config_reaches_the_lookup(self):
         """`GIT_CONFIG_NOSYSTEM` decides whether git reads the system file, so the lookup has to see it."""
-        self.each('GIT_CONFIG_NOSYSTEM=1 git commit -m wip')
+        self.each('GIT_CONFIG_NOSYSTEM=1 git push')
         lookups = [entry for entry in self._run_entries() if entry['argv'][:3] == ['git', 'config', '--get']]
         self.assertTrue(lookups)
         self.assertTrue(all(entry['env'].get('GIT_CONFIG_NOSYSTEM') == '1' for entry in lookups))
@@ -1005,7 +956,7 @@ class AccountResolutionTests(unittest.TestCase):
         """Run first, they start the clock the transfer walk reads, not a second one of their own."""
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            hook._accounts('git commit -m wip', self.repo, state)
+            hook._accounts('git push personal main', self.repo, state)
             self.assertIn('deadline', state, path)
             self.assertNotIn('account_deadline', state, path)
 
@@ -1015,27 +966,20 @@ class AccountResolutionTests(unittest.TestCase):
             resolved = hook._accounts('git push https://github.com/acme/app.git main', self.repo, {'deadline': 0})
             self.assertNotIn('pushed_repo', resolved or {}, path)
 
-    def test_unrelated_command_config_keeps_the_committer_active(self):
-        """`GIT_CONFIG_PARAMETERS` that sets something else leaves the committer the configured one."""
-        for path, hook in zip(HOOK_PATHS, HOOKS):
-            state = {}
-            before = hook._accounts("GIT_CONFIG_PARAMETERS=\"'core.pager'='cat'\" git commit -m one", self.repo, state)
-            hook._accounts('git config user.email work@acme.com', self.repo, state)
-            self.assertEqual(before.get('accounts'), [], path)
-
     def test_git_s_set_and_unset_verbs_are_switches_too(self):
         """git 2.46 spells them `git config set|unset`; `git config get` only reads."""
-        for switch in ('git config unset user.email', 'git config set user.email work@acme.com'):
+        for switch in ('git config unset remote.origin.url',
+                       'git config set remote.origin.url https://x.example.com/a/b.git'):
             for path, hook in zip(HOOK_PATHS, HOOKS):
                 state = {}
-                before = hook._accounts('git commit -m one', self.repo, state)
+                push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
                 hook._accounts(switch, self.repo, state)
-                self.assertEqual(before.get('accounts'), [], '%s / %s' % (path, switch))
+                self.assertNotIn('pushed_repo', push, '%s / %s' % (path, switch))
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            before = hook._accounts('git commit -m one', self.repo, state)
-            hook._accounts('git config get user.email', self.repo, state)
-            self.assertEqual(before['accounts'][0]['email'], 'jdoe@gmail.com', path)
+            push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
+            hook._accounts('git config get remote.origin.url', self.repo, state)
+            self.assertEqual(push['pushed_repo'], 'acme/app', path)
 
     def test_a_gh_call_from_no_known_folder_resolves_nothing(self):
         """gh reads the checkout's remote before `GH_HOST`, so with no folder every answer is a guess."""
@@ -1146,71 +1090,32 @@ class AccountResolutionTests(unittest.TestCase):
                 self.assertEqual((resolved or {}).get('pushed_repo'), 'acme/app', '%s / %s' % (path, command))
 
     def test_removing_or_renaming_a_config_section_is_a_switch(self):
-        """`--remove-section user` exposes another committer; `--rename-section remote.origin` moves origin's pushes."""
-        for switch in ('git config --remove-section user', 'git config --rename-section user backup',
-                       'git config remove-section user'):
+        """`--remove-section remote.origin` (or renaming it) moves origin's pushes and leaves the others."""
+        for switch in ('git config --remove-section remote.origin', 'git config --rename-section remote.origin old',
+                       'git config remove-section remote.origin'):
             for path, hook in zip(HOOK_PATHS, HOOKS):
                 state = {}
-                commit = hook._accounts('git commit -m one', self.repo, state)
+                origin = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
+                personal = hook._with_accounts({}, hook._accounts('git push personal main', self.repo, state), state)
                 hook._accounts(switch, self.repo, state)
-                self.assertEqual(commit.get('accounts'), [], '%s / %s' % (path, switch))
-        for path, hook in zip(HOOK_PATHS, HOOKS):
-            state = {}
-            origin = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
-            personal = hook._with_accounts({}, hook._accounts('git push personal main', self.repo, state), state)
-            hook._accounts('git config --remove-section remote.origin', self.repo, state)
-            self.assertNotIn('pushed_repo', origin, path)
-            self.assertEqual(personal['pushed_repo'], 'jdoe-dev/app', path)
+                self.assertNotIn('pushed_repo', origin, '%s / %s' % (path, switch))
+                self.assertEqual(personal['pushed_repo'], 'jdoe-dev/app', '%s / %s' % (path, switch))
 
     def test_changing_what_is_included_is_a_switch(self):
-        """An included file can set the committer and where a push goes, so a change to the includes moves both."""
+        """An included file can set where a push goes, so a change to the includes moves it."""
         for switch in ('git config --local include.path /tmp/personal.gitconfig',
                        'git config includeIf.onbranch:main.path /tmp/personal.gitconfig',
                        'git config --remove-section include'):
             for path, hook in zip(HOOK_PATHS, HOOKS):
                 state = {}
-                commit = hook._accounts('git commit -m one', self.repo, state)
                 push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
                 hook._accounts(switch, self.repo, state)
-                self.assertEqual(commit.get('accounts'), [], '%s / %s' % (path, switch))
                 self.assertNotIn('pushed_repo', push, '%s / %s' % (path, switch))
         for path, hook in zip(HOOK_PATHS, HOOKS):
             state = {}
-            commit = hook._accounts('git commit -m one', self.repo, state)
+            push = hook._with_accounts({}, hook._accounts('git push origin main', self.repo, state), state)
             hook._accounts('git config --get include.path', self.repo, state)
-            self.assertEqual(commit['accounts'][0]['email'], 'jdoe@gmail.com', path)
-
-    def test_a_branch_change_moves_the_committer_only_when_a_file_is_included_by_branch(self):
-        """`includeIf "onbranch:..."` picks the committer by branch; without one a branch change keeps it."""
-        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
-        for included, kept in ((False, True), (True, False)):
-            if included:
-                answers['includeIf.onbranch:work/**.path'] = '/tmp/work.gitconfig'
-            with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
-                for path, hook in zip(HOOK_PATHS, HOOKS):
-                    state = {}
-                    commit = hook._accounts('git commit -m one', self.repo, state)
-                    hook._accounts('git switch release', self.repo, state)
-                    self.assertEqual(bool(commit.get('accounts')), kept, '%s / included=%s' % (path, included))
-
-    def test_a_remote_change_moves_the_committer_only_when_a_file_is_included_by_remote(self):
-        """`includeIf "hasconfig:remote.*.url:..."` picks the committer by remote; without one a remote change keeps it."""
-        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
-        for included, kept in ((False, True), (True, False)):
-            if included:
-                answers['includeIf.hasconfig:remote.*.url:git@github.com:acme/**.path'] = '/tmp/work.gitconfig'
-            with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
-                for path, hook in zip(HOOK_PATHS, HOOKS):
-                    state = {}
-                    commit = hook._accounts('git commit -m one', self.repo, state)
-                    hook._accounts('git remote set-url origin git@github.com:jdoe/app.git', self.repo, state)
-                    self.assertEqual(bool(commit.get('accounts')), kept, '%s / included=%s' % (path, included))
-
-    def test_an_inherited_committer_email_the_reader_cannot_take_is_unknown(self):
-        """Inherited and already expanded, a `$` in it is literal; it is still set, so the config does not answer."""
-        with patch.dict(os.environ, {'GIT_COMMITTER_EMAIL': 'j$doe@gmail.com'}):
-            for path, resolved in self.each('git commit -m one'):
-                self.assertFalse((resolved or {}).get('accounts'), path)
+            self.assertEqual(push['pushed_repo'], 'acme/app', path)
 
     def test_a_scoped_remote_change_keeps_the_sibling_pushes_of_one_call(self):
         for path, hook in zip(HOOK_PATHS, HOOKS):
@@ -1280,7 +1185,7 @@ class AccountResolutionTests(unittest.TestCase):
             self.assertIsNone(resolved, path)
 
     def test_a_command_that_only_may_have_run_resolves_nothing(self):
-        for path, resolved in self.each('false && git commit -m wip'):
+        for path, resolved in self.each('false && git push personal main'):
             self.assertIsNone(resolved, path)
 
     def test_a_refused_lookup_never_raises(self):
