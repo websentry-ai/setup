@@ -71,7 +71,6 @@ class TestMcpFingerprintParity(unittest.TestCase):
 
     def test_claude_desktop_servers_are_builtins(self):
         expected = {
-            'terminal': 'claude-builtin:terminal',
             'ccd_settings': 'claude-builtin:ccd-settings',
             'ccd_sidebar': 'claude-builtin:ccd-sidebar',
             'ccd_pr': 'claude-builtin:ccd-pr',
@@ -85,6 +84,14 @@ class TestMcpFingerprintParity(unittest.TestCase):
                         hook.compute_mcp_cache_key(name, None, None, []),
                         fingerprint,
                     )
+
+    def test_terminal_is_not_a_builtin(self):
+        for hook in HOOKS:
+            with self.subTest(hook=hook.__file__):
+                self.assertFalse(
+                    (hook.compute_mcp_cache_key('terminal', None, None, []) or '')
+                    .startswith('claude-builtin:'),
+                )
 
     def test_cached_vscode_provider_keeps_launch_identity(self):
         additional_data = {

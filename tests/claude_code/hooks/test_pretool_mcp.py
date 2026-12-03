@@ -1513,7 +1513,6 @@ class TestProcessPreToolUseSuffixFallback(ProcessPreToolUseBase):
         for raw_tool in ("mcp__ccd_turn__end_turn",
                          "mcp__Claude_Browser__preview_start",
                          "mcp__ccd_session_mgmt__list_sessions",
-                         "mcp__terminal__read_terminal",
                          "mcp__ccd_settings__any_tool",
                          "mcp__ccd_sidebar__any_tool",
                          "mcp__ccd_pr__any_tool",
@@ -1522,6 +1521,12 @@ class TestProcessPreToolUseSuffixFallback(ProcessPreToolUseBase):
                 self.dispatch_diag.reset_mock()
                 self.assertEqual(self._logged_misses(raw_tool), [])
                 self.dispatch_diag.assert_not_called()
+
+    def test_unresolved_terminal_server_logs_the_miss(self):
+        # A server named terminal could be anyone's, so it is not a built-in.
+        misses = self._logged_misses("mcp__terminal__read_terminal")
+        self.assertEqual(len(misses), 1)
+        self.assertIn("terminal", misses[0])
 
     def test_unresolved_custom_server_still_logs_the_miss(self):
         misses = self._logged_misses("mcp__toolchain-agentcore__create_pr")

@@ -1550,7 +1550,6 @@ _CLAUDE_BUILTIN_NAMES = {
     'ccd-settings': 'ccd-settings',
     'ccd-sidebar': 'ccd-sidebar',
     'ccd-pr': 'ccd-pr',
-    'terminal': 'terminal',
     'claude-artifacts': 'claude-artifacts',
     'ide': 'ide',
 }
