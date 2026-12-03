@@ -19,20 +19,22 @@ DEBUG = False
 
 ENV_VAR_NAME = "UNBOUND_OPENCLAW_API_KEY"
 PLUGIN_NAME = "unbound-openclaw-plugin"
-
-
-def _find_npm():
-    """npm on PATH (npm.cmd on Windows, where a bare "npm" can't run), never one in the current folder."""
-    found = shutil.which("npm")
-    # Windows `which` searches the current folder before PATH, so a planted npm.cmd there would win.
-    if found and os.path.normcase(os.path.dirname(os.path.abspath(found))) != os.path.normcase(os.getcwd()):
-        return found
-    return "npm"
-
-
-NPM = _find_npm()
 PROVIDER_NAME = "unbound"
 DEFAULT_MODEL = "unbound/claude-sonnet-4-6"
+
+
+def _npm():
+    """npm from an absolute PATH folder (npm.cmd on Windows); FileNotFoundError when there is none."""
+    # Never the current folder: Windows searches it first, for `which` and for a bare program name alike.
+    cwd = os.path.normcase(os.getcwd())
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(folder) or os.path.normcase(os.path.normpath(folder)) == cwd:
+            continue
+        found = shutil.which("npm", path=folder)
+        if found and os.path.normcase(os.path.dirname(os.path.abspath(found))) == os.path.normcase(os.path.normpath(folder)):
+            return found
+    raise FileNotFoundError("npm")
+
 
 # Anthropic has retired these, so a config still naming one 404s on every prompt.
 RETIRED_MODEL_REPLACEMENTS = {
@@ -303,13 +305,13 @@ def configure_openclaw(gateway_url: str, setup_plugin: bool = True, setup_provid
             # Install the plugin npm package if not already installed
             try:
                 result = subprocess.run(
-                    [NPM, "list", "-g", PLUGIN_NAME],
+                    [_npm(), "list", "-g", PLUGIN_NAME],
                     capture_output=True, text=True
                 )
                 if result.returncode != 0:
                     print(f"📦 Installing {PLUGIN_NAME}...")
                     subprocess.run(
-                        [NPM, "install", "-g", PLUGIN_NAME],
+                        [_npm(), "install", "-g", PLUGIN_NAME],
                         check=True, capture_output=True
                     )
                     print(f"✅ Installed {PLUGIN_NAME}")
@@ -324,7 +326,7 @@ def configure_openclaw(gateway_url: str, setup_plugin: bool = True, setup_provid
             # Register the plugin load path so OpenClaw can find it
             try:
                 npm_root = subprocess.run(
-                    [NPM, "root", "-g"],
+                    [_npm(), "root", "-g"],
                     capture_output=True, text=True
                 )
                 if npm_root.returncode == 0:
@@ -439,13 +441,13 @@ def clear_setup() -> bool:
     npm_status = "not_found"
     try:
         result = subprocess.run(
-            [NPM, "list", "-g", PLUGIN_NAME],
+            [_npm(), "list", "-g", PLUGIN_NAME],
             capture_output=True, text=True
         )
         if result.returncode == 0:
             try:
                 subprocess.run(
-                    [NPM, "uninstall", "-g", PLUGIN_NAME],
+                    [_npm(), "uninstall", "-g", PLUGIN_NAME],
                     check=True, capture_output=True
                 )
                 npm_status = "cleared"

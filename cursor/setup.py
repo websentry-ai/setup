@@ -380,6 +380,7 @@ def rewrite_hook_commands_for_windows(hooks_json_path: Path, script_path: Path) 
     except Exception as e:
         print(f"❌ Could not read hooks.json to set the Windows hook command: {e}")
         return False
+    # User hooks run from ~/.cursor, never the open workspace, so a launcher planted in a repo is never found first.
     launcher = "py -3" if shutil.which("py") else "python"
     if launcher == "python":
         print("⚠️  Windows 'py' launcher not found; the hook will run with 'python'.")

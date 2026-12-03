@@ -1,25 +1,41 @@
-"""OpenClaw setup runs npm from PATH, never a copy sitting in the current folder."""
+"""OpenClaw setup runs npm from an absolute PATH folder, never from the current folder."""
 
 import os
+import stat
+
+import pytest
 
 from tests.conftest import tool_module
 
 
+def _plant_npm(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    npm = folder / "npm"
+    npm.write_text("#!/bin/sh\n")
+    npm.chmod(npm.stat().st_mode | stat.S_IEXEC)
+    return str(npm)
+
+
 def test_npm_on_path_is_used(tmp_path, monkeypatch):
     setup = tool_module("openclaw", "setup")
-    npm = str(tmp_path / "node" / "npm.cmd")
-    monkeypatch.setattr(setup.shutil, "which", lambda name: npm)
-    assert setup._find_npm() == npm
+    npm = _plant_npm(tmp_path / "node")
+    monkeypatch.setenv("PATH", str(tmp_path / "node"))
+    assert setup._npm() == npm
 
 
-def test_npm_in_the_current_folder_is_ignored(tmp_path, monkeypatch):
+def test_npm_in_the_current_folder_is_never_used(tmp_path, monkeypatch):
     setup = tool_module("openclaw", "setup")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(setup.shutil, "which", lambda name: os.path.join(".", "npm.CMD"))
-    assert setup._find_npm() == "npm"
+    _plant_npm(tmp_path / "repo")
+    real = _plant_npm(tmp_path / "node")
+    monkeypatch.chdir(tmp_path / "repo")
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(tmp_path / "repo"), "relative", str(tmp_path / "node")]))
+    assert setup._npm() == real
 
 
-def test_missing_npm_falls_back_to_the_bare_name(monkeypatch):
+def test_no_safe_npm_raises_file_not_found(tmp_path, monkeypatch):
     setup = tool_module("openclaw", "setup")
-    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
-    assert setup._find_npm() == "npm"
+    _plant_npm(tmp_path / "repo")
+    monkeypatch.chdir(tmp_path / "repo")
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(tmp_path / "repo")]))
+    with pytest.raises(FileNotFoundError):
+        setup._npm()
