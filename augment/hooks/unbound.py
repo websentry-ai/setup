@@ -2862,9 +2862,13 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     if (
         tool_name in NATIVE_FILE_TOOLS
         and tool_name not in tools_to_check
+        and AUGMENT_TOOL_FAMILY.get(tool_name) not in tools_to_check
         and not need_pull_policies
     ):
         return {}
+    # The gateway knows these two only by their canonical name.
+    if tool_name in ('read-file', 'apply_patch'):
+        tool_name = AUGMENT_TOOL_FAMILY[tool_name]
 
     command = extract_command_for_pretool(event)
 

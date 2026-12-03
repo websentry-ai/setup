@@ -3,6 +3,7 @@
 import os
 import sys
 import platform
+import shutil
 import subprocess
 import urllib.parse
 import webbrowser
@@ -18,6 +19,8 @@ DEBUG = False
 
 ENV_VAR_NAME = "UNBOUND_OPENCLAW_API_KEY"
 PLUGIN_NAME = "unbound-openclaw-plugin"
+# Resolves npm.cmd on Windows, where a bare "npm" is not executable.
+NPM = shutil.which("npm") or "npm"
 PROVIDER_NAME = "unbound"
 DEFAULT_MODEL = "unbound/claude-sonnet-4-6"
 
@@ -290,13 +293,13 @@ def configure_openclaw(gateway_url: str, setup_plugin: bool = True, setup_provid
             # Install the plugin npm package if not already installed
             try:
                 result = subprocess.run(
-                    ["npm", "list", "-g", PLUGIN_NAME],
+                    [NPM, "list", "-g", PLUGIN_NAME],
                     capture_output=True, text=True
                 )
                 if result.returncode != 0:
                     print(f"📦 Installing {PLUGIN_NAME}...")
                     subprocess.run(
-                        ["npm", "install", "-g", PLUGIN_NAME],
+                        [NPM, "install", "-g", PLUGIN_NAME],
                         check=True, capture_output=True
                     )
                     print(f"✅ Installed {PLUGIN_NAME}")
@@ -311,7 +314,7 @@ def configure_openclaw(gateway_url: str, setup_plugin: bool = True, setup_provid
             # Register the plugin load path so OpenClaw can find it
             try:
                 npm_root = subprocess.run(
-                    ["npm", "root", "-g"],
+                    [NPM, "root", "-g"],
                     capture_output=True, text=True
                 )
                 if npm_root.returncode == 0:
@@ -426,13 +429,13 @@ def clear_setup() -> bool:
     npm_status = "not_found"
     try:
         result = subprocess.run(
-            ["npm", "list", "-g", PLUGIN_NAME],
+            [NPM, "list", "-g", PLUGIN_NAME],
             capture_output=True, text=True
         )
         if result.returncode == 0:
             try:
                 subprocess.run(
-                    ["npm", "uninstall", "-g", PLUGIN_NAME],
+                    [NPM, "uninstall", "-g", PLUGIN_NAME],
                     check=True, capture_output=True
                 )
                 npm_status = "cleared"
