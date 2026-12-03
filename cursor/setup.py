@@ -372,6 +372,35 @@ def rewrite_gateway_url_in_file(path: Path, gateway_url: str) -> None:
         path.write_text(new_text, encoding="utf-8")
 
 
+def rewrite_hook_commands_for_windows(hooks_json_path: Path, script_path: Path) -> bool:
+    """Cursor on Windows can't run a bare `.py` hook; call it through `py -3 "<abs path>"`. False when it can't."""
+    try:
+        with open(hooks_json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"❌ Could not read hooks.json to set the Windows hook command: {e}")
+        return False
+    # User hooks run from ~/.cursor, never the open workspace, so a launcher planted in a repo is never found first.
+    launcher = "py -3" if shutil.which("py") else "python"
+    if launcher == "python":
+        print("⚠️  Windows 'py' launcher not found; the hook will run with 'python'.")
+    new_command = f'{launcher} "{script_path}"'
+    hooks = data.get("hooks", {}) if isinstance(data, dict) else {}
+    for event_hooks in hooks.values() if isinstance(hooks, dict) else []:
+        if not isinstance(event_hooks, list):
+            continue
+        for entry in event_hooks:
+            if isinstance(entry, dict) and "command" in entry:
+                entry["command"] = new_command
+    try:
+        with open(hooks_json_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except OSError as e:
+        print(f"❌ Could not write hooks.json: {e}")
+        return False
+    return True
+
+
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL):
     hooks_dir = Path.home() / ".cursor" / "hooks"
     hooks_json = Path.home() / ".cursor" / "hooks.json"
@@ -386,6 +415,10 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL):
     if not download_file(SCRIPT_URL, script_path, gateway_url):
         return False
     print("✅ unbound.py downloaded")
+
+    # Without the rewrite Windows can't run the hook, so policies would silently not apply.
+    if platform.system().lower() == "windows" and not rewrite_hook_commands_for_windows(hooks_json, script_path):
+        return False
 
     try:
         current_mode = script_path.stat().st_mode
