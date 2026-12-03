@@ -69,6 +69,23 @@ class TestMcpFingerprintParity(unittest.TestCase):
                         'claude-builtin:ccd-turn',
                     )
 
+    def test_claude_desktop_servers_are_builtins(self):
+        expected = {
+            'terminal': 'claude-builtin:terminal',
+            'ccd_settings': 'claude-builtin:ccd-settings',
+            'ccd_sidebar': 'claude-builtin:ccd-sidebar',
+            'ccd_pr': 'claude-builtin:ccd-pr',
+            'claude-artifacts': 'claude-builtin:claude-artifacts',
+            'claude_artifacts': 'claude-builtin:claude-artifacts',
+        }
+        for hook in HOOKS:
+            for name, fingerprint in expected.items():
+                with self.subTest(hook=hook.__file__, name=name):
+                    self.assertEqual(
+                        hook.compute_mcp_cache_key(name, None, None, []),
+                        fingerprint,
+                    )
+
     def test_cached_vscode_provider_keeps_launch_identity(self):
         additional_data = {
             'scope': 'vscode-provider-cache',

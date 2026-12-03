@@ -1512,7 +1512,12 @@ class TestProcessPreToolUseSuffixFallback(ProcessPreToolUseBase):
         # their claude-builtin: identity, so a missing config is expected, not a miss.
         for raw_tool in ("mcp__ccd_turn__end_turn",
                          "mcp__Claude_Browser__preview_start",
-                         "mcp__ccd_session_mgmt__list_sessions"):
+                         "mcp__ccd_session_mgmt__list_sessions",
+                         "mcp__terminal__read_terminal",
+                         "mcp__ccd_settings__any_tool",
+                         "mcp__ccd_sidebar__any_tool",
+                         "mcp__ccd_pr__any_tool",
+                         "mcp__claude-artifacts__read_artifact"):
             with self.subTest(tool=raw_tool):
                 self.dispatch_diag.reset_mock()
                 self.assertEqual(self._logged_misses(raw_tool), [])
