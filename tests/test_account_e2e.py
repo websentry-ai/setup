@@ -203,8 +203,21 @@ def _write_accounts(home):
     (home / '.docker' / 'config.json').write_text(json.dumps({'auths': {ECR_IMAGE.split('/')[0]: {'auth': DOCKER_AUTH}}}))
 
 
+@pytest.fixture(scope='session')
+def warm_tools():
+    """Runs gh and kubectl once before any turn, so a turn's lookup budget never pays the runner's cold start.
+
+    A fresh CI runner takes 2 to 3 s to start the 80 MB kubectl the first time, which alone spends Augment's and
+    Cursor's 3 s lookup budget, so the hook rightly sends no account and the test fails for the runner's sake."""
+    for argv in (['gh', '--version'], ['kubectl', 'version', '--client']):
+        try:
+            subprocess.run(argv, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass  # A tool that will not start fails the tests that use it, with the hook's own output.
+
+
 @pytest.fixture
-def accounts(sandbox):
+def accounts(sandbox, warm_tools):
     """The transfer sandbox, with every platform's configuration and a checkout that has two GitHub remotes."""
     home, project = sandbox['home'], sandbox['project']
     _write_accounts(home)
