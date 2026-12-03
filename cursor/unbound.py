@@ -774,10 +774,12 @@ def get_repo_policies():
 
 
 def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, repo_policies=None, unbound_attribution_enabled=None):
-    """Write policy cache to disk. None for any field preserves the prior value."""
+    """Write policy cache to disk. None for any field preserves the prior value.
+    last_synced moves only when tools_to_check is written, so a stale tool list still expires."""
     try:
         POLICY_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         prior = _read_policy_cache_raw() or {}
+        tools_refreshed = tools_to_check is not None
         if tools_to_check is None:
             tools_to_check = prior.get('tools_to_check', [])
         if policy_check_failure_action not in ('allow', 'block'):
@@ -787,12 +789,14 @@ def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, rep
         if not isinstance(unbound_attribution_enabled, bool):
             unbound_attribution_enabled = prior.get('unbound_attribution_enabled') is True
         cache = {
-            'last_synced': datetime.utcnow().isoformat() + 'Z',
             'tools_to_check': tools_to_check,
             'policy_check_failure_action': policy_check_failure_action,
             'repo_policies': repo_policies,
             'unbound_attribution_enabled': unbound_attribution_enabled,
         }
+        last_synced = datetime.utcnow().isoformat() + 'Z' if tools_refreshed else prior.get('last_synced')
+        if last_synced:
+            cache['last_synced'] = last_synced
         with open(POLICY_CACHE_FILE, 'w', encoding='utf-8') as f:
             f.write(json.dumps(cache))
     except (OSError, TypeError):
