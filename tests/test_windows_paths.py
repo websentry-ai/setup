@@ -13,6 +13,7 @@ HOOKS = {
     "copilot": "copilot/hooks",
     "codex": "codex/hooks",
     "augment": "augment/hooks",
+    "antigravity": "antigravity/hooks",
 }
 TOOL_HOOKS = ["claude-code", "augment"]
 BRANCH = "feat/windows"
