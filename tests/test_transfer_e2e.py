@@ -79,8 +79,11 @@ class Capture:
                 with capture.lock:
                     capture.requests.append({'path': urlparse(self.path).path, 'headers': dict(self.headers.items()),
                                              'raw': raw.decode('utf-8', 'replace'), 'body': body})
-                self._reply({'decision': 'allow', 'policy_check_failure_action': 'allow'}
-                            if 'pretool' in self.path else {})
+                reply = {'decision': 'allow', 'policy_check_failure_action': 'allow'} if 'pretool' in self.path else {}
+                # Like the real gateway, a policy pull answers with the tool list (none here).
+                if reply and isinstance(body, dict) and body.get('pull_policies'):
+                    reply['tools_to_check'] = []
+                self._reply(reply)
 
             def _reply(self, payload):
                 data = json.dumps(payload).encode()

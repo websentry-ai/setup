@@ -51,9 +51,14 @@ class ShellTestCase(unittest.TestCase):
         for hook in HOOKS:
             hook._SHELL_CACHE.clear()
             self.addCleanup(hook._SHELL_CACHE.clear)
+            # Not Windows unless a test says so, so the same cases hold on a Windows runner.
+            not_windows = patch.object(hook, '_shell_windows', return_value=False)
+            not_windows.start()
+            self.addCleanup(not_windows.stop)
 
     def add_pwsh(self):
-        pwsh = Path(self.bin, 'pwsh')
+        # Windows `which` only finds a name with a PATHEXT extension.
+        pwsh = Path(self.bin, 'pwsh.exe' if os.name == 'nt' else 'pwsh')
         pwsh.write_text('#!/bin/sh\n')
         pwsh.chmod(0o755)
 

@@ -608,10 +608,12 @@ def get_repo_policies() -> List[Dict]:
 
 
 def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_failure_action: Optional[str] = None, repo_policies: Optional[List[Dict]] = None, unbound_attribution_enabled: Optional[bool] = None):
-    """Write policy cache to disk. None for any field preserves the prior value."""
+    """Write policy cache to disk. None for any field preserves the prior value.
+    last_synced moves only when tools_to_check is written, so a stale tool list still expires."""
     try:
         POLICY_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         prior = _read_policy_cache_raw() or {}
+        tools_refreshed = tools_to_check is not None
         if tools_to_check is None:
             tools_to_check = prior.get('tools_to_check', [])
         if policy_check_failure_action not in ('allow', 'block'):
@@ -621,12 +623,14 @@ def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_f
         if not isinstance(unbound_attribution_enabled, bool):
             unbound_attribution_enabled = prior.get('unbound_attribution_enabled') is True
         cache = {
-            'last_synced': _utc_now_z(),
             'tools_to_check': tools_to_check,
             'policy_check_failure_action': policy_check_failure_action,
             'repo_policies': repo_policies,
             'unbound_attribution_enabled': unbound_attribution_enabled,
         }
+        last_synced = _utc_now_z() if tools_refreshed else prior.get('last_synced')
+        if last_synced:
+            cache['last_synced'] = last_synced
         with open(POLICY_CACHE_FILE, 'w', encoding='utf-8') as f:
             f.write(json.dumps(cache))
     except (OSError, TypeError):
@@ -1185,6 +1189,11 @@ _CLAUDE_BUILTIN_NAMES = {
     'ccd-session': 'ccd-session',
     'ccd-session-mgmt': 'ccd-session-mgmt',
     'ccd-turn': 'ccd-turn',
+    'ccd-settings': 'ccd-settings',
+    'ccd-sidebar': 'ccd-sidebar',
+    'ccd-pr': 'ccd-pr',
+    'terminal': 'terminal',
+    'claude-artifacts': 'claude-artifacts',
     'ide': 'ide',
 }
 

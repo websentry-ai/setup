@@ -216,6 +216,36 @@ class TestPreToolDecisionMapping(_HomeTmp):
             unbound.process_pre_tool_use(event, "sk-test")
         self.assertEqual(captured["body"]["model"], "auto")
 
+    def test_read_file_is_sent_as_read_when_read_policy_cached(self):
+        captured = {}
+
+        def _capture(body, key):
+            captured["body"] = body
+            return {"decision": "allow"}
+
+        event = {
+            "hook_event_name": "PreToolUse", "session_id": "c",
+            "tool_name": "read-file", "tool_input": {"path": "C:\\proj\\test.env"},
+            "is_mcp_tool": False,
+        }
+        unbound.save_policy_cache(tools_to_check=["Read", "view"])
+        with patch.object(unbound, "send_to_hook_api", side_effect=_capture):
+            unbound.process_pre_tool_use(event, "sk-test")
+        data = captured["body"]["pre_tool_use_data"]
+        self.assertEqual(data["tool_name"], "Read")
+        self.assertEqual(data["metadata"]["file_path"], "C:\\proj\\test.env")
+
+    def test_apply_patch_skipped_without_edit_policy(self):
+        event = {
+            "hook_event_name": "PreToolUse", "session_id": "c",
+            "tool_name": "apply_patch", "tool_input": {"input": "*** Begin Patch"},
+            "is_mcp_tool": False,
+        }
+        unbound.save_policy_cache(tools_to_check=["Read"])
+        with patch.object(unbound, "send_to_hook_api") as send:
+            self.assertEqual(unbound.process_pre_tool_use(event, "sk-test"), {})
+        send.assert_not_called()
+
     def test_user_prompts_empty(self):
         captured = {}
 
