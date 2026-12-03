@@ -19,8 +19,18 @@ DEBUG = False
 
 ENV_VAR_NAME = "UNBOUND_OPENCLAW_API_KEY"
 PLUGIN_NAME = "unbound-openclaw-plugin"
-# Resolves npm.cmd on Windows, where a bare "npm" is not executable.
-NPM = shutil.which("npm") or "npm"
+
+
+def _find_npm():
+    """npm on PATH (npm.cmd on Windows, where a bare "npm" can't run), never one in the current folder."""
+    found = shutil.which("npm")
+    # Windows `which` searches the current folder before PATH, so a planted npm.cmd there would win.
+    if found and os.path.normcase(os.path.dirname(os.path.abspath(found))) != os.path.normcase(os.getcwd()):
+        return found
+    return "npm"
+
+
+NPM = _find_npm()
 PROVIDER_NAME = "unbound"
 DEFAULT_MODEL = "unbound/claude-sonnet-4-6"
 
