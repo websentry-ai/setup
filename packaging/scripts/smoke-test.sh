@@ -19,6 +19,14 @@ echo "--- unbound-hook --version"
 echo "--- unbound-discovery --version"
 "$discovery" --version
 
+# json falls back to its pure-Python parser without _json and nothing fails, the
+# hooks just parse transcripts about 8x slower.
+echo "--- unbound-hook bundles json's C parser (_json)"
+if [[ -z "$(find "$dist/unbound-hook" -name '_json*.so' -print -quit)" ]]; then
+  echo "FAIL: no _json extension in $dist/unbound-hook — json would run its pure-Python parser" >&2
+  exit 1
+fi
+
 # Real vendored-module dispatch — NOT just dispatcher boot.
 #
 # Why a full tool+event (claude-code PreToolUse), not bare `hook`: with no
