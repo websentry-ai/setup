@@ -1621,13 +1621,13 @@ class TestLocalScriptFingerprint(ProcessPreToolUseBase):
 
 
 class TestGrepPolicyCheck(ProcessPreToolUseBase):
-    def _send(self, tool_input, tools_to_check):
+    def _send(self, tool_input, tools_to_check, response=None):
         sent = []
         event = {"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_input": tool_input,
                  "cwd": self.cwd, "session_id": "sess"}
         with patch.object(unbound, "load_policy_cache", lambda: {"tools_to_check": tools_to_check, "ts": 0}), \
              patch.object(unbound, "send_to_hook_api",
-                          lambda body, key: sent.append(body["pre_tool_use_data"]) or {"decision": "deny"}):
+                          lambda body, key: sent.append(body["pre_tool_use_data"]) or (response or {"decision": "deny"})):
             result = unbound.process_pre_tool_use(event, "API_KEY")
         return sent, result
 
@@ -1660,6 +1660,28 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
         sent, result = self._send({"pattern": ".", "path": "test.env"}, ["Read"])
         self.assertEqual(sent, [])
         self.assertEqual(result, {})
+
+    def test_allowed_grep_hides_protected_files(self):
+        _, result = self._send({"pattern": "TODO", "output_mode": "content"}, ["Grep"],
+                               {"decision": "allow", "hide_globs": ["*.[eE][nN][vV]*", "id_rsa"]})
+        out = result["hookSpecificOutput"]
+        self.assertEqual(out["updatedInput"],
+                         {"pattern": "TODO", "output_mode": "content", "glob": "!*.[eE][nN][vV]* !id_rsa"})
+        self.assertNotIn("permissionDecision", out)
+
+    def test_hide_globs_are_added_after_the_grep_own_glob(self):
+        _, result = self._send({"pattern": "TODO", "glob": "*.ts"}, ["Grep"],
+                               {"decision": "allow", "hide_globs": ["*.env*"]})
+        self.assertEqual(result["hookSpecificOutput"]["updatedInput"]["glob"], "*.ts !*.env*")
+
+    def test_grep_input_is_unchanged_without_hide_globs(self):
+        _, result = self._send({"pattern": "TODO"}, ["Grep"], {"decision": "allow"})
+        self.assertEqual(result, {})
+
+    def test_denied_grep_is_not_rewritten(self):
+        _, result = self._send({"pattern": "TODO"}, ["Grep"],
+                               {"decision": "deny", "reason": "r", "hide_globs": ["*.env*"]})
+        self.assertNotIn("updatedInput", result["hookSpecificOutput"])
 
 
 if __name__ == "__main__":
