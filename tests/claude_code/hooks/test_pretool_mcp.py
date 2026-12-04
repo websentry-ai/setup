@@ -1620,5 +1620,60 @@ class TestLocalScriptFingerprint(ProcessPreToolUseBase):
         self.assertEqual(cfg.get("scriptHash"), self.sha)
 
 
+class TestGrepPolicyCheck(ProcessPreToolUseBase):
+    def _send(self, tool_input, tools_to_check):
+        sent = []
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_input": tool_input,
+                 "cwd": self.cwd, "session_id": "sess"}
+        with patch.object(unbound, "load_policy_cache", lambda: {"tools_to_check": tools_to_check, "ts": 0}), \
+             patch.object(unbound, "send_to_hook_api",
+                          lambda body, key: sent.append(body["pre_tool_use_data"]) or {"decision": "deny"}):
+            result = unbound.process_pre_tool_use(event, "API_KEY")
+        return sent, result
+
+    def test_grep_path_is_sent_as_file_path(self):
+        target = os.path.join(self.cwd, "proj", "test.env")
+        sent, result = self._send({"pattern": ".", "path": target}, ["Read", "Grep"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["tool_name"], "Grep")
+        self.assertEqual(sent[0]["metadata"]["file_path"], target)
+        self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_grep_glob_is_joined_to_its_path(self):
+        sent, _ = self._send({"pattern": ".", "path": "proj", "glob": "*.env"}, ["Grep"])
+        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join(self.cwd, "proj", "*.env"))
+
+    def test_grep_relative_path_resolves_against_cwd(self):
+        sent, _ = self._send({"pattern": ".", "path": "src/../secrets"}, ["Grep"])
+        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join(self.cwd, "secrets"))
+
+    def test_grep_glob_alone_is_the_file_path(self):
+        sent, _ = self._send({"pattern": ".", "glob": "**/*.env", "path": None}, ["Grep"])
+        self.assertEqual(sent[0]["metadata"]["file_path"], "**/*.env")
+
+    def test_grep_without_path_is_sent_without_file_path(self):
+        sent, _ = self._send({"pattern": "AWS_SECRET"}, ["Grep"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("file_path", sent[0]["metadata"])
+
+    def test_grep_approval_does_not_cover_another_path(self):
+        approved = f"Grep:KEY:{os.path.join(self.cwd, 'public')}"
+        with patch.object(unbound, "_is_approval_retry", lambda key: key == approved), \
+             patch.object(unbound, "_get_approval_marker_data", lambda: {"policyIds": ["p1"]}), \
+             patch.object(unbound, "_clear_approval_marker", lambda: None), \
+             patch.object(unbound, "poll_approval_status", lambda *a, **k: 'approved'):
+            sent, result = self._send({"pattern": "KEY", "path": "secrets"}, ["Grep"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+            sent, result = self._send({"pattern": "KEY", "path": "public"}, ["Grep"])
+            self.assertEqual(sent, [])
+            self.assertEqual(result, {})
+
+    def test_grep_is_skipped_when_no_policy_needs_it(self):
+        sent, result = self._send({"pattern": ".", "path": "test.env"}, ["Read"])
+        self.assertEqual(sent, [])
+        self.assertEqual(result, {})
+
+
 if __name__ == "__main__":
     unittest.main()
