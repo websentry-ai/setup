@@ -34,8 +34,8 @@ ERROR_LOG = _CONFIG_DIR / "hooks" / "error.log"
 LAST_REPORT_FILE = _CONFIG_DIR / "hooks" / ".last_error_report"
 # Claude Code's shells: Bash everywhere, and its PowerShell tool, on by default on Windows.
 SHELL_TOOL_NAMES = ('Bash', 'PowerShell')
-ALLOWED_NON_MCP_HOOK_NAMES = ['Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']  # MCP tools (mcp__*) are always checked separately
-NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}
+ALLOWED_NON_MCP_HOOK_NAMES = ['Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep']  # MCP tools (mcp__*) are always checked separately
+NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep'}
 MCP_TOOL_PREFIX = 'mcp__'
 # INVARIANT: every skill entry below carries a tool_use_id - the native one
 # when the tool reports it, otherwise a deterministic synthetic one. The backend
@@ -4264,6 +4264,9 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     tool_input = event.get('tool_input') or {}
     if 'file_path' in tool_input:
         metadata['file_path'] = tool_input['file_path']
+    elif tool_name == 'Grep' and isinstance(tool_input.get('path'), str) and tool_input['path']:
+        # The gateway judges a native read by metadata.file_path; Grep names its target `path`.
+        metadata['file_path'] = tool_input['path']
 
     _attach_skill_facts(metadata, transcript_path)
     prompt_id = event.get('prompt_id')
