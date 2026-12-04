@@ -1656,6 +1656,19 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
         self.assertEqual(len(sent), 1)
         self.assertNotIn("file_path", sent[0]["metadata"])
 
+    def test_grep_approval_does_not_cover_another_path(self):
+        approved = f"Grep:KEY:{os.path.join(self.cwd, 'public')}"
+        with patch.object(unbound, "_is_approval_retry", lambda key: key == approved), \
+             patch.object(unbound, "_get_approval_marker_data", lambda: {"policyIds": ["p1"]}), \
+             patch.object(unbound, "_clear_approval_marker", lambda: None), \
+             patch.object(unbound, "poll_approval_status", lambda *a, **k: 'approved'):
+            sent, result = self._send({"pattern": "KEY", "path": "secrets"}, ["Grep"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+            sent, result = self._send({"pattern": "KEY", "path": "public"}, ["Grep"])
+            self.assertEqual(sent, [])
+            self.assertEqual(result, {})
+
     def test_grep_is_skipped_when_no_policy_needs_it(self):
         sent, result = self._send({"pattern": ".", "path": "test.env"}, ["Read"])
         self.assertEqual(sent, [])

@@ -4339,7 +4339,8 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
 
             _attach_tool_content_hash(metadata)
 
-    approval_key = f"{tool_name}:{command}"
+    # A Grep's command is only its pattern, so its approval also names the path and glob it searches.
+    approval_key = f"{tool_name}:{command}:{metadata.get('file_path', '')}" if tool_name == 'Grep' else f"{tool_name}:{command}"
     is_retry = _is_approval_retry(approval_key)
 
     # Raw CLAUDE_CODE_ENTRYPOINT, forwarded so the gateway can tell a headless
