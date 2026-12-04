@@ -34,8 +34,8 @@ ERROR_LOG = _CONFIG_DIR / "hooks" / "error.log"
 LAST_REPORT_FILE = _CONFIG_DIR / "hooks" / ".last_error_report"
 # Claude Code's shells: Bash everywhere, and its PowerShell tool, on by default on Windows.
 SHELL_TOOL_NAMES = ('Bash', 'PowerShell')
-ALLOWED_NON_MCP_HOOK_NAMES = ['Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']  # MCP tools (mcp__*) are always checked separately
-NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}
+ALLOWED_NON_MCP_HOOK_NAMES = ['Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep']  # MCP tools (mcp__*) are always checked separately
+NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep'}
 MCP_TOOL_PREFIX = 'mcp__'
 # INVARIANT: every skill entry below carries a tool_use_id - the native one
 # when the tool reports it, otherwise a deterministic synthetic one. The backend
@@ -4264,6 +4264,16 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     tool_input = event.get('tool_input') or {}
     if 'file_path' in tool_input:
         metadata['file_path'] = tool_input['file_path']
+    elif tool_name == 'Grep':
+        # The gateway judges a native read by metadata.file_path; Grep names its target by `path` and `glob`.
+        # A folder-wide Grep is judged as a read of the folder, like Bash `grep -r`; rg has no `type` for env files.
+        path, file_glob = (tool_input.get(k) if isinstance(tool_input.get(k), str) else '' for k in ('path', 'glob'))
+        # Absolute like Read's file_path, so a policy on an absolute path also matches `../secrets`.
+        if path and isinstance(event.get('cwd'), str) and event['cwd']:
+            path = os.path.normpath(os.path.join(event['cwd'], path))
+        target = os.path.join(path, file_glob) if path and file_glob else path or file_glob
+        if target:
+            metadata['file_path'] = target
 
     _attach_skill_facts(metadata, transcript_path)
     prompt_id = event.get('prompt_id')
@@ -4329,7 +4339,8 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
 
             _attach_tool_content_hash(metadata)
 
-    approval_key = f"{tool_name}:{command}"
+    # A Grep's command is only its pattern, so its approval also names the path and glob it searches.
+    approval_key = f"{tool_name}:{command}:{metadata.get('file_path', '')}" if tool_name == 'Grep' else f"{tool_name}:{command}"
     is_retry = _is_approval_retry(approval_key)
 
     # Raw CLAUDE_CODE_ENTRYPOINT, forwarded so the gateway can tell a headless
