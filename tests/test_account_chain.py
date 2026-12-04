@@ -9,8 +9,8 @@ from unittest.mock import patch
 from tests import test_account_resolution as base
 from tests.test_account_resolution import HOOK_PATHS, HOOKS
 
-PUSH = {'accounts': [{'platform': 'git', 'email': 'jdoe@gmail.com', 'source': 'command'}],
-        'pushed_repo': 'jdoe-dev/app', 'pushed_remote': 'personal'}
+# A push names where it went and no account: the committer email is never sent.
+PUSH = {'accounts': None, 'pushed_repo': 'jdoe-dev/app', 'pushed_remote': 'personal'}
 
 
 class ChainedPushTests(unittest.TestCase):

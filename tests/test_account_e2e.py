@@ -62,7 +62,6 @@ SUB_DEV = '22222222-2222-4222-8222-222222222222'
 TENANT = '99999999-9999-4999-8999-999999999999'
 ECR_IMAGE = '%s.dkr.ecr.us-east-1.amazonaws.com/app:1' % ECR_ACCOUNT
 
-GIT_ACCOUNT = {'platform': 'git', 'email': EMAIL, 'source': 'command'}
 GH_ACCOUNT = {'platform': 'github', 'host': 'github.com', 'login': GH_LOGIN, 'source': 'command'}
 AWS_PROD = {'platform': 'aws', 'account_id': PROD_ACCOUNT, 'profile': 'prod', 'source': 'file'}
 AWS_DEFAULT = {'platform': 'aws', 'account_id': DEFAULT_ROLE_ACCOUNT, 'profile': 'default', 'source': 'file'}
@@ -121,7 +120,8 @@ AZURE_PROFILE = {'installationId': 'e2e', 'subscriptions': [
 
 # One command per platform, each with the accounts the hook must send for it.
 PLATFORM_CALLS = [
-    ('git commit -m "ship it"', [GIT_ACCOUNT]),
+    # A commit names no account: the committer email is never sent.
+    ('git commit -m "ship it"', None),
     ('gh pr create --title ship --body done', [GH_ACCOUNT]),
     ('aws --profile prod s3 ls', [AWS_PROD]),
     ('kubectl --context prod get pods', [KUBE_PROD]),
@@ -510,14 +510,14 @@ def assert_no_secret(gateway):
 
 
 @pytest.mark.parametrize('tool', TOOLS)
-def test_b1_a_push_to_a_named_remote_sends_that_remotes_repository_and_the_committer(tool, accounts, gateway):
+def test_b1_a_push_to_a_named_remote_sends_that_remotes_repository(tool, accounts, gateway):
     commands = ['git push backup main', 'git push']
     body, _ = run_turn(tool, accounts, gateway, commands)
     keep('b1', tool, body)
     named, bare = (calls_by_command(body, commands)[c] for c in commands)
     assert named.get('pushed_repo') == 'acme-backup/app', json.dumps(named, indent=2)
     assert named.get('pushed_remote') == 'backup', json.dumps(named, indent=2)
-    assert named.get('accounts') == [GIT_ACCOUNT], json.dumps(named, indent=2)
+    assert 'accounts' not in named and 'accounts' not in bare, json.dumps([named, bare], indent=2)
     # A bare push goes to origin, git's own default with nothing else configured.
     assert bare.get('pushed_repo') == 'acme/app', json.dumps(bare, indent=2)
     assert bare.get('pushed_remote') == 'origin', json.dumps(bare, indent=2)
@@ -606,13 +606,12 @@ def test_b6_a_push_to_ecr_sends_the_registry_and_the_aws_account_its_hostname_na
 
 @pytest.mark.parametrize('tool', TOOLS)
 def test_b7_a_switch_later_in_the_turn_leaves_the_calls_it_moves_unknown(tool, accounts, gateway):
-    moved = ['aws sts get-caller-identity', 'az group list', 'kubectl get nodes', 'gh pr list',
-             'git commit -m "first"']
+    moved = ['aws sts get-caller-identity', 'az group list', 'kubectl get nodes', 'gh pr list']
     # Named outright, so none of the switches below moves them.
     kept = {'aws --profile prod s3 ls': [AWS_PROD], 'kubectl --context prod get pods': [KUBE_PROD],
             'docker push %s' % ECR_IMAGE: DOCKER_ECR}
     switches = ['aws configure set region eu-west-1', 'az login', 'kubectl config use-context dev',
-                'gh auth switch', 'git config user.email other@acme.test']
+                'gh auth switch']
     commands = moved + list(kept) + switches
     body, _ = run_turn(tool, accounts, gateway, commands)
     keep('b7', tool, body)
@@ -811,7 +810,7 @@ def test_b10_a_corrupt_or_unreadable_config_sends_the_turn_and_no_account_for_th
                                   capture_output=True, text=True, env=env_for(accounts, gateway))
             assert seen.returncode != 0, 'kubectl still reads the unreadable kubeconfig: %s' % seen.stdout[:200]
         commands = ['aws --profile prod s3 ls', 'kubectl get nodes', 'az group list', 'gh pr list',
-                    'git commit -m "still known"']
+                    'git push backup main']
         body, _ = run_turn(tool, accounts, gateway, commands)
     finally:
         _mend(broken)
@@ -819,7 +818,7 @@ def test_b10_a_corrupt_or_unreadable_config_sends_the_turn_and_no_account_for_th
     for command in commands[:-1]:
         assert 'accounts' not in entries[command], '%s: %s' % (command, json.dumps(entries[command], indent=2))
     # One platform's broken file says nothing about another's.
-    assert entries[commands[-1]].get('accounts') == [GIT_ACCOUNT], json.dumps(entries[commands[-1]], indent=2)
+    assert entries[commands[-1]].get('pushed_repo') == 'acme-backup/app', json.dumps(entries[commands[-1]], indent=2)
     assert_no_secret(gateway)
 
 
@@ -830,7 +829,7 @@ def test_b10_a_corrupt_or_unreadable_config_sends_the_turn_and_no_account_for_th
 def test_b11_fifty_account_commands_cost_at_most_the_lookup_budget_over_the_old_hook(tool, tmp_path, gateways):
     commands = []
     for i in range(10):
-        commands += ['git commit -m "step %d"' % i, 'kubectl get pods -n ns%d' % i, 'gh pr view %d' % (i + 1),
+        commands += ['git push backup step%d' % i, 'kubectl get pods -n ns%d' % i, 'gh pr view %d' % (i + 1),
                      'aws --profile prod s3 ls s3://bucket-%d' % i, 'docker push %s%d' % (ECR_IMAGE, i)]
     session, timings = str(uuid.uuid4()), {}
     for version in ('staging', 'pr'):
@@ -844,7 +843,7 @@ def test_b11_fifty_account_commands_cost_at_most_the_lookup_budget_over_the_old_
             timings[version] = (turn.seconds, turn.last)
             if version == 'pr':
                 entries = calls_by_command(body, commands)
-                unresolved = [c for c in commands if not entries[c].get('accounts')]
+                unresolved = [c for c in commands if not (entries[c].get('accounts') or entries[c].get('pushed_repo'))]
                 assert not unresolved, 'unresolved within the budget: %s' % unresolved
         finally:
             capture.close()
@@ -859,7 +858,7 @@ def test_b11_fifty_account_commands_cost_at_most_the_lookup_budget_over_the_old_
 
 
 @pytest.mark.parametrize('tool', TOOLS)
-def test_b13_a_push_chained_after_another_command_sends_its_repository_and_committer(tool, accounts, gateway):
+def test_b13_a_push_chained_after_another_command_sends_its_repository(tool, accounts, gateway):
     """`git add && git commit && git push` only exits 0 when the push ran, so it is read as run wherever the agent
     reports the exit. Cursor reports none, so its chained push stays as unknown as before."""
     commands = ['git status && git push backup main',
@@ -871,9 +870,24 @@ def test_b13_a_push_chained_after_another_command_sends_its_repository_and_commi
         assert 'pushed_repo' not in named and 'pushed_repo' not in bare, json.dumps([named, bare], indent=2)
         return
     assert named.get('pushed_repo') == 'acme-backup/app', json.dumps(named, indent=2)
-    assert named.get('accounts') == [GIT_ACCOUNT], json.dumps(named, indent=2)
     assert bare.get('pushed_repo') == 'acme/app', json.dumps(bare, indent=2)
-    assert bare.get('accounts') == [GIT_ACCOUNT], json.dumps(bare, indent=2)
+    assert 'accounts' not in named and 'accounts' not in bare, json.dumps([named, bare], indent=2)
+    assert_no_secret(gateway)
+
+
+@pytest.mark.parametrize('tool', [tool for tool in TOOLS if tool != 'cursor'])
+def test_b18_a_commit_and_push_sends_the_repository_and_github_login_and_no_committer_email(tool, accounts, gateway):
+    """The committer email is personal data nothing reads: a commit-and-push line sends where the push went and
+    the GitHub login, and no `git` account. Cursor reports no exit, so its chained push stays unknown (B13)."""
+    command = ('git add -A && git commit -m "ship it" && git push backup main '
+               '&& gh pr create --title ship --body done')
+    body, _ = run_turn(tool, accounts, gateway, [command])
+    keep('b18', tool, body)
+    entry = calls_by_command(body, [command])[command]
+    assert entry.get('pushed_repo') == 'acme-backup/app', json.dumps(entry, indent=2)
+    assert entry.get('pushed_remote') == 'backup', json.dumps(entry, indent=2)
+    assert entry.get('accounts') == [GH_ACCOUNT], json.dumps(entry, indent=2)
+    assert EMAIL not in json.dumps(entry), json.dumps(entry, indent=2)
     assert_no_secret(gateway)
 
 
