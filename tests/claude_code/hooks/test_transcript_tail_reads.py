@@ -85,6 +85,38 @@ class TestTranscriptPromptFallback(unittest.TestCase):
             out = unbound.get_recent_user_prompts_for_session("sess", 5, str(self.transcript))
         self.assertEqual(out, ["a"])
 
+    def test_a_line_nested_too_deep_to_parse_is_skipped(self):
+        self.transcript.write_text(json.dumps(_prompt("a")) + "\n" + "[" * 100000 + "]" * 100000 + "\n",
+                                   encoding="utf-8")
+        with patch.object(unbound, "load_existing_logs", lambda: []):
+            out = unbound.get_recent_user_prompts_for_session("sess", 5, str(self.transcript))
+        self.assertEqual(out, ["a"])
+
+
+def _assistant(i):
+    return {"type": "assistant", "requestId": "req-%d" % i,
+            "message": {"id": "msg-%d" % i, "role": "assistant", "content": []}}
+
+
+def _skill_load(slug):
+    return {"type": "user", "toolUseResult": {"success": True, "commandName": unbound.UNBOUND_SKILL_PREFIX + slug},
+            "message": {"role": "user", "content": [{"type": "tool_result", "content": "loaded"}]}}
+
+
+class TestSkillFactsAcrossBlocks(unittest.TestCase):
+    def test_small_blocks_give_the_same_facts(self):
+        entries = [_skill_load("before-compact"), {"type": "system", "subtype": "compact_boundary"},
+                   _skill_load("out-of-window")]
+        entries += [_assistant(i) for i in range(unbound.SKILL_LOADED_WINDOW + 1)]
+        entries += [_prompt("filler " * 40), _skill_load("in-window"), _assistant(999)]
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "session.jsonl"
+            transcript.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            for block in (16, 64, 300, 1 << 20):
+                with self.subTest(block=block), patch.object(unbound, "_REVERSE_READ_BLOCK", block):
+                    facts = unbound.read_skill_facts(str(transcript))
+                    self.assertEqual(facts, {"loaded": {"in-window"}, "session_count": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

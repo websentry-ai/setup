@@ -626,7 +626,7 @@ def _tail_user_prompts(transcript_path: str, n: int) -> List[str]:
                         continue
                     try:
                         entry = json.loads(raw)
-                    except ValueError:
+                    except Exception:
                         continue
                     if (not isinstance(entry, dict) or entry.get('type') != 'user'
                             or _agent_progress_entry(entry) is not None):
