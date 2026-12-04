@@ -392,7 +392,9 @@ def turn_copilot(turn, sandbox, commands, session, t0, pre):
             {'type': 'tool.execution_start', 'id': 's%d' % i, 'timestamp': _stamp(t0, 1 + i),
              'data': {'toolCallId': call_id, 'toolName': call['tool_name'], 'arguments': arguments}},
             {'type': 'tool.execution_complete', 'id': 'c%d' % i, 'timestamp': _stamp(t0, 1.5 + i),
-             'data': {'toolCallId': call_id, 'success': True, 'result': {'content': '<exited with exit code 0>'}}}]
+             'data': {'toolCallId': call_id, 'success': True,
+                      # What Copilot 1.0.60 and later end a finished shell call with.
+                      'result': {'content': '<shellId: 0 completed with exit code 0>'}}}]
     lines.append({'type': 'assistant.message', 'id': 'end', 'timestamp': _stamp(t0, 2 + len(commands)),
                   'data': {'content': REPLY, 'model': 'claude-sonnet-4.5'}})
     with open(events, 'a') as handle:
@@ -851,3 +853,94 @@ def test_b11_fifty_account_commands_cost_at_most_the_lookup_budget_over_the_old_
     # room for the noise of 51 process starts on a loaded machine.
     assert pr_total - staging_total < TURN_BUDGET + 0.15 * len(commands), timings
     assert pr_last - staging_last < TURN_BUDGET + 2, timings
+
+
+# --- B13: a push chained after another command in a line that exited 0 ------------------------------------------
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b13_a_push_chained_after_another_command_sends_its_repository_and_committer(tool, accounts, gateway):
+    """`git add && git commit && git push` only exits 0 when the push ran, so it is read as run wherever the agent
+    reports the exit. Cursor reports none, so its chained push stays as unknown as before."""
+    commands = ['git status && git push backup main',
+                'git add -A && git commit -m "$(cat <<\'EOF\'\nship it\nEOF\n)" && git push']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    keep('b13', tool, body)
+    named, bare = (calls_by_command(body, commands)[c] for c in commands)
+    if tool == 'cursor':
+        assert 'pushed_repo' not in named and 'pushed_repo' not in bare, json.dumps([named, bare], indent=2)
+        return
+    assert named.get('pushed_repo') == 'acme-backup/app', json.dumps(named, indent=2)
+    assert named.get('accounts') == [GIT_ACCOUNT], json.dumps(named, indent=2)
+    assert bare.get('pushed_repo') == 'acme/app', json.dumps(bare, indent=2)
+    assert bare.get('accounts') == [GIT_ACCOUNT], json.dumps(bare, indent=2)
+    assert_no_secret(gateway)
+
+
+def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
+    """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
+    and any in `responses` succeeds with that tool_response."""
+    session, t0 = str(uuid.uuid4()), datetime.now(timezone.utc)
+    turn = Turn(HOOKS['claude-code'], env_for(sandbox, gateway), sandbox['project'])
+    project = str(sandbox['project'])
+    transcript = sandbox['home'] / '.claude' / 'projects' / 'project' / ('%s.jsonl' % session)
+    base = {'session_id': session, 'transcript_path': str(transcript), 'cwd': project, 'permission_mode': 'default'}
+    turn.fire({**base, 'hook_event_name': 'UserPromptSubmit', 'prompt': PROMPT})
+    lines = [{'type': 'user', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 1), 'uuid': 'u0',
+              'message': {'role': 'user', 'content': PROMPT}}]
+    for i, command in enumerate(commands):
+        tool_id = 'toolu_fail_%02d' % i
+        call = {**base, 'tool_name': tool, 'tool_input': {'command': command}, 'tool_use_id': tool_id}
+        if command in failed:
+            turn.fire({**call, 'hook_event_name': 'PostToolUseFailure', 'error': 'Exit code 1'})
+        else:
+            turn.fire({**call, 'hook_event_name': 'PostToolUse', 'tool_response': (responses or {}).get(command, {
+                'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False})})
+        lines += [
+            {'type': 'assistant', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 2 + 2 * i),
+             'uuid': 'a%d' % i, 'message': {'id': 'msg_%d' % i, 'role': 'assistant', 'model': 'claude-sonnet-4-5',
+                                             'content': [{'type': 'tool_use', 'id': tool_id, 'name': tool,
+                                                          'input': {'command': command}}],
+                                             'usage': {'input_tokens': 10, 'output_tokens': 5}}},
+            {'type': 'user', 'sessionId': session, 'cwd': project, 'timestamp': _stamp(t0, 3 + 2 * i),
+             'uuid': 'r%d' % i, 'message': {'role': 'user', 'content': [
+                 {'type': 'tool_result', 'tool_use_id': tool_id, 'content': '', 'is_error': command in failed}]}}]
+    write_jsonl(transcript, lines)
+    turn.fire({**base, 'hook_event_name': 'Stop', 'stop_hook_active': False, 'last_assistant_message': REPLY})
+    return calls_by_command(turn_log(gateway, 'claude-code'), commands)
+
+
+def test_b14_a_push_after_a_failed_command_stays_unknown(accounts, gateway):
+    """How far a failed command got, and so the folder the next call starts in, is not known; the push after it is
+    not resolved in a guessed folder."""
+    commands = ['cd sub && npm test', 'git push backup main']
+    calls = _claude_turn_with_failures(accounts, gateway, commands, {'cd sub && npm test'})
+    push = calls['git push backup main']
+    assert 'pushed_repo' not in push and 'accounts' not in push, json.dumps(push, indent=2)
+
+
+def test_b15_claude_code_does_not_read_a_reinterpreted_exit_as_success(accounts, gateway):
+    """Claude Code reports exit 1 of a trailing grep as "no matches", so a commit that failed and stopped the push
+    still arrives as PostToolUse; that push, and one it reinterpreted outright, stay unknown."""
+    grep = 'git add -A && git commit -m x && git push backup main 2>&1 | grep -i error'
+    noted = 'git status && git push backup main'
+    calls = _claude_turn_with_failures(accounts, gateway, [grep, noted], set(), responses={noted: {
+        'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False,
+        'returnCodeInterpretation': 'No matches found'}})
+    for command in (grep, noted):
+        assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)
+
+
+def test_b16_a_call_backgrounded_while_it_ran_is_not_read_as_exited_0(accounts, gateway):
+    """Moved to the background part-way, a call arrives as PostToolUse with no exit; its chained push stays unknown."""
+    command = 'npm run build && git push backup main'
+    calls = _claude_turn_with_failures(accounts, gateway, [command], set(), responses={command: {
+        'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False, 'backgroundTaskId': 'b1'}})
+    assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)
+
+
+def test_b17_a_claude_code_powershell_exit_0_is_not_read_as_the_chain_running(accounts, gateway):
+    """The PowerShell tool exits with $LASTEXITCODE, which stays 0 when a cmdlet fails and stops the chain."""
+    command = 'git status && Get-Item ./missing && git push backup main'
+    calls = _claude_turn_with_failures(accounts, gateway, [command], set(), tool='PowerShell')
+    assert 'pushed_repo' not in calls[command], json.dumps(calls[command], indent=2)

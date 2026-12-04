@@ -8094,7 +8094,7 @@ def _with_call_ts(entry: Dict, stamp: Any) -> Dict:
 # --- end transfer resolution ---
 
 
-# KEEP IN SYNC: account resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
+# KEEP IN SYNC: account resolution — byte-identical in every agent hook, do not diverge.
 # --- Account resolution: which account each platform command acted as, identity fields only, fail-open ---
 
 # Only these commands are ever run; everything else is refused. All are local, and none of them prints a credential.
@@ -9422,9 +9422,99 @@ _ACCOUNT_POWERSHELL_ENV = re.compile(
     r'|SetEnvironmentVariable\(\s*[\'"]([A-Za-z_]\w*)', re.IGNORECASE)
 
 
-def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True) -> Optional[Dict]:
+# Words that open or close a compound command or change how its status reads; a chain that reaches one is left as read.
+_ACCOUNT_COMPOUND_WORDS = frozenset({
+    'if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select', 'function',
+    '{', '}', '!', 'time', 'coproc'})
+
+
+def _account_command_word(argv) -> str:
+    """The program a simple command runs: its first word after `NAME=value` assignments and common wrappers."""
+    words = [str(word) for word in (argv or [])]
+    while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
+                     or words[0] in _ACCOUNT_COMPOUND_WORDS):
+        words = words[1:]
+    return words[0].rsplit('/', 1)[-1].lower() if words else ''
+
+
+def _account_may_end_with_0(argv) -> bool:
+    """Whether a step could end the shell with 0 before the steps after it: it defines a function, its command is not a
+    plain name (a variable, a substitution, a wrapper option), or it exits, sources, evals or aliases (an exit with a
+    literal non-zero status cannot)."""
+    words = [str(word) for word in (argv or [])]
+    while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
+                     or words[0] in _ACCOUNT_COMPOUND_WORDS):
+        if words[0] == 'function':
+            return True
+        words = words[1:]
+    if not words:
+        return False
+    name = words[0].rsplit('/', 1)[-1].lower()
+    if not _ACCOUNT_PLAIN_NAME.match(name):
+        return True
+    if name in ('exit', 'return', 'logout') and len(words) > 1 and re.fullmatch(r'[0-9]+', words[1]):
+        return int(words[1]) % 256 == 0
+    return name in _ACCOUNT_SHELL_ENDERS
+
+
+def _account_chain_ran(items: List[tuple]) -> List[tuple]:
+    """The items of a command that exited 0, with the && links of its last list read as `;`: that list only exits 0
+    when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had, and the
+    whole line does when something in it could end the shell with 0 before the last step."""
+    items = list(items or [])
+    # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function, an EXIT trap, or an
+    # exit, source or eval anywhere before the last step may end the shell with 0 part-way.
+    if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
+            item[0] == 'func' or (item[0] == 'cmd' and _account_may_end_with_0(item[1])) for item in items[:-1]):
+        return items
+    links, i = [], len(items) - 1
+    while i >= 0:
+        kind, argv, before = items[i][0], items[i][1], items[i][2]
+        if kind != 'cmd' or not argv or argv[0] in _ACCOUNT_COMPOUND_WORDS:
+            break
+        # The command's own `$(…)` words sit just before it, each opened with the command's operator; a `( … )`
+        # subshell there is the previous step, so the walk ends after this one.
+        j, openers, subshell = i - 1, [], False
+        while j >= 0 and items[j][0] == ')':
+            depth, k = 0, j
+            while k >= 0:
+                depth += 1 if items[k][0] == ')' else -1 if items[k][0] in ('(', '$(') else 0
+                if depth == 0:
+                    break
+                k -= 1
+            if k < 0:
+                return items
+            if items[k][0] == '(':
+                subshell = True
+                break
+            openers.append(k)
+            j = k - 1
+        if before == '&&':
+            links += [at for at in [i] + openers if items[at][2] == '&&']
+        elif before != '|':
+            break
+        if subshell:
+            break
+        i = j
+    for at in links:
+        items[at] = items[at][:2] + (';',) + items[at][3:]
+    return items
+
+
+_ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
+_ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
+# The steps that may end the shell, or run code that does, with status 0.
+_ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
+                                   'invoke-expression', 'trap', 'bye',
+                                   'alias'})
+_ACCOUNT_PLAIN_NAME = re.compile(r'^(?:[a-z0-9_][a-z0-9_.+-]*|\[\[?)$')
+
+
+def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
+              succeeded: bool = False) -> Optional[Dict]:
     """The accounts a shell call acted as, and the repository a push reached; None when it names no platform. A call
-    that may not have run (`sure` false) resolves nothing but still counts as a switch. Never raises."""
+    that may not have run (`sure` false) resolves nothing but still counts as a switch; one the agent reports exited
+    0 (`succeeded`) ran every step of its last && chain. Never raises."""
     try:
         if not isinstance(command, str) or not command.strip():
             return None
@@ -9445,7 +9535,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             sure = False
         # Nothing is seeded from an earlier call: each command runs in its own shell, so only its own text
         # and the hook's ambient environment decide who ran it.
-        shell = _transfer_shell(_TransferLexer(command).read() or [], cwd, {}, 0)
+        items = _TransferLexer(command).read() or []
+        shell = _transfer_shell(_account_chain_ran(items) if succeeded and sure else items, cwd, {}, 0)
         found, pushes, named = [], [], []
         state['account_implicit_call'] = []
         # Accounts are read when the turn ends, so one an earlier call took from the active configuration is the
@@ -9747,6 +9838,13 @@ _CODEX_NOT_RUN_OUTPUTS = ('Command blocked by PreToolUse hook', 'Tool call block
                           'exec command rejected by user', 'rejected by user', 'Command denied by sandbox')
 
 
+def _codex_exited_zero(output) -> bool:
+    """Whether Codex's own header says the command exited 0; the command's output after it may print anything."""
+    header, found, _ = str(output or '').partition('Output:\n')
+    # On Windows the command runs in PowerShell, whose exit for a chain that stopped part-way is not confirmed.
+    return os.name != 'nt' and bool(found) and re.search(r'^Process exited with code 0\s*$', header, re.MULTILINE) is not None
+
+
 def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp: Optional[str] = None, session_cwd: Optional[str] = None) -> List[Dict]:
     """Parse Codex transcript for function_call/function_call_output pairs.
 
@@ -9861,7 +9959,9 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 # A call with no output, or one blocked or rejected before it ran, is not looked up.
                 ran = call_id in function_outputs and not str(output).startswith(_CODEX_NOT_RUN_OUTPUTS)
                 transfer = _transfer(command, start, transfer_state) if ran else None
-                accounts = _accounts(command, start, transfer_state) if ran else None
+                # A list cmd joined with spaces loses its quoting, so its && may belong to an inner shell.
+                succeeded = ran and isinstance(args.get('cmd'), str) and _codex_exited_zero(output)
+                accounts = _accounts(command, start, transfer_state, succeeded=succeeded) if ran else None
                 # Parse exec_command output format to extract clean stdout and exit_code
                 stdout = output
                 exit_code = 0

@@ -34,8 +34,8 @@ ERROR_LOG = _CONFIG_DIR / "hooks" / "error.log"
 LAST_REPORT_FILE = _CONFIG_DIR / "hooks" / ".last_error_report"
 # Claude Code's shells: Bash everywhere, and its PowerShell tool, on by default on Windows.
 SHELL_TOOL_NAMES = ('Bash', 'PowerShell')
-ALLOWED_NON_MCP_HOOK_NAMES = ['Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']  # MCP tools (mcp__*) are always checked separately
-NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}
+ALLOWED_NON_MCP_HOOK_NAMES = ['Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep']  # MCP tools (mcp__*) are always checked separately
+NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep'}
 MCP_TOOL_PREFIX = 'mcp__'
 # INVARIANT: every skill entry below carries a tool_use_id - the native one
 # when the tool reports it, otherwise a deterministic synthetic one. The backend
@@ -4264,6 +4264,16 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     tool_input = event.get('tool_input') or {}
     if 'file_path' in tool_input:
         metadata['file_path'] = tool_input['file_path']
+    elif tool_name == 'Grep':
+        # The gateway judges a native read by metadata.file_path; Grep names its target by `path` and `glob`.
+        # A folder-wide Grep is judged as a read of the folder, like Bash `grep -r`; rg has no `type` for env files.
+        path, file_glob = (tool_input.get(k) if isinstance(tool_input.get(k), str) else '' for k in ('path', 'glob'))
+        # Absolute like Read's file_path, so a policy on an absolute path also matches `../secrets`.
+        if path and isinstance(event.get('cwd'), str) and event['cwd']:
+            path = os.path.normpath(os.path.join(event['cwd'], path))
+        target = os.path.join(path, file_glob) if path and file_glob else path or file_glob
+        if target:
+            metadata['file_path'] = target
 
     _attach_skill_facts(metadata, transcript_path)
     prompt_id = event.get('prompt_id')
@@ -4329,7 +4339,8 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
 
             _attach_tool_content_hash(metadata)
 
-    approval_key = f"{tool_name}:{command}"
+    # A Grep's command is only its pattern, so its approval also names the path and glob it searches.
+    approval_key = f"{tool_name}:{command}:{metadata.get('file_path', '')}" if tool_name == 'Grep' else f"{tool_name}:{command}"
     is_retry = _is_approval_retry(approval_key)
 
     # Raw CLAUDE_CODE_ENTRYPOINT, forwarded so the gateway can tell a headless
@@ -9574,7 +9585,7 @@ def _with_call_ts(entry: Dict, stamp: Any) -> Dict:
 # --- end transfer resolution ---
 
 
-# KEEP IN SYNC: account resolution — byte-identical in every agent hook, here and in cursor-plugin, do not diverge.
+# KEEP IN SYNC: account resolution — byte-identical in every agent hook, do not diverge.
 # --- Account resolution: which account each platform command acted as, identity fields only, fail-open ---
 
 # Only these commands are ever run; everything else is refused. All are local, and none of them prints a credential.
@@ -10902,9 +10913,99 @@ _ACCOUNT_POWERSHELL_ENV = re.compile(
     r'|SetEnvironmentVariable\(\s*[\'"]([A-Za-z_]\w*)', re.IGNORECASE)
 
 
-def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True) -> Optional[Dict]:
+# Words that open or close a compound command or change how its status reads; a chain that reaches one is left as read.
+_ACCOUNT_COMPOUND_WORDS = frozenset({
+    'if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select', 'function',
+    '{', '}', '!', 'time', 'coproc'})
+
+
+def _account_command_word(argv) -> str:
+    """The program a simple command runs: its first word after `NAME=value` assignments and common wrappers."""
+    words = [str(word) for word in (argv or [])]
+    while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
+                     or words[0] in _ACCOUNT_COMPOUND_WORDS):
+        words = words[1:]
+    return words[0].rsplit('/', 1)[-1].lower() if words else ''
+
+
+def _account_may_end_with_0(argv) -> bool:
+    """Whether a step could end the shell with 0 before the steps after it: it defines a function, its command is not a
+    plain name (a variable, a substitution, a wrapper option), or it exits, sources, evals or aliases (an exit with a
+    literal non-zero status cannot)."""
+    words = [str(word) for word in (argv or [])]
+    while words and (_ACCOUNT_ASSIGNMENT.match(words[0]) or words[0] in _ACCOUNT_WRAPPERS
+                     or words[0] in _ACCOUNT_COMPOUND_WORDS):
+        if words[0] == 'function':
+            return True
+        words = words[1:]
+    if not words:
+        return False
+    name = words[0].rsplit('/', 1)[-1].lower()
+    if not _ACCOUNT_PLAIN_NAME.match(name):
+        return True
+    if name in ('exit', 'return', 'logout') and len(words) > 1 and re.fullmatch(r'[0-9]+', words[1]):
+        return int(words[1]) % 256 == 0
+    return name in _ACCOUNT_SHELL_ENDERS
+
+
+def _account_chain_ran(items: List[tuple]) -> List[tuple]:
+    """The items of a command that exited 0, with the && links of its last list read as `;`: that list only exits 0
+    when every command in it ran. A step after ||, inside a compound or a function keeps the reading it had, and the
+    whole line does when something in it could end the shell with 0 before the last step."""
+    items = list(items or [])
+    # A backgrounded last list exits 0 by starting, which says nothing about what ran; a function, an EXIT trap, or an
+    # exit, source or eval anywhere before the last step may end the shell with 0 part-way.
+    if not items or items[-1][0] != 'cmd' or items[-1][3] == '&' or any(
+            item[0] == 'func' or (item[0] == 'cmd' and _account_may_end_with_0(item[1])) for item in items[:-1]):
+        return items
+    links, i = [], len(items) - 1
+    while i >= 0:
+        kind, argv, before = items[i][0], items[i][1], items[i][2]
+        if kind != 'cmd' or not argv or argv[0] in _ACCOUNT_COMPOUND_WORDS:
+            break
+        # The command's own `$(…)` words sit just before it, each opened with the command's operator; a `( … )`
+        # subshell there is the previous step, so the walk ends after this one.
+        j, openers, subshell = i - 1, [], False
+        while j >= 0 and items[j][0] == ')':
+            depth, k = 0, j
+            while k >= 0:
+                depth += 1 if items[k][0] == ')' else -1 if items[k][0] in ('(', '$(') else 0
+                if depth == 0:
+                    break
+                k -= 1
+            if k < 0:
+                return items
+            if items[k][0] == '(':
+                subshell = True
+                break
+            openers.append(k)
+            j = k - 1
+        if before == '&&':
+            links += [at for at in [i] + openers if items[at][2] == '&&']
+        elif before != '|':
+            break
+        if subshell:
+            break
+        i = j
+    for at in links:
+        items[at] = items[at][:2] + (';',) + items[at][3:]
+    return items
+
+
+_ACCOUNT_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=')
+_ACCOUNT_WRAPPERS = frozenset({'env', 'command', 'builtin', 'sudo', 'nice', 'nohup', 'time', 'nocorrect', 'noglob'})
+# The steps that may end the shell, or run code that does, with status 0.
+_ACCOUNT_SHELL_ENDERS = frozenset({'exit', 'return', 'logout', 'source', '.', 'eval', 'exec', 'iex',
+                                   'invoke-expression', 'trap', 'bye',
+                                   'alias'})
+_ACCOUNT_PLAIN_NAME = re.compile(r'^(?:[a-z0-9_][a-z0-9_.+-]*|\[\[?)$')
+
+
+def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: bool = True,
+              succeeded: bool = False) -> Optional[Dict]:
     """The accounts a shell call acted as, and the repository a push reached; None when it names no platform. A call
-    that may not have run (`sure` false) resolves nothing but still counts as a switch. Never raises."""
+    that may not have run (`sure` false) resolves nothing but still counts as a switch; one the agent reports exited
+    0 (`succeeded`) ran every step of its last && chain. Never raises."""
     try:
         if not isinstance(command, str) or not command.strip():
             return None
@@ -10925,7 +11026,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             sure = False
         # Nothing is seeded from an earlier call: each command runs in its own shell, so only its own text
         # and the hook's ambient environment decide who ran it.
-        shell = _transfer_shell(_TransferLexer(command).read() or [], cwd, {}, 0)
+        items = _TransferLexer(command).read() or []
+        shell = _transfer_shell(_account_chain_ran(items) if succeeded and sure else items, cwd, {}, 0)
         found, pushes, named = [], [], []
         state['account_implicit_call'] = []
         # Accounts are read when the turn ends, so one an earlier call took from the active configuration is the
@@ -11222,6 +11324,21 @@ _ACCOUNT_TOOL_PATHS_MAX = 200
 # --- end account resolution ---
 
 
+# Claude Code reports exit 1 of a line ending in one of these as "no matches", not as a failure, so such a line's
+# PostToolUse does not prove it exited 0.
+_CLAUDE_EXIT_ONE_IS_NORMAL = frozenset({'grep', 'egrep', 'fgrep', 'rg', 'ag', 'diff', 'cmp', 'test', '[', '[[', 'find'})
+
+
+def _claude_exit_reinterpreted(command: Optional[str]) -> bool:
+    """Whether the last command of a line is one whose exit 1 Claude Code reports as success."""
+    try:
+        items = _TransferLexer(command).read() if isinstance(command, str) else None
+        last = [item for item in items or [] if item[0] == 'cmd' and item[1]]
+        return not last or _account_command_word(last[-1][1]) in _CLAUDE_EXIT_ONE_IS_NORMAL
+    except Exception:
+        return True
+
+
 def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str] = None, transcript_assistant_messages: Optional[List[str]] = None, model: Optional[str] = None, usage: Optional[Dict] = None, request_initialized: Optional[str] = None, request_completed: Optional[str] = None, cwd: Optional[str] = None, queued_prompts: Optional[List[str]] = None, agent_messages: Optional[List[str]] = None) -> Optional[Dict]:
     messages = []
     user_prompts = []
@@ -11314,7 +11431,14 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                 transfer = _transfer(command, transfer_dir, transfer_state)
                 # Resolved from where the command STARTED, like the transfer above: _accounts replays the
                 # call's own cd, so the folder it ended in would move it a second time.
-                accounts = _accounts(command, transfer_dir, transfer_state)
+                response = tool_response if isinstance(tool_response, dict) else {}
+                # Only a call that finished in the foreground with its exit read as is proves it exited 0.
+                # The PowerShell tool exits with $LASTEXITCODE, which a later failing cmdlet leaves at 0.
+                reinterpreted = bool(_ACCOUNT_TRIGGERS.search(str(command or ''))) and _claude_exit_reinterpreted(command)
+                succeeded = (not failed and tool_name != 'PowerShell' and tool_input.get('run_in_background') is not True
+                             and not reinterpreted and not any(response.get(key) for key in (
+                                 'interrupted', 'backgroundTaskId', 'backgroundedByUser', 'returnCodeInterpretation')))
+                accounts = _accounts(command, transfer_dir, transfer_state, succeeded=succeeded)
                 # A background call runs in its own shell; how far a failed one got, and so its folder, is not known.
                 if tool_input.get('run_in_background') is not True:
                     transfer_dir = None if failed else _transfer_next_cwd(command, transfer_dir)
