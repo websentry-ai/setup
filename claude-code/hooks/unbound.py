@@ -588,6 +588,59 @@ def _transcript_model(transcript_path: Optional[str]) -> Optional[str]:
     return None
 
 
+_REVERSE_READ_BLOCK = 1024 * 1024
+
+
+def _reverse_line_blocks(f):
+    """Yield the file's lines in blocks, newest block first, each block's lines in file
+    order. Callers that only need the tail stop early instead of reading a transcript
+    that can run to hundreds of megabytes."""
+    pos = f.seek(0, os.SEEK_END)
+    pending = []  # pieces of a line longer than one block, newest first
+    while pos > 0:
+        step = min(_REVERSE_READ_BLOCK, pos)
+        pos -= step
+        f.seek(pos)
+        chunk = f.read(step)
+        if pos > 0:
+            cut = chunk.find(b'\n')
+            if cut == -1:
+                pending.append(chunk)
+                continue
+            head, chunk = chunk[:cut], chunk[cut + 1:]
+        else:
+            head = b''
+        yield chunk + b''.join(reversed(pending))
+        pending = [head]
+
+
+def _tail_user_prompts(transcript_path: str, n: int) -> List[str]:
+    """The last n typed prompts in the transcript, oldest first, read from the end so a
+    long session costs only as much as its last n prompts are deep."""
+    prompts: List[str] = []
+    try:
+        with open(transcript_path, 'rb') as f:
+            for block in _reverse_line_blocks(f):
+                for raw in reversed(block.split(b'\n')):
+                    if not raw.strip():
+                        continue
+                    try:
+                        entry = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if (not isinstance(entry, dict) or entry.get('type') != 'user'
+                            or _agent_progress_entry(entry) is not None):
+                        continue
+                    typed = _typed_user_text(entry)
+                    if typed:
+                        prompts.append(typed)
+                        if len(prompts) >= n:
+                            return prompts[::-1]
+    except OSError:
+        pass
+    return prompts[::-1]
+
+
 _USAGE_FIELDS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
 
 
@@ -985,9 +1038,7 @@ def get_recent_user_prompts_for_session(
         return prompts[-n:]
 
     if transcript_path and transcript_path != 'undefined' and os.path.exists(transcript_path):
-        data = parse_transcript_file(transcript_path, include_usage=False)
-        user_messages = data.get('user_messages') or []
-        return [m.get('content') for m in user_messages[-n:] if m.get('content')]
+        return _tail_user_prompts(transcript_path, n)
 
     return []
 
@@ -3882,52 +3933,60 @@ def read_skill_facts(transcript_path: Optional[str]) -> Dict:
     facts = {'loaded': set(), 'session_count': 0}
     if not transcript_path:
         return facts
-    try:
-        with open(transcript_path, 'rb') as f:
-            lines = f.read().split(b'\n')
-    except OSError:
-        return facts
 
+    # Once the window closes only skill loads still count, and a skill load writes the
+    # commandName key and the prefixed name onto its line verbatim, so lines and whole
+    # blocks missing either are skipped unparsed.
+    prefix = UNBOUND_SKILL_PREFIX.encode()
     session_names = set()
     seen_turn_keys = set()
     turns = 0
     in_window = True
-    for raw in reversed(lines):
-        if not raw.strip():
-            continue
-        try:
-            entry = json.loads(raw)
-        except Exception:
-            continue
-        if not isinstance(entry, dict) or entry.get('isSidechain'):
-            continue
-        entry_type = entry.get('type')
-        if entry_type == 'system' and entry.get('subtype') == 'compact_boundary':
-            in_window = False
-            continue
-        if entry_type == 'assistant':
-            # One assistant message arrives as several streamed lines under one id, so
-            # counting lines would shrink the window to a fraction of the turns it names.
-            message = entry.get('message') or {}
-            mid, rid = message.get('id'), entry.get('requestId')
-            key = (mid, rid) if (mid and rid) else ('', len(seen_turn_keys))
-            if key not in seen_turn_keys:
-                seen_turn_keys.add(key)
-                turns += 1
-            if turns > SKILL_LOADED_WINDOW:
-                in_window = False
-            continue
-        if entry_type != 'user':
-            continue
-        result = entry.get('toolUseResult')
-        if not isinstance(result, dict) or result.get('success') is not True:
-            continue
-        name = result.get('commandName')
-        if not isinstance(name, str) or not name.startswith(UNBOUND_SKILL_PREFIX):
-            continue
-        session_names.add(name)
-        if in_window:
-            facts['loaded'].add(name[len(UNBOUND_SKILL_PREFIX):])
+    try:
+        with open(transcript_path, 'rb') as f:
+            for block in _reverse_line_blocks(f):
+                if not in_window and (b'commandName' not in block or prefix not in block):
+                    continue
+                for raw in reversed(block.split(b'\n')):
+                    if not in_window and (b'commandName' not in raw or prefix not in raw):
+                        continue
+                    if not raw.strip():
+                        continue
+                    try:
+                        entry = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(entry, dict) or entry.get('isSidechain'):
+                        continue
+                    entry_type = entry.get('type')
+                    if entry_type == 'system' and entry.get('subtype') == 'compact_boundary':
+                        in_window = False
+                        continue
+                    if entry_type == 'assistant':
+                        # One assistant message arrives as several streamed lines under one id, so
+                        # counting lines would shrink the window to a fraction of the turns it names.
+                        message = entry.get('message') or {}
+                        mid, rid = message.get('id'), entry.get('requestId')
+                        key = (mid, rid) if (mid and rid) else ('', len(seen_turn_keys))
+                        if key not in seen_turn_keys:
+                            seen_turn_keys.add(key)
+                            turns += 1
+                        if turns > SKILL_LOADED_WINDOW:
+                            in_window = False
+                        continue
+                    if entry_type != 'user':
+                        continue
+                    result = entry.get('toolUseResult')
+                    if not isinstance(result, dict) or result.get('success') is not True:
+                        continue
+                    name = result.get('commandName')
+                    if not isinstance(name, str) or not name.startswith(UNBOUND_SKILL_PREFIX):
+                        continue
+                    session_names.add(name)
+                    if in_window:
+                        facts['loaded'].add(name[len(UNBOUND_SKILL_PREFIX):])
+    except OSError:
+        return {'loaded': set(), 'session_count': 0}
 
     facts['session_count'] = len(session_names)
     return facts
