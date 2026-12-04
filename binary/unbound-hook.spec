@@ -42,6 +42,9 @@ HIDDEN = [
     "pathlib", "pickle", "platform", "plistlib", "pwd", "re", "shutil", "socket",
     "shlex", "sqlite3", "stat", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
     "urllib", "urllib.request", "urllib.error", "importlib.util",
+    # json's C parser. Nuitka does not follow json's guarded `from _json import`, and
+    # json silently falls back to a pure-Python parser about 8x slower on transcripts.
+    "_json",
 ]
 
 a = Analysis(
