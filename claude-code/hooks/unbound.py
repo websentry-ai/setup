@@ -4474,7 +4474,15 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     if api_response.get('sync_skills'):
         _dispatch_skills_sync(api_key, _unbound_app_label(event))
 
-    return transform_response_for_claude(api_response)
+    result = transform_response_for_claude(api_response)
+    hide = [g for g in api_response.get('hide_globs') or [] if isinstance(g, str) and g]
+    if tool_name == 'Grep' and api_response.get('decision') == 'allow' and hide:
+        # Claude Code splits Grep's `glob` on spaces, so `!` globs hide protected files from the search.
+        new_input = dict(event.get('tool_input') or {})
+        own = new_input.get('glob') if isinstance(new_input.get('glob'), str) else ''
+        new_input['glob'] = ' '.join([own] + ['!' + g for g in hide]).strip()
+        result.setdefault('hookSpecificOutput', {'hookEventName': 'PreToolUse'})['updatedInput'] = new_input
+    return result
 
 
 def _github_remote_path(remote_url: str) -> Optional[str]:
