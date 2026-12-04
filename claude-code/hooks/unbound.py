@@ -4268,6 +4268,9 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
         # The gateway judges a native read by metadata.file_path; Grep names its target by `path` and `glob`.
         # A folder-wide Grep is judged as a read of the folder, like Bash `grep -r`; rg has no `type` for env files.
         path, file_glob = (tool_input.get(k) if isinstance(tool_input.get(k), str) else '' for k in ('path', 'glob'))
+        # Absolute like Read's file_path, so a policy on an absolute path also matches `../secrets`.
+        if path and isinstance(event.get('cwd'), str) and event['cwd']:
+            path = os.path.normpath(os.path.join(event['cwd'], path))
         target = os.path.join(path, file_glob) if path and file_glob else path or file_glob
         if target:
             metadata['file_path'] = target

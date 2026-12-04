@@ -1620,10 +1620,6 @@ class TestLocalScriptFingerprint(ProcessPreToolUseBase):
         self.assertEqual(cfg.get("scriptHash"), self.sha)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestGrepPolicyCheck(ProcessPreToolUseBase):
     def _send(self, tool_input, tools_to_check):
         sent = []
@@ -1636,15 +1632,20 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
         return sent, result
 
     def test_grep_path_is_sent_as_file_path(self):
-        sent, result = self._send({"pattern": ".", "path": "C:\\proj\\test.env"}, ["Read", "Grep"])
+        target = os.path.join(self.cwd, "proj", "test.env")
+        sent, result = self._send({"pattern": ".", "path": target}, ["Read", "Grep"])
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0]["tool_name"], "Grep")
-        self.assertEqual(sent[0]["metadata"]["file_path"], "C:\\proj\\test.env")
+        self.assertEqual(sent[0]["metadata"]["file_path"], target)
         self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_grep_glob_is_joined_to_its_path(self):
         sent, _ = self._send({"pattern": ".", "path": "proj", "glob": "*.env"}, ["Grep"])
-        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join("proj", "*.env"))
+        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join(self.cwd, "proj", "*.env"))
+
+    def test_grep_relative_path_resolves_against_cwd(self):
+        sent, _ = self._send({"pattern": ".", "path": "src/../secrets"}, ["Grep"])
+        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join(self.cwd, "secrets"))
 
     def test_grep_glob_alone_is_the_file_path(self):
         sent, _ = self._send({"pattern": ".", "glob": "**/*.env", "path": None}, ["Grep"])
@@ -1659,3 +1660,7 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
         sent, result = self._send({"pattern": ".", "path": "test.env"}, ["Read"])
         self.assertEqual(sent, [])
         self.assertEqual(result, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
