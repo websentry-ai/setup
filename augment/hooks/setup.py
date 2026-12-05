@@ -98,6 +98,13 @@ def build_tool_permissions_block() -> List[Dict]:
             "permission": {"type": "ask-user"},
         },
         {
+            # Augment 1.x names its shell tool bash; the hook delegates WARN to this rule as for launch-process.
+            "toolName": "bash",
+            "shellInputRegex": _HIGH_RISK_SHELL_REGEX,
+            "eventType": "tool-call",
+            "permission": {"type": "ask-user"},
+        },
+        {
             # DEFER (schema TBC): the "mcp:.*" toolName pattern is unverified
             # against a live Augment instance — confirm before relying on it.
             # Gateway deny remains authoritative regardless.
