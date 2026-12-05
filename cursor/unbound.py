@@ -9856,8 +9856,8 @@ def build_llm_exchange(events, api_key=None):
     if user_prompt:
         messages.append({'role': 'user', 'content': user_prompt})
     
-    if assistant_response:
-        assistant_msg = {'role': 'assistant', 'content': assistant_response}
+    if assistant_response or assistant_tool_uses:
+        assistant_msg = {'role': 'assistant', 'content': assistant_response or ''}
         if assistant_tool_uses:
             assistant_msg['tool_use'] = assistant_tool_uses
         messages.append(assistant_msg)

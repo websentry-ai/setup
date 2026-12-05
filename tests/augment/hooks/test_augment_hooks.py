@@ -580,6 +580,17 @@ class TestStopExchange(_HomeTmp):
         self.assertEqual(tu["tool_response"], {"stdout": "file1\nfile2"})
         self.assertEqual(tu["tool_use_id"], "tuid-9")
 
+    def test_augment_bash_is_reported_as_a_terminal_command(self):
+        # Augment 1.x names its shell tool `bash`; it is gated and reported like launch-process.
+        self.assertIn("bash", unbound.ALLOWED_NON_MCP_HOOK_NAMES)
+        tu = unbound._augment_posttooluse_to_exchange({
+            "tool_name": "bash", "tool_input": {"command": "cat .env", "timeout": 30},
+            "tool_output": "TOKEN=abc", "tool_use_id": "t-bash",
+        })
+        self.assertEqual(tu["tool_name"], "Bash")
+        self.assertEqual(tu["tool_input"], {"command": "cat .env"})
+        self.assertEqual(tu["tool_response"], {"stdout": "TOKEN=abc"})
+
     def test_posttooluse_canonicalization(self):
         # view -> Read (output in tool_response.content); save-file -> Write
         # (content in tool_input); MCP -> mcp__<server>__<tool>.

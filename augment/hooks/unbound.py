@@ -33,6 +33,7 @@ LAST_REPORT_FILE = Path.home() / ".augment" / "hooks" / ".last_error_report"
 # unmapped Augment tool still reaches policy evaluation.
 AUGMENT_TOOL_FAMILY = {
     'launch-process': 'Bash',
+    'bash': 'Bash',
     'str-replace-editor': 'Edit',
     'save-file': 'Write',
     'view': 'Read',
@@ -57,7 +58,7 @@ _SKILL_BODY_SCAN_LIMIT = 400
 _SKILL_BODY_MATCH_CHARS = 400
 # Non-MCP Augment tools we always evaluate (the rest fall through to the cache
 # fast path). MCP tools are detected via the is_mcp_tool flag, not a name prefix.
-ALLOWED_NON_MCP_HOOK_NAMES = ['launch-process', 'str-replace-editor', 'save-file', 'view', 'read-file', 'remove-files', 'apply_patch']
+ALLOWED_NON_MCP_HOOK_NAMES = ['launch-process', 'bash', 'str-replace-editor', 'save-file', 'view', 'read-file', 'remove-files', 'apply_patch']
 CLAUDE_PLUGIN_CACHE_DIR = Path.home() / ".claude" / "plugins" / "cache"
 POLICY_CACHE_FILE = Path.home() / ".augment" / "hooks" / ".policy_cache.json"
 CACHE_TTL_SECONDS = 300
@@ -3449,7 +3450,7 @@ def _is_shell_write_command(command):
 # Write tools, git write subcommands and shell writes only; the read tools (view, read-file) are ungated, remove-files is a write, and every other shell command (ls, cat, npm test) is ungated.
 _REPO_GATE_WRITE_TOOLS = frozenset({'str-replace-editor', 'save-file',
                                     'remove-files', 'apply_patch'})
-_REPO_GATE_SHELL_TOOLS = frozenset({'launch-process'})
+_REPO_GATE_SHELL_TOOLS = frozenset({'launch-process', 'bash'})
 _REPO_GATE_TOOLS = _REPO_GATE_WRITE_TOOLS | _REPO_GATE_SHELL_TOOLS
 REPO_GATE_BLOCK_CONTEXT = (
     'This action was blocked by an organization repository-scope policy. Do not '
