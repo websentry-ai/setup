@@ -67,6 +67,24 @@ class TestTurnIsTheUnreportedPrompts(unittest.TestCase):
         self.assertEqual(tool_use[0]["command"], "Get-ChildItem")
         self.assertEqual(tool_use[0]["output"], "file.txt")
 
+    def _failed_shell(self, code):
+        path = _transcript([
+            _entry("user.message", _id="u1", content="run it"),
+            _entry("tool.execution_start", toolCallId="call-f", toolName="bash",
+                   arguments={"command": "cat .env"}),
+            _entry("tool.execution_complete", toolCallId="call-f", success=False,
+                   error={"message": "TOKEN=abc\nexit 1", "code": code}),
+            _entry("assistant.message", content="done"),
+        ])
+        exchange, *_ = unbound.build_exchange_from_transcript(path, SESSION)
+        return exchange["messages"][1]["tool_use"][0].get("output", "")
+
+    def test_a_failed_shell_call_reports_its_error_output(self):
+        self.assertEqual(self._failed_shell("failure"), "TOKEN=abc\nexit 1")
+
+    def test_a_denied_shell_call_reports_no_output(self):
+        self.assertEqual(self._failed_shell("denied"), "")
+
     def test_write_powershell_is_not_emitted(self):
         path = _transcript([
             _entry("user.message", _id="u1", content="answer the prompt"),
