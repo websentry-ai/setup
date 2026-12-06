@@ -1,0 +1,197 @@
+"""The browser extension installer: Chrome policy edits, host files, and the host itself."""
+
+import json
+import plistlib
+import struct
+import subprocess
+import sys
+from unittest.mock import patch
+
+import pytest
+
+from tests.conftest import load_module
+
+SETUP = load_module("unbound-browser-extension/setup.py")
+OURS = SETUP.FORCELIST_ENTRY
+OTHER = "aeblfdkhhhdcdjpifhhbdiojplfjncoa;https://clients2.google.com/service/update2/crx"
+
+
+class TestApplyPolicy:
+    def test_adds_the_entry_and_merges_with_cloud_policy(self):
+        assert SETUP.apply_policy({}, True) == {
+            "ExtensionInstallForcelist": [OURS],
+            "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"],
+        }
+
+    def test_keeps_the_admins_entries_and_other_policies(self):
+        before = {"ExtensionInstallForcelist": [OTHER], "PolicyListMultipleSourceMergeList": ["URLBlocklist"],
+                  "HomepageLocation": "https://intranet"}
+        after = SETUP.apply_policy(before, True)
+        assert after["ExtensionInstallForcelist"] == [OTHER, OURS]
+        assert after["PolicyListMultipleSourceMergeList"] == ["URLBlocklist", "ExtensionInstallForcelist"]
+        assert after["HomepageLocation"] == "https://intranet"
+        assert before["ExtensionInstallForcelist"] == [OTHER], "the input must not be changed"
+
+    def test_adding_twice_changes_nothing(self):
+        once = SETUP.apply_policy({}, True)
+        assert SETUP.apply_policy(once, True) == once
+        # An entry written without the update URL is still ours.
+        bare = {"ExtensionInstallForcelist": [SETUP.EXTENSION_ID],
+                "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
+        assert SETUP.apply_policy(bare, True) == bare
+
+    def test_removing_leaves_only_what_was_there_before(self):
+        before = {"ExtensionInstallForcelist": [OTHER], "HomepageLocation": "https://intranet"}
+        assert SETUP.apply_policy(SETUP.apply_policy(before, True), False) == {
+            "ExtensionInstallForcelist": [OTHER],
+            "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"],
+            "HomepageLocation": "https://intranet",
+        }
+        assert SETUP.apply_policy(SETUP.apply_policy({}, True), False) == {}
+
+    def test_a_value_of_the_wrong_type_is_replaced_not_crashed_on(self):
+        assert SETUP.apply_policy({"ExtensionInstallForcelist": "junk"}, True)["ExtensionInstallForcelist"] == [OURS]
+
+
+class TestHostFiles:
+    def test_mac_host_runs_directly_on_the_setup_python(self):
+        files = {str(p): (data, mode) for p, data, mode in SETUP.host_files("darwin", "/opt/homebrew/bin/python3")}
+        script, mode = files["/Library/Application Support/Unbound/BrowserExtension/unbound_host.py"]
+        assert script.startswith(b"#!/opt/homebrew/bin/python3\n") and mode == 0o755
+        manifest = json.loads(files["/Library/Google/Chrome/NativeMessagingHosts/com.unbound.host.json"][0])
+        assert manifest == {
+            "name": "com.unbound.host",
+            "description": "Unbound native messaging host",
+            "path": "/Library/Application Support/Unbound/BrowserExtension/unbound_host.py",
+            "type": "stdio",
+            "allowed_origins": ["chrome-extension://dhmncefokekbnfblnlcdappkednipdlc/"],
+        }
+
+    def test_linux_uses_chromes_system_folder(self):
+        paths = [str(p) for p, _, _ in SETUP.host_files("linux", "/usr/bin/python3")]
+        assert paths == ["/opt/unbound/browser-extension/unbound_host.py",
+                         "/etc/opt/chrome/native-messaging-hosts/com.unbound.host.json"]
+
+    def test_windows_launcher_never_echoes_into_chromes_stream(self, monkeypatch):
+        monkeypatch.setenv("ProgramW6432", r"C:\Program Files")
+        files = {p.name: data for p, data, _ in SETUP.host_files("windows", r"C:\Python312\python.exe")}
+        bat = files["unbound_host.bat"].decode()
+        assert bat.startswith('@"C:\\Python312\\python.exe" "') and bat.endswith('unbound_host.py" %*\r\n')
+        assert json.loads(files["com.unbound.host.json"])["path"].endswith("unbound_host.bat")
+        assert not files["unbound_host.py"].startswith(b"#!")
+
+    def test_a_python_path_a_shebang_cannot_hold_falls_back(self, monkeypatch):
+        monkeypatch.setattr(SETUP.sys, "executable", "/Applications/My Python/bin/python3")
+        assert SETUP.host_python("darwin") == "/usr/bin/python3"
+        monkeypatch.setattr(SETUP.sys, "executable", "/usr/local/bin/python3")
+        assert SETUP.host_python("darwin") == "/usr/local/bin/python3"
+
+
+def _ask_host(tmp_path, config):
+    home = tmp_path / "home"
+    (home / ".unbound").mkdir(parents=True)
+    if config is not None:
+        (home / ".unbound" / "config.json").write_text(config)
+    host = tmp_path / "unbound_host.py"
+    host.write_text(SETUP.HOST_SOURCE)
+    message = json.dumps({"type": "get_key"}).encode()
+    out = subprocess.run([sys.executable, str(host), "chrome-extension://x/"],
+                         input=struct.pack("=I", len(message)) + message,
+                         capture_output=True, timeout=30, env={"HOME": str(home), "USERPROFILE": str(home)}).stdout
+    (length,) = struct.unpack("=I", out[:4])
+    return json.loads(out[4:4 + length])
+
+
+class TestHost:
+    def test_returns_the_device_token_and_the_default_gateway(self, tmp_path):
+        reply = _ask_host(tmp_path, json.dumps({"device_token": "tok", "api_key": "old"}))
+        assert reply == {"ok": True, "api_key": "tok", "gateway_url": "https://api.getunbound.ai"}
+
+    def test_reads_older_configs_and_their_gateway(self, tmp_path):
+        reply = _ask_host(tmp_path, json.dumps({"api_key": "key", "gateway_url": "https://gw.acme"}))
+        assert reply == {"ok": True, "api_key": "key", "gateway_url": "https://gw.acme"}
+
+    @pytest.mark.parametrize("config, error", [
+        (None, "config unreadable: FileNotFoundError"),
+        ("not json", "config unreadable: JSONDecodeError"),
+        ("[]", "config unreadable: not an object"),
+        ("{}", "no api_key in config"),
+    ])
+    def test_says_why_when_there_is_no_key(self, tmp_path, config, error):
+        assert _ask_host(tmp_path, config) == {"ok": False, "error": error}
+
+
+class TestPolicyFiles:
+    def test_mac_keeps_the_rest_of_an_existing_plist(self, tmp_path, monkeypatch):
+        path = tmp_path / "com.google.Chrome.plist"
+        path.write_bytes(plistlib.dumps({"ExtensionInstallForcelist": [OTHER], "BookmarkBarEnabled": True}))
+        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
+        with patch.object(SETUP.subprocess, "run") as run:
+            assert SETUP.set_policy("darwin", True) is True
+            assert SETUP.set_policy("darwin", True) is False
+        assert run.call_args[0][0] == ["killall", "cfprefsd"]
+        written = plistlib.loads(path.read_bytes())
+        assert written["ExtensionInstallForcelist"] == [OTHER, OURS] and written["BookmarkBarEnabled"] is True
+        with patch.object(SETUP.subprocess, "run"):
+            assert SETUP.set_policy("darwin", False) is True
+        assert plistlib.loads(path.read_bytes())["ExtensionInstallForcelist"] == [OTHER]
+
+    def test_linux_file_is_ours_and_goes_away_on_clear(self, tmp_path, monkeypatch):
+        path = tmp_path / "managed" / "unbound-browser-extension.json"
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", path)
+        assert SETUP.set_policy("linux", True) is True
+        assert json.loads(path.read_text())["ExtensionInstallForcelist"] == [OURS]
+        assert SETUP.set_policy("linux", False) is True
+        assert not path.exists()
+        assert SETUP.set_policy("linux", False) is False
+
+    def test_an_unreadable_policy_file_is_left_alone(self, tmp_path, monkeypatch):
+        path = tmp_path / "com.google.Chrome.plist"
+        path.write_bytes(b"not a plist")
+        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
+        with pytest.raises(Exception):
+            SETUP.set_policy("darwin", True)
+        assert path.read_bytes() == b"not a plist"
+
+
+class TestRestartChrome:
+    def _restart(self, monkeypatch, running, quit_works=True):
+        calls = []
+        state = {"running": running}
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[0] == "pgrep":
+                return subprocess.CompletedProcess(cmd, 0 if state["running"] else 1)
+            if "osascript" in cmd and quit_works:
+                state["running"] = False
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(SETUP, "_system", lambda: "darwin")
+        monkeypatch.setattr(SETUP.os, "geteuid", lambda: 501)
+        monkeypatch.setattr(SETUP.time, "sleep", lambda s: None)
+        monkeypatch.setattr(SETUP.subprocess, "run", run)
+        return SETUP.restart_chrome(), calls
+
+    def test_quits_and_reopens_with_the_users_tabs(self, monkeypatch):
+        ok, calls = self._restart(monkeypatch, running=True)
+        assert ok
+        assert ["osascript", "-e", 'quit app "Google Chrome"'] in calls
+        assert calls[-1] == ["open", "-a", "Google Chrome", "--args", "--restore-last-session"]
+
+    def test_chrome_not_running_is_left_closed(self, monkeypatch):
+        ok, calls = self._restart(monkeypatch, running=False)
+        assert ok and all(c[0] == "pgrep" for c in calls)
+
+    def test_a_chrome_that_will_not_quit_is_never_reopened_or_killed(self, monkeypatch, capsys):
+        ok, calls = self._restart(monkeypatch, running=True, quit_works=False)
+        assert not ok
+        assert not any(c[0] in ("open", "killall", "pkill") for c in calls)
+        assert "next time it restarts" in capsys.readouterr().out
+
+    def test_other_systems_just_say_so(self, monkeypatch, capsys):
+        monkeypatch.setattr(SETUP, "_system", lambda: "windows")
+        with patch.object(SETUP.subprocess, "run") as run:
+            assert SETUP.restart_chrome() is False
+        run.assert_not_called()
+        assert "next time it restarts" in capsys.readouterr().out
