@@ -50,9 +50,11 @@ This removes the policy entry and the native host. Chrome then uninstalls the ex
 | Host manifest | `/Library/Google/Chrome/NativeMessagingHosts/com.unbound.host.json` | `/etc/opt/chrome/native-messaging-hosts/com.unbound.host.json` | `C:\Program Files\Unbound\BrowserExtension\com.unbound.host.json`, registered at `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.unbound.host` |
 | Host | `/Library/Application Support/Unbound/BrowserExtension/unbound_host.py` | `/opt/unbound/browser-extension/unbound_host.py` | `unbound_host.py` and `unbound_host.bat` in the folder above |
 
-All files are in admin-owned folders, so users can't change them. Chrome runs the host directly: the `.py` file through its first line on macOS and Linux, and the one-line `.bat` file on Windows. The host runs on the same Python that ran the setup.
+All files are in admin-owned folders, so users can't change them. Chrome runs the host directly: the `.py` file through its first line on macOS and Linux, and the one-line `.bat` file on Windows.
 
-The script adds its entry to an existing policy list and leaves other entries alone. It also adds `ExtensionInstallForcelist` to `PolicyListMultipleSourceMergeList`. Without that, Chrome uses only this device's list and ignores extensions forced from Chrome Enterprise Core.
+The host runs on the Python that ran the setup when root owns that Python. Otherwise, for example with Homebrew, it runs on `/usr/bin/python3`. On Windows, a user who can't reach the setup Python (a per-user install) runs the host with `py -3`.
+
+The script adds its entry to an existing policy list and leaves other entries alone. It also adds `ExtensionInstallForcelist` to `PolicyListMultipleSourceMergeList`. Without that, Chrome uses only this device's list and ignores extensions forced from Chrome Enterprise Core. Clear removes that merge entry only if this script added it.
 
 ## Check it works
 
@@ -66,4 +68,4 @@ If the extension doesn't appear, restart Chrome. If Logs stay empty, open the ex
 
 - **macOS:** macOS can rebuild `/Library/Managed Preferences` from the MDM's profiles. If the extension disappears later, set the policies in a configuration profile for `com.google.Chrome` through your MDM instead: `ExtensionInstallForcelist` = `dhmncefokekbnfblnlcdappkednipdlc;https://clients2.google.com/service/update2/crx`, and `PolicyListMultipleSourceMergeList` = `ExtensionInstallForcelist`. Run the script anyway for the native host.
 - **Windows:** if Group Policy already sets `ExtensionInstallForcelist`, a policy refresh can replace this entry. Add the same entry to the Group Policy instead.
-- **Linux:** if another file in `/etc/opt/chrome/policies/managed/` sets `ExtensionInstallForcelist`, add the entry to that file instead.
+- **Linux:** if another file in `/etc/opt/chrome/policies/managed/` already sets `ExtensionInstallForcelist`, the script adds its entry to that file, because Chrome reads the list from only one file. If a tool rewrites that file later, add the entry in that tool.

@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import plistlib
+import stat
 import subprocess
 import sys
 import time
@@ -118,8 +119,9 @@ def _as_list(value) -> list:
     return list(value) if isinstance(value, list) else []
 
 
-def apply_policy(policies: dict, add: bool) -> dict:
-    """A copy of `policies` with our force-install entry added or removed. Other entries stay as they are."""
+def apply_policy(policies: dict, add: bool, drop_merge: bool = False) -> dict:
+    """A copy of `policies` with our force-install entry added or removed. Other entries stay as they are.
+    The merge entry goes on clear only with drop_merge, i.e. when this setup is the one that added it."""
     out = dict(policies)
     forced = _as_list(out.get(FORCELIST))
     if add:
@@ -130,7 +132,7 @@ def apply_policy(policies: dict, add: bool) -> dict:
     merge = _as_list(out.get(MERGE_LIST))
     if add and FORCELIST not in merge:
         merge.append(FORCELIST)
-    if not forced:
+    if not add and drop_merge and not forced:
         merge = [v for v in merge if v != FORCELIST]
     for name, values in ((FORCELIST, forced), (MERGE_LIST, merge)):
         if values:
@@ -165,15 +167,30 @@ def manifest_path(system: str) -> Path:
     return host_dir(system) / f"{HOST_NAME}.json"
 
 
+def _admin_owned(path: str, system: str) -> bool:
+    """The file and every folder above it, link or target, belong to root and only root or admins can write them."""
+    admin_groups = (0, 80) if system == "darwin" else (0,)
+    try:
+        for p in {Path(path), Path(os.path.realpath(path))}:
+            for q in (p, *p.parents):
+                st = os.stat(q)
+                if st.st_uid != 0 or st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid not in admin_groups):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def host_python(system: str) -> str:
-    """The interpreter running this setup, which the host then runs on."""
+    """The interpreter running this setup, which the host then runs on as every user."""
     python = sys.executable or ""
     if system == "windows":
         # pythonw has no stdin/stdout, and the host talks to Chrome over both.
         console = Path(python).with_name("python.exe")
         return str(console) if Path(python).name.lower() == "pythonw.exe" and console.is_file() else python
-    # A shebang can't hold a space, and launchd's PATH has only /usr/bin for env to find.
-    return python if python.startswith("/") and " " not in python else "/usr/bin/python3"
+    # A shebang can't hold a space, and a Python its user can edit (Homebrew, pyenv) would run as everyone.
+    ok = python.startswith("/") and " " not in python and _admin_owned(python, system)
+    return python if ok else "/usr/bin/python3"
 
 
 def host_files(system: str, python: str) -> List[Tuple[Path, bytes, int]]:
@@ -182,9 +199,9 @@ def host_files(system: str, python: str) -> List[Tuple[Path, bytes, int]]:
     script = folder / "unbound_host.py"
     if system == "windows":
         launcher = folder / "unbound_host.bat"
-        # The @ keeps cmd from echoing the line into the stream Chrome reads.
-        files = [(script, HOST_SOURCE.encode("utf-8"), 0o644),
-                 (launcher, f'@"{python}" "{script}" %*\r\n'.encode("utf-8"), 0o644)]
+        # The @ keeps cmd from echoing into Chrome's stream. A per-user Python other users can't reach falls back to py.
+        bat = f'@if exist "{python}" ("{python}" "{script}" %*) else (py -3 "{script}" %*)\r\n'
+        files = [(script, HOST_SOURCE.encode("utf-8"), 0o644), (launcher, bat.encode("utf-8"), 0o644)]
         target = launcher
     else:
         files = [(script, f"#!{python}\n{HOST_SOURCE}".encode("utf-8"), 0o755)]
@@ -254,9 +271,14 @@ def install_host(system: str) -> bool:
     return changed
 
 
+def _merge_marker(system: str) -> Path:
+    """Present only when this setup added the merge entry, so clear never drops one an admin set."""
+    return host_dir(system) / "merge-list-added"
+
+
 def remove_host(system: str) -> bool:
     changed = False
-    for path, _, _ in host_files(system, host_python(system)):
+    for path in [p for p, _, _ in host_files(system, host_python(system))] + [_merge_marker(system)]:
         try:
             path.unlink()
             changed = True
@@ -327,28 +349,66 @@ def _read_policy_file(path: Path, system: str) -> dict:
     return data
 
 
+def _linux_policy_files() -> dict:
+    """{path: policies} for every file Chrome reads in the managed folder, ours included."""
+    files = {LINUX_POLICY: _read_policy_file(LINUX_POLICY, "linux")}
+    folder = LINUX_POLICY.parent
+    for path in folder.iterdir() if folder.is_dir() else []:
+        if path != LINUX_POLICY and path.is_file():
+            try:
+                files[path] = _read_policy_file(path, "linux")
+            except ValueError:
+                pass  # Chrome skips a file it can't parse, and so do we
+    return files
+
+
+def _set_linux_policy(add: bool, drop_merge: bool) -> Tuple[bool, bool]:
+    """(changed, merge entry added). For a key set in several files Chrome uses the one that sorts last,
+    so our entry goes into that file; on clear it leaves every file."""
+    files = _linux_policy_files()
+    winner = {name: path for path in sorted(files) for name in (FORCELIST, MERGE_LIST) if name in files[path]}
+    effective = {name: files[path][name] for name, path in winner.items()}
+    updated = {}
+    if add:
+        new = apply_policy(effective, True)
+        for name in (FORCELIST, MERGE_LIST):
+            if new[name] != effective.get(name):
+                path = winner.get(name, LINUX_POLICY)
+                updated[path] = {**updated.get(path, files[path]), name: new[name]}
+    else:
+        for path, policies in files.items():
+            new = apply_policy(policies, False, drop_merge)
+            if new != policies:
+                updated[path] = new
+    for path, policies in updated.items():
+        if policies or path != LINUX_POLICY:
+            _write_file(path, (json.dumps(policies, indent=2) + "\n").encode("utf-8"), 0o644)
+        else:
+            path.unlink()
+    return bool(updated), add and FORCELIST not in _as_list(effective.get(MERGE_LIST))
+
+
 def set_policy(system: str, add: bool) -> bool:
     """Adds or removes the force-install entry. True when the policy changed."""
-    if system == "windows":
-        old = _read_windows_policy()
-        new = apply_policy(old, add)
-        if new != old:
-            _write_windows_policy(old, new)
-        return new != old
-    path = MAC_POLICY if system == "darwin" else LINUX_POLICY
-    old = _read_policy_file(path, system)
-    new = apply_policy(old, add)
-    if new == old:
-        return False
-    if new:
-        data = plistlib.dumps(new) if system == "darwin" else (json.dumps(new, indent=2) + "\n").encode("utf-8")
-        _write_file(path, data, 0o644)
+    marker = _merge_marker(system)
+    if system == "linux":
+        changed, added_merge = _set_linux_policy(add, marker.exists())
     else:
-        path.unlink()
-    if system == "darwin":
-        # cfprefsd caches managed preferences; restarting it makes the new file visible right away.
-        subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10)
-    return True
+        old = _read_windows_policy() if system == "windows" else _read_policy_file(MAC_POLICY, system)
+        new = apply_policy(old, add, marker.exists())
+        changed, added_merge = new != old, add and FORCELIST not in _as_list(old.get(MERGE_LIST))
+        if changed and system == "windows":
+            _write_windows_policy(old, new)
+        elif changed:
+            if new:
+                _write_file(MAC_POLICY, plistlib.dumps(new), 0o644)
+            else:
+                MAC_POLICY.unlink()
+            # cfprefsd caches managed preferences; restarting it makes the new file visible right away.
+            subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10)
+    if added_merge:
+        _write_file(marker, b"", 0o644)
+    return changed
 
 
 def _run_as_user(username, fn, *args):
@@ -383,24 +443,73 @@ def get_all_user_homes() -> List[Tuple[str, Path]]:
         if system == "windows":
             users = Path(os.environ.get("SystemDrive", "C:") + "\\Users")
             for home in users.iterdir() if users.exists() else []:
-                if home.is_dir() and home.name not in ("Public", "Default", "Default User", "All Users", "Administrator"):
+                if home.is_dir() and home.name not in ("Public", "Default", "Default User", "All Users"):
                     homes.append((home.name, home))
             return homes
-        root, min_uid = (Path("/Users"), 500) if system == "darwin" else (Path("/home"), 1000)
+        # Any real login account: Chrome can run for one whose home is outside /Users or /home too.
+        min_uid = 500 if system == "darwin" else 1000
         for user in pwd.getpwall():
             home = Path(user.pw_dir)
-            if user.pw_uid >= min_uid and root in home.parents and home.is_dir() and user.pw_name not in ("Shared", "Guest"):
+            if (user.pw_uid >= min_uid and user.pw_uid != 65534 and home != Path("/") and home.is_dir()
+                    and user.pw_name not in ("Shared", "Guest", "nobody")):
                 homes.append((user.pw_name, home))
     except Exception as e:
         debug_print(f"Could not list users: {e}")
     return homes
 
 
+def _repair_user_ownership(username: str, paths: List[Path]) -> None:
+    """Gives back to the user a ~/.unbound an earlier root run left root-owned, so the dropped write can reach it.
+    O_NOFOLLOW + fchown acts on the inode checked, and a hard-linked file is never handed over."""
+    try:
+        info = pwd.getpwnam(username)
+    except KeyError:
+        return
+    for path in paths:
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if (stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)) and st.st_uid != info.pw_uid:
+                os.fchown(fd, info.pw_uid, info.pw_gid)
+        except OSError as e:
+            debug_print(f"Could not give {path} back to {username}: {e}")
+        finally:
+            os.close(fd)
+
+
+def _is_windows_link(path: Path) -> bool:
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    except FileNotFoundError:
+        return False
+
+
+def _opened_where_asked(fd: int, path: str) -> bool:
+    """Windows: the open file is `path` itself, not something a junction or link swapped in points at."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    final = ctypes.create_unicode_buffer(32768)
+    got = kernel32.GetFinalPathNameByHandleW(msvcrt.get_osfhandle(fd), final, len(final), 0)
+    name = final.value[4:] if final.value.startswith("\\\\?\\") else final.value
+    return 0 < got < len(final) and os.path.normcase(name) == os.path.normcase(path)
+
+
 def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
     """Merges the device token into ~/.unbound/config.json, keeping what other tools wrote there."""
     config_dir = home / ".unbound"
     config_file = config_dir / "config.json"
+    windows = _system() == "windows"
     try:
+        # Windows writes as admin into a folder the user owns: a junction there could aim the write anywhere.
+        if windows and (_is_windows_link(config_dir) or _is_windows_link(config_file)):
+            raise OSError("~/.unbound or its config.json is a link")
         config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             config = json.loads(config_file.read_text(encoding="utf-8"))
@@ -412,8 +521,14 @@ def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
         config["api_key"] = api_key  # read by older CLIs and hooks
         if gateway_url:
             config["gateway_url"] = gateway_url
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        # Truncated only after the open file is checked, so a swapped-in link never loses its target's data.
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(str(config_file), flags, 0o600), "w", encoding="utf-8") as f:
+            # Only the home is resolved: an admin may have moved C:\Users, but the user owns what is inside it.
+            expected = os.path.join(os.path.realpath(home), ".unbound", "config.json")
+            if windows and not _opened_where_asked(f.fileno(), expected):
+                raise OSError(f"{config_file} is reached through a link")
+            f.truncate(0)
             f.write(json.dumps(config, indent=2))
         return True
     except Exception as e:
@@ -429,6 +544,7 @@ def write_config_for_all_users(api_key: str, gateway_url: Optional[str]) -> Tupl
         if _system() == "windows":
             ok = _write_config(home, api_key, gateway_url)
         else:
+            _repair_user_ownership(username, [home / ".unbound", home / ".unbound" / "config.json"])
             ok = _run_as_user(username, _write_config, home, api_key, gateway_url)
         written += 1 if ok else 0
     return written, len(homes)
@@ -531,6 +647,7 @@ def main():
         print("   Please re-run with sudo, or from an elevated prompt on Windows.")
         return False
 
+    # Same --api-key flag every installer here takes; the token also sits in each user's own config.json.
     api_key = _arg(args, "--api-key")
     if api_key:
         gateway = _arg(args, "--gateway-url")

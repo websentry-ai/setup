@@ -42,12 +42,16 @@ class TestApplyPolicy:
 
     def test_removing_leaves_only_what_was_there_before(self):
         before = {"ExtensionInstallForcelist": [OTHER], "HomepageLocation": "https://intranet"}
-        assert SETUP.apply_policy(SETUP.apply_policy(before, True), False) == {
+        assert SETUP.apply_policy(SETUP.apply_policy(before, True), False, drop_merge=True) == {
             "ExtensionInstallForcelist": [OTHER],
             "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"],
             "HomepageLocation": "https://intranet",
         }
-        assert SETUP.apply_policy(SETUP.apply_policy({}, True), False) == {}
+        assert SETUP.apply_policy(SETUP.apply_policy({}, True), False, drop_merge=True) == {}
+
+    def test_removing_keeps_a_merge_entry_this_setup_did_not_add(self):
+        admins = {"ExtensionInstallForcelist": [OURS], "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
+        assert SETUP.apply_policy(admins, False) == {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
 
     def test_a_value_of_the_wrong_type_is_replaced_not_crashed_on(self):
         assert SETUP.apply_policy({"ExtensionInstallForcelist": "junk"}, True)["ExtensionInstallForcelist"] == [OURS]
@@ -76,15 +80,31 @@ class TestHostFiles:
         monkeypatch.setenv("ProgramW6432", r"C:\Program Files")
         files = {p.name: data for p, data, _ in SETUP.host_files("windows", r"C:\Python312\python.exe")}
         bat = files["unbound_host.bat"].decode()
-        assert bat.startswith('@"C:\\Python312\\python.exe" "') and bat.endswith('unbound_host.py" %*\r\n')
+        script = str(SETUP.host_dir("windows") / "unbound_host.py")
+        assert bat == (f'@if exist "C:\\Python312\\python.exe" ("C:\\Python312\\python.exe" "{script}" %*) '
+                       f'else (py -3 "{script}" %*)\r\n')
         assert json.loads(files["com.unbound.host.json"])["path"].endswith("unbound_host.bat")
         assert not files["unbound_host.py"].startswith(b"#!")
 
     def test_a_python_path_a_shebang_cannot_hold_falls_back(self, monkeypatch):
+        monkeypatch.setattr(SETUP, "_admin_owned", lambda path, system: True)
         monkeypatch.setattr(SETUP.sys, "executable", "/Applications/My Python/bin/python3")
         assert SETUP.host_python("darwin") == "/usr/bin/python3"
         monkeypatch.setattr(SETUP.sys, "executable", "/usr/local/bin/python3")
         assert SETUP.host_python("darwin") == "/usr/local/bin/python3"
+
+    def test_a_python_its_user_can_edit_falls_back(self, monkeypatch):
+        monkeypatch.setattr(SETUP, "_admin_owned", lambda path, system: False)
+        monkeypatch.setattr(SETUP.sys, "executable", "/opt/homebrew/bin/python3")
+        assert SETUP.host_python("darwin") == "/usr/bin/python3"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
+    def test_admin_owned_means_root_owns_the_file_and_every_folder_above(self, tmp_path):
+        assert SETUP._admin_owned("/bin/sh", "linux")
+        mine = tmp_path / "python3"
+        mine.write_text("")
+        assert not SETUP._admin_owned(str(mine), "linux")
+        assert not SETUP._admin_owned(str(tmp_path / "missing"), "linux")
 
 
 def _ask_host(tmp_path, config):
@@ -122,6 +142,10 @@ class TestHost:
 
 
 class TestPolicyFiles:
+    @pytest.fixture(autouse=True)
+    def _marker(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(SETUP, "_merge_marker", lambda system: tmp_path / "merge-list-added")
+
     def test_mac_keeps_the_rest_of_an_existing_plist(self, tmp_path, monkeypatch):
         path = tmp_path / "com.google.Chrome.plist"
         path.write_bytes(plistlib.dumps({"ExtensionInstallForcelist": [OTHER], "BookmarkBarEnabled": True}))
@@ -145,6 +169,35 @@ class TestPolicyFiles:
         assert not path.exists()
         assert SETUP.set_policy("linux", False) is False
 
+    def test_clear_keeps_a_merge_entry_the_admin_set(self, tmp_path, monkeypatch):
+        path = tmp_path / "com.google.Chrome.plist"
+        path.write_bytes(plistlib.dumps({"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}))
+        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
+        with patch.object(SETUP.subprocess, "run"):
+            SETUP.set_policy("darwin", True)
+            assert not (tmp_path / "merge-list-added").exists()
+            SETUP.set_policy("darwin", False)
+        assert plistlib.loads(path.read_bytes()) == {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
+
+    def test_linux_adds_to_the_file_chrome_reads_the_list_from(self, tmp_path, monkeypatch):
+        managed = tmp_path / "managed"
+        managed.mkdir()
+        ours = managed / "unbound-browser-extension.json"
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", ours)
+        (managed / "a.json").write_text(json.dumps({"ExtensionInstallForcelist": ["aaaa"]}))
+        (managed / "z.json").write_text(json.dumps({"ExtensionInstallForcelist": [OTHER], "HomepageLocation": "x"}))
+        (managed / "broken.json").write_text("not json")
+        assert SETUP.set_policy("linux", True) is True
+        assert json.loads((managed / "z.json").read_text()) == {"ExtensionInstallForcelist": [OTHER, OURS],
+                                                                "HomepageLocation": "x"}
+        assert json.loads((managed / "a.json").read_text()) == {"ExtensionInstallForcelist": ["aaaa"]}
+        assert json.loads(ours.read_text()) == {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
+        assert SETUP.set_policy("linux", True) is False
+        assert SETUP.set_policy("linux", False) is True
+        assert json.loads((managed / "z.json").read_text()) == {"ExtensionInstallForcelist": [OTHER],
+                                                                "HomepageLocation": "x"}
+        assert not ours.exists() and (managed / "broken.json").read_text() == "not json"
+
     def test_an_unreadable_policy_file_is_left_alone(self, tmp_path, monkeypatch):
         path = tmp_path / "com.google.Chrome.plist"
         path.write_bytes(b"not a plist")
@@ -152,6 +205,26 @@ class TestPolicyFiles:
         with pytest.raises(Exception):
             SETUP.set_policy("darwin", True)
         assert path.read_bytes() == b"not a plist"
+
+
+class TestWriteConfig:
+    def test_merges_the_token_and_drops_leftover_bytes(self, tmp_path):
+        (tmp_path / ".unbound").mkdir()
+        old = {"discovery_key": "d", "note": "x" * 500}
+        (tmp_path / ".unbound" / "config.json").write_text(json.dumps(old))
+        assert SETUP._write_config(tmp_path, "tok", "https://gw.acme") is True
+        config = json.loads((tmp_path / ".unbound" / "config.json").read_text())
+        assert config == {**old, "device_token": "tok", "api_key": "tok", "gateway_url": "https://gw.acme"}
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
+    def test_windows_refuses_a_junction_in_the_users_home(self, tmp_path):
+        home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+        home.mkdir()
+        elsewhere.mkdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(home / ".unbound"), str(elsewhere)], check=True,
+                       capture_output=True)
+        assert SETUP._write_config(home, "tok", None) is False
+        assert not (elsewhere / "config.json").exists()
 
 
 class TestRestartChrome:
