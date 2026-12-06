@@ -14,6 +14,7 @@ this side.
 
 import importlib.util
 import json
+import logging
 import os
 import sys
 import types
@@ -241,3 +242,25 @@ def test_entry_memory_fix_helper_crash_exits_1(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["unbound-discovery", "memory-fix"])
     assert _load_discovery_entry().main() == 1
     assert capsys.readouterr().out == ""
+
+
+def test_entry_idles_without_config_and_never_reaches_discovery(monkeypatch, caplog):
+    """The wrapper's one behavioural addition, and the path every device takes
+    before its tenant config arrives: the binary is installed fleet-wide and runs
+    from a root LaunchDaemon, so with nothing configured it has to log a line and
+    exit 0 rather than let the script exit 1. A daemon that fails here is a device
+    that looks broken on day one.
+
+    The routes above cover memory-fix; this is the no-config one.
+    """
+    monkeypatch.delenv("UNBOUND_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["unbound-discovery", "--domain", "https://x"])
+    monkeypatch.delitem(sys.modules, "coding_discovery_tools.ai_tools_discovery",
+                        raising=False)
+
+    with caplog.at_level(logging.INFO):
+        assert _load_discovery_entry().main() == 0
+
+    assert "idling" in caplog.text
+    assert "coding_discovery_tools.ai_tools_discovery" not in sys.modules, \
+        "the no-config path imported discovery instead of idling before it"
