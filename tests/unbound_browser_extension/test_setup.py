@@ -1,6 +1,7 @@
 """The browser extension installer: Chrome policy edits, host files, and the host itself."""
 
 import json
+import os
 import plistlib
 import struct
 import subprocess
@@ -92,6 +93,23 @@ class TestHostFiles:
         assert SETUP.host_python("darwin") == "/usr/bin/python3"
         monkeypatch.setattr(SETUP.sys, "executable", "/usr/local/bin/python3")
         assert SETUP.host_python("darwin") == "/usr/local/bin/python3"
+
+    def test_windows_pins_only_a_program_files_python(self, monkeypatch):
+        monkeypatch.setenv("ProgramW6432", r"C:\Program Files")
+        monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
+        monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+        for exe, want in ((r"C:\Program Files\Python312\python.exe", r"C:\Program Files\Python312\python.exe"),
+                          (r"C:\Python312\python.exe", ""),
+                          (r"C:\Program Files Evil\python.exe", ""),
+                          (r"C:\Users\me\AppData\Local\Programs\Python\python.exe", "")):
+            monkeypatch.setattr(SETUP.sys, "executable", exe)
+            assert SETUP.host_python("windows") == want
+
+    def test_windows_without_a_trusted_python_runs_each_users_py(self, monkeypatch):
+        monkeypatch.setenv("ProgramW6432", r"C:\Program Files")
+        files = {p.name: data for p, data, _ in SETUP.host_files("windows", "")}
+        script = str(SETUP.host_dir("windows") / "unbound_host.py")
+        assert files["unbound_host.bat"].decode() == f'@py -3 "{script}" %*\r\n'
 
     def test_a_python_its_user_can_edit_falls_back(self, monkeypatch):
         monkeypatch.setattr(SETUP, "_admin_owned", lambda path, system: False)
@@ -216,6 +234,25 @@ class TestWriteConfig:
         config = json.loads((tmp_path / ".unbound" / "config.json").read_text())
         assert config == {**old, "device_token": "tok", "api_key": "tok", "gateway_url": "https://gw.acme"}
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership")
+    def test_ownership_repair_never_walks_through_a_linked_unbound(self, tmp_path, monkeypatch):
+        chowned = []
+        monkeypatch.setattr(SETUP.pwd, "getpwnam", lambda name: type("U", (), {"pw_uid": 12345, "pw_gid": 12345}))
+        monkeypatch.setattr(SETUP.os, "fchown", lambda fd, uid, gid: chowned.append(SETUP.os.fstat(fd).st_ino))
+        target = tmp_path / "service"
+        target.mkdir()
+        (target / "config.json").write_text("{}")
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".unbound").symlink_to(target)
+        SETUP._repair_user_ownership("someone", home)
+        assert chowned == []
+        (home / ".unbound").unlink()
+        (home / ".unbound").mkdir()
+        (home / ".unbound" / "config.json").write_text("{}")
+        SETUP._repair_user_ownership("someone", home)
+        assert chowned == [(home / ".unbound").stat().st_ino, (home / ".unbound" / "config.json").stat().st_ino]
+
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
     def test_windows_refuses_a_junction_in_the_users_home(self, tmp_path):
         home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
@@ -225,6 +262,15 @@ class TestWriteConfig:
                        capture_output=True)
         assert SETUP._write_config(home, "tok", None) is False
         assert not (elsewhere / "config.json").exists()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows admin write")
+    def test_windows_refuses_a_hard_linked_config(self, tmp_path):
+        (tmp_path / ".unbound").mkdir()
+        protected = tmp_path / "protected.txt"
+        protected.write_text("keep")
+        os.link(protected, tmp_path / ".unbound" / "config.json")
+        assert SETUP._write_config(tmp_path, "tok", None) is False
+        assert protected.read_text() == "keep"
 
 
 class TestRestartChrome:

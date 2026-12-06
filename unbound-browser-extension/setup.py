@@ -2,6 +2,7 @@
 """Machine-wide install of the Unbound Chrome extension and the native host it reads the device token through."""
 
 import json
+import ntpath
 import os
 import platform
 import plistlib
@@ -187,7 +188,12 @@ def host_python(system: str) -> str:
     if system == "windows":
         # pythonw has no stdin/stdout, and the host talks to Chrome over both.
         console = Path(python).with_name("python.exe")
-        return str(console) if Path(python).name.lower() == "pythonw.exe" and console.is_file() else python
+        exe = str(console) if Path(python).name.lower() == "pythonw.exe" and console.is_file() else python
+        # Only Program Files is admin-only by default; a Python elsewhere could be edited and run as everyone.
+        roots = [os.environ.get(k) for k in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)")]
+        exe_norm = ntpath.normcase(ntpath.normpath(exe))
+        trusted = any(r and exe_norm.startswith(ntpath.normcase(ntpath.normpath(r)) + "\\") for r in roots)
+        return exe if trusted else ""
     # A shebang can't hold a space, and a Python its user can edit (Homebrew, pyenv) would run as everyone.
     ok = python.startswith("/") and " " not in python and _admin_owned(python, system)
     return python if ok else "/usr/bin/python3"
@@ -199,8 +205,9 @@ def host_files(system: str, python: str) -> List[Tuple[Path, bytes, int]]:
     script = folder / "unbound_host.py"
     if system == "windows":
         launcher = folder / "unbound_host.bat"
-        # The @ keeps cmd from echoing into Chrome's stream. A per-user Python other users can't reach falls back to py.
-        bat = f'@if exist "{python}" ("{python}" "{script}" %*) else (py -3 "{script}" %*)\r\n'
+        # The @ keeps cmd from echoing into Chrome's stream. Without a trusted Python, each user's own py runs it.
+        py = f'py -3 "{script}" %*'
+        bat = f'@if exist "{python}" ("{python}" "{script}" %*) else ({py})\r\n' if python else f"@{py}\r\n"
         files = [(script, HOST_SOURCE.encode("utf-8"), 0o644), (launcher, bat.encode("utf-8"), 0o644)]
         target = launcher
     else:
@@ -458,25 +465,29 @@ def get_all_user_homes() -> List[Tuple[str, Path]]:
     return homes
 
 
-def _repair_user_ownership(username: str, paths: List[Path]) -> None:
+def _repair_user_ownership(username: str, home: Path) -> None:
     """Gives back to the user a ~/.unbound an earlier root run left root-owned, so the dropped write can reach it.
-    O_NOFOLLOW + fchown acts on the inode checked, and a hard-linked file is never handed over."""
+    Each step opens relative to the folder fd before it with O_NOFOLLOW, so a link at any step stops the walk."""
     try:
         info = pwd.getpwnam(username)
     except KeyError:
         return
-    for path in paths:
-        try:
-            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
-            continue
-        try:
-            st = os.fstat(fd)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fds = []
+    try:
+        fds.append(os.open(str(home), flags | os.O_DIRECTORY))
+        for name in (".unbound", "config.json"):
+            fds.append(os.open(name, flags, dir_fd=fds[-1]))
+            st = os.fstat(fds[-1])
+            # A hard-linked file could be a root file linked in, so only a single-link file is handed over.
             if (stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)) and st.st_uid != info.pw_uid:
-                os.fchown(fd, info.pw_uid, info.pw_gid)
-        except OSError as e:
-            debug_print(f"Could not give {path} back to {username}: {e}")
-        finally:
+                os.fchown(fds[-1], info.pw_uid, info.pw_gid)
+            if not stat.S_ISDIR(st.st_mode):
+                break
+    except OSError as e:
+        debug_print(f"Stopped giving {home}/.unbound back to {username}: {e}")
+    finally:
+        for fd in fds:
             os.close(fd)
 
 
@@ -528,6 +539,9 @@ def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
             expected = os.path.join(os.path.realpath(home), ".unbound", "config.json")
             if windows and not _opened_where_asked(f.fileno(), expected):
                 raise OSError(f"{config_file} is reached through a link")
+            # A second name on the file could be a protected file the user hard-linked in.
+            if windows and os.fstat(f.fileno()).st_nlink > 1:
+                raise OSError(f"{config_file} has other hard links")
             f.truncate(0)
             f.write(json.dumps(config, indent=2))
         return True
@@ -544,7 +558,7 @@ def write_config_for_all_users(api_key: str, gateway_url: Optional[str]) -> Tupl
         if _system() == "windows":
             ok = _write_config(home, api_key, gateway_url)
         else:
-            _repair_user_ownership(username, [home / ".unbound", home / ".unbound" / "config.json"])
+            _repair_user_ownership(username, home)
             ok = _run_as_user(username, _write_config, home, api_key, gateway_url)
         written += 1 if ok else 0
     return written, len(homes)
