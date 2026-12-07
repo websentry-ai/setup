@@ -235,6 +235,23 @@ class TestPreToolDecisionMapping(_HomeTmp):
         self.assertEqual(data["tool_name"], "Read")
         self.assertEqual(data["metadata"]["file_path"], "C:\\proj\\test.env")
 
+    def test_bash_is_sent_as_launch_process_with_its_command(self):
+        captured = {}
+
+        def _capture(body, key):
+            captured["body"] = body
+            return {"decision": "allow"}
+
+        event = {
+            "hook_event_name": "PreToolUse", "session_id": "c",
+            "tool_name": "bash", "tool_input": {"command": "cat .env"},
+            "is_mcp_tool": False,
+        }
+        with patch.object(unbound, "send_to_hook_api", side_effect=_capture):
+            unbound.process_pre_tool_use(event, "sk-test")
+        data = captured["body"]["pre_tool_use_data"]
+        self.assertEqual((data["tool_name"], data["command"]), ("launch-process", "cat .env"))
+
     def test_apply_patch_skipped_without_edit_policy(self):
         event = {
             "hook_event_name": "PreToolUse", "session_id": "c",

@@ -2879,6 +2879,9 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     # The gateway knows these two only by their canonical name.
     if tool_name in ('read-file', 'apply_patch'):
         tool_name = AUGMENT_TOOL_FAMILY[tool_name]
+    # The gateway accepts `bash` only from another tool, so Augment's is sent as its launch-process.
+    if tool_name == 'bash':
+        tool_name = 'launch-process'
 
     command = extract_command_for_pretool(event)
 
