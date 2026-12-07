@@ -747,6 +747,13 @@ class TestCleanupKeepsTheUsageFloor(unittest.TestCase):
                 {"transcript_path": self.OTHER, "hook_event_name": "Stop"})
         self.assertEqual(floor, "t2")
 
+    def test_a_kept_floor_does_not_stop_the_log_being_trimmed(self):
+        # the other session's floor keeps two sessions in the log on every run
+        logs = [self._stop("t0", "other-session", self.OTHER)] + \
+               [self._stop("t%d" % i, SESSION, self.CLI) for i in range(1, 8)]
+        kept = self._run_cleanup(logs)
+        self.assertEqual([log["timestamp"] for log in kept], ["t0", "t5", "t6", "t7"])
+
     def test_the_floor_still_resolves_after_cleanup(self):
         logs = [self._stop("t0", "other-session", self.OTHER),
                 self._stop("t1", SESSION, self.CLI),

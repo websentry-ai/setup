@@ -1397,6 +1397,8 @@ def cleanup_old_logs():
         most_recent_session = session_order[-1]
         kept = [log for log in entries
                 if stop_session_key(log.get('event', {})) == most_recent_session]
+        # Kept floors keep this branch live on every run, so it caps the size too.
+        kept = kept[-AUDIT_LOG_TOTAL_LIMIT:]
     elif len(entries) > AUDIT_LOG_TOTAL_LIMIT:
         kept = entries[-AUDIT_LOG_TOTAL_LIMIT:]
     else:
