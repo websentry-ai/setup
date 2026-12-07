@@ -1388,6 +1388,9 @@ def cleanup_old_logs():
     session_order = []
     seen_sessions = set()
     for log in entries:
+        # A kept floor is a Stop at the top of the log; it must not rank its session as oldest.
+        if log.get('event', {}).get('hook_event_name') == 'Stop':
+            continue
         session_id = stop_session_key(log.get('event', {}))
         if session_id and session_id not in seen_sessions:
             session_order.append(session_id)
@@ -1397,13 +1400,25 @@ def cleanup_old_logs():
         most_recent_session = session_order[-1]
         kept = [log for log in entries
                 if stop_session_key(log.get('event', {})) == most_recent_session]
+        # Kept floors keep this branch live on every run, so it caps the size too.
+        kept = kept[-AUDIT_LOG_TOTAL_LIMIT:]
     elif len(entries) > AUDIT_LOG_TOTAL_LIMIT:
         kept = entries[-AUDIT_LOG_TOTAL_LIMIT:]
     else:
         kept = entries
+    # Each session's last Stop is the floor of its next usage window, so it outlives the trim.
+    last_stops = {}
+    for log in entries:
+        key = stop_session_key(log.get('event', {}))
+        if key and log.get('event', {}).get('hook_event_name') == 'Stop':
+            # Re-inserted so the 20 kept are the sessions with the most recent Stops.
+            last_stops.pop(key, None)
+            last_stops[key] = log
+    kept_ids = set(map(id, kept))
+    floors = [log for log in last_stops.values() if id(log) not in kept_ids][-20:]
     # Always keep the watermark markers (one small consolidated row per session; the
     # active session's is always the newest), bounded to the most recent sessions.
-    save_logs(kept + markers[-20:])
+    save_logs(floors + kept + markers[-20:])
 
 
 def get_forwarded_state(session_id):
@@ -9743,7 +9758,6 @@ def _runs_powershell(name, cwd=None):
 # Only these commands are ever run; everything else is refused. All are local, and none of them prints a credential.
 _ACCOUNT_ALLOWED_RUNS = (
     ('git', 'config', '--get'),
-    ('git', 'config', '--name-only', '--list'),
     ('git', 'remote', '-v'),
     ('git', 'remote', 'get-url', '--push'),
     ('git', 'symbolic-ref', '--short', 'HEAD'),
@@ -9757,7 +9771,7 @@ _ACCOUNT_REFUSED_OPTIONS = frozenset({'--raw', '--flatten', '--show-secrets', '-
 _ACCOUNT_RUN_TIMEOUT = 5
 # Wall-clock budget for every account lookup in one turn, so a slow one never delays the agent.
 _ACCOUNT_TURN_BUDGET = 10.0
-# Accounts kept for one call; two is the real maximum today (a login and a committer identity).
+# Accounts kept for one call.
 _ACCOUNT_MAX = 4
 _ACCOUNT_MAX_VALUE = 255
 # A human name carries spaces — an Azure subscription is called "Acme Production" — so it has its own reader.
@@ -9769,8 +9783,8 @@ _ACCOUNT_MAX_PATH = 512
 # Variables an `export` earlier in the turn still decides. The hook is a fresh process per event and never inherits
 # them, so they are remembered from the command text; prod has 86 commands beginning with `export` per 12,000.
 _ACCOUNT_REMEMBERED = frozenset({
-    'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_AUTHOR_EMAIL',
-    'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_NOSYSTEM', 'XDG_CONFIG_HOME',
+    'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_DIR', 'GIT_WORK_TREE',
+    'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_NOSYSTEM', 'XDG_CONFIG_HOME',
     'HOME', 'USERPROFILE',
     'GH_HOST', 'GH_REPO', 'GH_CONFIG_DIR', 'GH_TOKEN',
     'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN',
@@ -9829,9 +9843,8 @@ _ACCOUNT_GH_TEXT_OPTIONS = frozenset({
 # inside a codespace).
 _ACCOUNT_GH_TOKENS = ('GH_TOKEN', 'GITHUB_TOKEN')
 _ACCOUNT_GHE_TOKENS = ('GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GITHUB_TOKEN')
-# git subcommands that reach a remote, and those that write a commit the committer identity goes into.
+# git subcommands that reach a remote.
 _ACCOUNT_GIT_REMOTE = frozenset({'push', 'fetch', 'pull', 'clone', 'ls-remote', 'archive'})
-_ACCOUNT_GIT_COMMITS = frozenset({'commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'commit-tree'})
 # git's own options before the subcommand that take a value, so the subcommand is found at the right word.
 _ACCOUNT_GIT_VALUE_OPTIONS = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path',
                                         '--config-env', '--super-prefix'})
@@ -9903,7 +9916,7 @@ _ACCOUNT_CONFIG_STEERING = frozenset({
 _ACCOUNT_INDEXED_CONFIG = ('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')
 # The remembered names whose value names a person rather than a place, so it is one word by definition.
 _ACCOUNT_IDENTITY_VALUES = frozenset({
-    'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_COUNT', 'GH_HOST', 'GH_TOKEN', 'GITHUB_TOKEN',
+    'GIT_CONFIG_COUNT', 'GH_HOST', 'GH_TOKEN', 'GITHUB_TOKEN',
     'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
 })
 
@@ -10243,16 +10256,6 @@ def _account_push_remote(after: List[str], cwd: Optional[str], env: Dict, state:
     return 'origin', True, True
 
 
-def _account_command_sets(env: Dict, setting: str) -> bool:
-    """Whether the command's own configuration — GIT_CONFIG_PARAMETERS or the indexed pairs — sets this key."""
-    params = (env or {}).get('GIT_CONFIG_PARAMETERS') or ''
-    if re.search(r"'%s'=" % re.escape(setting), params, re.IGNORECASE):
-        return True
-    count = (env or {}).get('GIT_CONFIG_COUNT') or '0'
-    return count.isdigit() and any(
-        ((env or {}).get('GIT_CONFIG_KEY_%d' % n) or '').lower() == setting for n in range(int(count)))
-
-
 # A remote name nobody uses, offered so git reports the URL a literal push would really reach.
 _ACCOUNT_PROBE_REMOTE = '__unbound_probe__'
 
@@ -10278,9 +10281,9 @@ def _account_push_url_of(url: str, cwd: Optional[str], env: Dict, state: Dict) -
 
 
 def _account_git(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
-    """(the accounts a git call acted as, the repositories a push reached); both empty for a purely local call."""
+    """(no accounts, the repositories a push reached); the push list is empty for a purely local call."""
     subcommand, after = _account_subcommand(args, _ACCOUNT_GIT_VALUE_OPTIONS)
-    if subcommand not in _ACCOUNT_GIT_REMOTE and subcommand not in _ACCOUNT_GIT_COMMITS:
+    if subcommand not in _ACCOUNT_GIT_REMOTE:
         return [], None
     cwd, env, overrides = _account_git_context(args, cwd, env)
     pushed = []
@@ -10303,28 +10306,7 @@ def _account_git(args: List[str], env: Dict, cwd: Optional[str], state: Dict) ->
         if implicit:
             # Chosen by the current branch's config, read when the turn ends, so a later branch change moves it.
             state.setdefault('account_implicit_call', []).extend(pushed)
-    # The committer identity, in git's own order. GIT_AUTHOR_EMAIL sets the author, not the committer, so it is
-    # not in this chain. It is a separate fact from the login that pushed and may disagree with it.
-    if subcommand not in _ACCOUNT_GIT_COMMITS and subcommand not in ('push', 'pull'):
-        # fetch, clone, ls-remote and archive make no commit, so no committer acted.
-        return [], pushed
-    email, known = _account_known('GIT_COMMITTER_EMAIL', env)
-    if not known:
-        # Who committed is a separate fact from where the push went; one unknown does not unsettle the other.
-        return [], pushed
-    active = False
-    for setting in ('committer.email', 'user.email'):
-        if email:
-            break
-        email, readable = _account_git_config(setting, cwd, env, state, overrides)
-        if not readable:
-            # git commits as the value we cannot read, so who committed is unknown rather than `user.email`.
-            return [], pushed
-        active = bool(email) and setting not in overrides and not _account_command_sets(env, setting)
-    account = {'platform': 'git', 'email': email, 'source': 'command'}
-    if active:
-        account['_active'] = True
-    return ([account] if email else []), pushed
+    return [], pushed
 
 
 def _account_gh_repo(args: List[str], env: Dict) -> tuple:
@@ -10938,7 +10920,7 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
         if subcommand in ('checkout', 'switch') and '--' not in after:
             return 'git-branch'
         # A set or an unset changes a key, in either spelling — `--unset`, or git 2.46's `set`/`unset` verbs;
-        # `git config user.email` alone, `git config get`, or `--get`/`--list` only read it.
+        # `git config remote.origin.url` alone, `git config get`, or `--get`/`--list` only read it.
         verb = after[0].lower() if after and not after[0].startswith('-') else ''
         reads = ('--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l')
 
@@ -10946,17 +10928,13 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
             return subcommand == 'config' and keys and not any(arg in reads for arg in after) and (
                 verb in ('set', 'unset') or any(arg.startswith('--unset') for arg in after)
                 or (verb != 'get' and any(at + 1 < len(after) and not after[at + 1].startswith('-') for at in keys)))
-        if written([at for at, arg in enumerate(after) if arg.lower() in ('user.email', 'committer.email')]):
-            return 'git'
-        # Removing or renaming a whole section changes every key in it: `user` the committer, a remote, URL or
-        # branch section where a push goes.
+        # Removing or renaming a whole section changes every key in it: a remote, URL or branch section where a
+        # push goes.
         section = _account_config_section(after) if subcommand == 'config' else ''
-        # An included file can set any key, so a change to what is included moves the committer and the pushes.
+        # An included file can set any key, so a change to what is included moves the pushes.
         if section.startswith('include') or written(
                 [at for at, arg in enumerate(after) if _ACCOUNT_INCLUDE_KEY.match(arg)]):
             return 'git-include'
-        if section in ('user', 'committer'):
-            return 'git'
         if section.startswith(('remote', 'url', 'branch')):
             return 'git-remote'
         if written([at for at, arg in enumerate(after) if _ACCOUNT_REMOTE_KEY.match(arg)]):
@@ -11012,19 +10990,6 @@ _ACCOUNT_REMOTE_KEY = re.compile(
     r'^(?:remote\.(?P<remote>.+)\.(?:url|pushurl)|url\..+\.(?:insteadof|pushinsteadof)'
     r'|branch\..+\.(?:remote|pushremote)|remote\.pushdefault)$', re.IGNORECASE)
 _ACCOUNT_INCLUDE_KEY = re.compile(r'^include(?:if\..+)?\.path$', re.IGNORECASE)
-
-
-def _account_includes_on(condition: str, args: List[str], cwd: Optional[str], env: Dict, state: Dict) -> bool:
-    """Whether this checkout's configuration includes a file on `condition` (`onbranch:`, `hasconfig:remote.`), so
-    a branch or remote change can change the committer; true when the key names cannot be read. Names only."""
-    cwd, env, _overrides = _account_git_context(args, cwd, env)
-    names = _account_once(state, ('git-config-names', cwd, _account_env_key(env)), lambda: _account_run(
-        ['git', 'config', '--name-only', '--list'], cwd, env, state))
-    return names is None or any(name.lower().startswith('includeif.' + condition) for name in names.splitlines())
-
-
-# The include conditions a branch or a remote change can flip.
-_ACCOUNT_INCLUDE_CONDITIONS = {'git-branch': 'onbranch:', 'git-remote': 'hasconfig:remote.'}
 
 
 def _account_config_section(after: List[str]) -> str:
@@ -11191,8 +11156,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             edited |= _account_call_writes(program, args, state)
             switched = _account_switches(program, args)
             # Run as another user, a switch changes that user's configuration, not ours; only a git write to this
-            # repository's config, which both read, still moves our committer or our pushes.
-            if switched and other_user and (switched not in ('git', 'git-remote', 'git-branch', 'git-include') or any(
+            # repository's config, which both read, still moves our pushes.
+            if switched and other_user and (switched not in ('git-remote', 'git-branch', 'git-include') or any(
                     arg in ('--global', '--system', '-f', '--file', '-C', '--git-dir')
                     or arg.startswith(('--file=', '--git-dir=')) for arg in args)):
                 switched = None
@@ -11212,13 +11177,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 for entry, implicit in held:
                     _account_withdraw(entry, moved(implicit))
                 held[:] = [(entry, implicit) for entry, implicit in held if entry.get('pushed_repo')]
-                # A gh login read from the checkout's remote host moves with the remote, and the committer with an
-                # include, or with a branch or remote change when a file is included on one.
+                # A gh login read from the checkout's remote host moves with the remote.
                 moving = {'git-remote'} if switched != 'git-branch' else set()
-                condition = _ACCOUNT_INCLUDE_CONDITIONS.get(switched)
-                if switched == 'git-include' or (condition and any(item[0] == 'git' for item in taken)
-                                                 and _account_includes_on(condition, args, call_cwd, env, state)):
-                    moving.add('git')
                 hit = [item for item in taken if item[0] in moving]
                 for _key, accounts, account in hit:
                     if account in accounts:
