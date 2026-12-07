@@ -729,7 +729,23 @@ class TestCleanupKeepsTheUsageFloor(unittest.TestCase):
         kept = self._run_cleanup(logs)
         stamps = [log["timestamp"] for log in kept]
         self.assertIn("t2", stamps)
-        self.assertNotIn("t0", stamps)
+
+    def test_another_sessions_last_stop_survives_as_its_floor(self):
+        # two sessions side by side: trimming to the newest one must not cost the other
+        # its floor, or its next Stop bills the whole session again
+        logs = [self._stop("t0", "other-session", self.OTHER),
+                {"timestamp": "t1", "event": {"hook_event_name": "PostToolUse",
+                                              "transcript_path": self.OTHER}},
+                self._stop("t2", "other-session", self.OTHER),
+                self._stop("t3", SESSION, self.CLI),
+                self._stop("t4", SESSION, self.CLI)]
+        kept = self._run_cleanup(logs)
+        self.assertEqual([log["timestamp"] for log in kept], ["t2", "t3", "t4"])
+        logs = kept + [self._stop("t5", "other-session", self.OTHER)]
+        with patch.object(unbound, "load_existing_logs", lambda: logs):
+            floor = unbound.get_previous_stop_timestamp_for_session(
+                {"transcript_path": self.OTHER, "hook_event_name": "Stop"})
+        self.assertEqual(floor, "t2")
 
     def test_the_floor_still_resolves_after_cleanup(self):
         logs = [self._stop("t0", "other-session", self.OTHER),

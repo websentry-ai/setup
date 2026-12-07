@@ -1401,9 +1401,17 @@ def cleanup_old_logs():
         kept = entries[-AUDIT_LOG_TOTAL_LIMIT:]
     else:
         kept = entries
+    # Each session's last Stop is the floor of its next usage window, so it outlives the trim.
+    last_stops = {}
+    for log in entries:
+        key = stop_session_key(log.get('event', {}))
+        if key and log.get('event', {}).get('hook_event_name') == 'Stop':
+            last_stops[key] = log
+    kept_ids = set(map(id, kept))
+    floors = [log for log in last_stops.values() if id(log) not in kept_ids][-20:]
     # Always keep the watermark markers (one small consolidated row per session; the
     # active session's is always the newest), bounded to the most recent sessions.
-    save_logs(kept + markers[-20:])
+    save_logs(floors + kept + markers[-20:])
 
 
 def get_forwarded_state(session_id):
