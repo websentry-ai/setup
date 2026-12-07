@@ -765,6 +765,20 @@ class TestCleanupKeepsTheUsageFloor(unittest.TestCase):
         self.assertIn("b0", stamps)
         self.assertNotIn("a01", stamps)
 
+    def test_a_kept_floor_does_not_cost_its_session_a_running_turn(self):
+        # "other" is back from a kept floor and mid-turn when SESSION stops
+        logs = [self._stop("t0", "other-session", self.OTHER),
+                {"timestamp": "t1", "event": {"hook_event_name": "UserPromptSubmit",
+                                              "session_id": SESSION, "transcript_path": self.CLI}},
+                self._stop("t2", SESSION, self.CLI),
+                {"timestamp": "t3", "event": {"hook_event_name": "UserPromptSubmit",
+                                              "session_id": "other-session", "transcript_path": self.OTHER}},
+                self._stop("t4", SESSION, self.CLI)]
+        kept = self._run_cleanup(logs)
+        self.assertEqual(sorted(log["timestamp"] for log in kept), ["t0", "t3", "t4"])
+        with patch.object(unbound, "load_existing_logs", lambda: kept):
+            self.assertEqual(unbound.get_turn_start_timestamp_for_session("other-session"), "t3")
+
     def test_the_floor_still_resolves_after_cleanup(self):
         logs = [self._stop("t0", "other-session", self.OTHER),
                 self._stop("t1", SESSION, self.CLI),

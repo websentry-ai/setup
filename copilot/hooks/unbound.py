@@ -1388,6 +1388,9 @@ def cleanup_old_logs():
     session_order = []
     seen_sessions = set()
     for log in entries:
+        # A kept floor is a Stop at the top of the log; it must not rank its session as oldest.
+        if log.get('event', {}).get('hook_event_name') == 'Stop':
+            continue
         session_id = stop_session_key(log.get('event', {}))
         if session_id and session_id not in seen_sessions:
             session_order.append(session_id)
