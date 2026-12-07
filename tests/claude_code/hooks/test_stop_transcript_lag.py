@@ -7,7 +7,6 @@ carries its final stop_reason.
 
 import json
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -45,11 +44,11 @@ class TestStopBeforeTheLastReplyLands(unittest.TestCase):
             f.write("".join(json.dumps(line) + "\n" for line in lines))
 
     def _stop(self, sleep):
-        # time.sleep is patched process-wide, so only this thread's calls are the hook's re-reads
-        me, slept = threading.get_ident(), []
+        # subprocess.run also waits with time.sleep (at most 0.05s), so count only the re-reads
+        slept = []
 
         def _sleep(seconds):
-            if threading.get_ident() == me:
+            if seconds == unbound.STOP_TRANSCRIPT_REREAD_SECONDS:
                 slept.append(seconds)
                 sleep(seconds)
 
