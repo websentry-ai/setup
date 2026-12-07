@@ -754,6 +754,17 @@ class TestCleanupKeepsTheUsageFloor(unittest.TestCase):
         kept = self._run_cleanup(logs)
         self.assertEqual([log["timestamp"] for log in kept], ["t0", "t5", "t6", "t7"])
 
+    def test_the_twenty_floors_kept_are_the_most_recently_active(self):
+        # "s0" stopped first and again last: its newer Stop must win a floor slot
+        path = "/h/.copilot/session-state/%s/events.jsonl"
+        logs = [self._stop("a0", "s0", path % "s0")] + \
+               [self._stop("a%02d" % i, "s%d" % i, path % ("s%d" % i)) for i in range(1, 21)] + \
+               [self._stop("b0", "s0", path % "s0")] + \
+               [self._stop("c%d" % i, SESSION, self.CLI) for i in range(3)]
+        stamps = [log["timestamp"] for log in self._run_cleanup(logs)]
+        self.assertIn("b0", stamps)
+        self.assertNotIn("a01", stamps)
+
     def test_the_floor_still_resolves_after_cleanup(self):
         logs = [self._stop("t0", "other-session", self.OTHER),
                 self._stop("t1", SESSION, self.CLI),

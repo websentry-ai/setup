@@ -1408,6 +1408,8 @@ def cleanup_old_logs():
     for log in entries:
         key = stop_session_key(log.get('event', {}))
         if key and log.get('event', {}).get('hook_event_name') == 'Stop':
+            # Re-inserted so the 20 kept are the sessions with the most recent Stops.
+            last_stops.pop(key, None)
             last_stops[key] = log
     kept_ids = set(map(id, kept))
     floors = [log for log in last_stops.values() if id(log) not in kept_ids][-20:]
