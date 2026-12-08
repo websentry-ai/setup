@@ -269,6 +269,41 @@ class TestWriteConfig:
         config = json.loads((tmp_path / ".unbound" / "config.json").read_text())
         assert config == {**old, "device_token": "tok", "api_key": "tok", "gateway_url": "https://gw.acme"}
 
+    @pytest.mark.parametrize("text", ['{"discovery_key": "d"', "[1, 2]", "null"])
+    def test_leaves_a_file_that_is_not_a_json_object_alone(self, tmp_path, text):
+        (tmp_path / ".unbound").mkdir()
+        (tmp_path / ".unbound" / "config.json").write_text(text)
+        assert SETUP._write_config(tmp_path, "tok", None) is False
+        assert (tmp_path / ".unbound" / "config.json").read_text() == text
+
+    @pytest.mark.parametrize("text", ["", "  \n"])
+    def test_fills_an_empty_file(self, tmp_path, text):
+        (tmp_path / ".unbound").mkdir()
+        (tmp_path / ".unbound" / "config.json").write_text(text)
+        assert SETUP._write_config(tmp_path, "tok", None) is True
+        assert json.loads((tmp_path / ".unbound" / "config.json").read_text()) == {"device_token": "tok", "api_key": "tok"}
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows folder pin")
+    def test_windows_pinned_folder_cannot_be_swapped(self, tmp_path):
+        folder = tmp_path / ".unbound"
+        folder.mkdir()
+        pin = SETUP._pin_windows_dir(str(folder))
+        try:
+            with pytest.raises(OSError):
+                folder.rename(tmp_path / "moved")
+        finally:
+            SETUP._kernel32().CloseHandle(pin)
+        folder.rename(tmp_path / "moved")
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
+    def test_windows_pin_refuses_a_junction(self, tmp_path):
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / ".unbound"), str(elsewhere)], check=True,
+                       capture_output=True)
+        with pytest.raises(OSError):
+            SETUP._pin_windows_dir(str(tmp_path / ".unbound"))
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership")
     def test_ownership_repair_never_walks_through_a_linked_unbound(self, tmp_path, monkeypatch):
         chowned = []

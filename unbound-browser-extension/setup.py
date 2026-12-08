@@ -517,18 +517,45 @@ def _is_windows_link(path: Path) -> bool:
         return False
 
 
-def _opened_where_asked(fd: int, path: str) -> bool:
-    """Windows: the open file is `path` itself, not something a junction or link swapped in points at."""
+def _kernel32():
     import ctypes
-    import msvcrt
     from ctypes import wintypes
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
-    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    k.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                              wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    return k
+
+
+def _handle_is(handle, path: str) -> bool:
+    """Windows: the open handle is `path` itself, not something a junction or link points at."""
+    import ctypes
     final = ctypes.create_unicode_buffer(32768)
-    got = kernel32.GetFinalPathNameByHandleW(msvcrt.get_osfhandle(fd), final, len(final), 0)
+    got = _kernel32().GetFinalPathNameByHandleW(handle, final, len(final), 0)
     name = final.value[4:] if final.value.startswith("\\\\?\\") else final.value
     return 0 < got < len(final) and os.path.normcase(name) == os.path.normcase(path)
+
+
+def _opened_where_asked(fd: int, path: str) -> bool:
+    import msvcrt
+    return _handle_is(msvcrt.get_osfhandle(fd), path)
+
+
+def _pin_windows_dir(path: str):
+    """Windows: holds `path` open so it can't be renamed or swapped for a junction; raises if it isn't that folder."""
+    import ctypes
+    k = _kernel32()
+    # Shares read and write but not delete, so nobody can rename or replace the folder until it is closed.
+    h = k.CreateFileW(path, 0x80, 0x1 | 0x2, None, 3, 0x02000000, None)  # OPEN_EXISTING, BACKUP_SEMANTICS
+    if h is None or h == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not _handle_is(h, path):
+        k.CloseHandle(h)
+        raise OSError(f"{path} is reached through a link")
+    return h
 
 
 def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
@@ -536,27 +563,31 @@ def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
     config_dir = home / ".unbound"
     config_file = config_dir / "config.json"
     windows = _system() == "windows"
+    pin = None
     try:
         # Windows writes as admin into a folder the user owns: a junction there could aim the write anywhere.
         if windows and (_is_windows_link(config_dir) or _is_windows_link(config_file)):
             raise OSError("~/.unbound or its config.json is a link")
         config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Only the home is resolved: an admin may have moved C:\Users, but the user owns what is inside it.
+        expected_dir = os.path.join(os.path.realpath(home), ".unbound")
+        if windows:
+            # Pinned before the create, so O_CREAT can't make a file in a folder a junction swapped in.
+            pin = _pin_windows_dir(expected_dir)
         # One handle for the read and the write, checked before either, so no swapped-in link is read or written.
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(str(config_file), flags, 0o600), "r+", encoding="utf-8") as f:
-            # Only the home is resolved: an admin may have moved C:\Users, but the user owns what is inside it.
-            expected = os.path.join(os.path.realpath(home), ".unbound", "config.json")
+            expected = os.path.join(expected_dir, "config.json")
             if windows and not _opened_where_asked(f.fileno(), expected):
                 raise OSError(f"{config_file} is reached through a link")
             # A second name on the file could be a protected file the user hard-linked in.
             if windows and os.fstat(f.fileno()).st_nlink > 1:
                 raise OSError(f"{config_file} has other hard links")
-            try:
-                config = json.loads(f.read())
-            except ValueError:
-                config = {}
+            text = f.read()
+            # Other tools' settings live here, so a file that isn't a JSON object is left alone, not replaced.
+            config = json.loads(text) if text.strip() else {}
             if not isinstance(config, dict):
-                config = {}
+                raise ValueError(f"{config_file} is not a JSON object")
             config["device_token"] = api_key
             config["api_key"] = api_key  # read by older CLIs and hooks
             if gateway_url:
@@ -568,6 +599,9 @@ def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
     except Exception as e:
         debug_print(f"Could not write {config_file}: {e}")
         return False
+    finally:
+        if pin is not None:
+            _kernel32().CloseHandle(pin)
 
 
 def write_config_for_all_users(api_key: str, gateway_url: Optional[str]) -> Tuple[int, int]:

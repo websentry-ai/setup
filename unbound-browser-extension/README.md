@@ -8,7 +8,7 @@ The script does three things:
 2. Installs the native host `com.unbound.host`. The extension uses it to read the device token from `~/.unbound/config.json`.
 3. Restarts Chrome on macOS so the extension installs right away. Chrome reopens with the same tabs. If Chrome can't be restarted, it installs the extension the next time it starts.
 
-It needs admin rights and Python 3. Devices that already ran Unbound setup have both, and they already have `~/.unbound/config.json`, so `--api-key` is optional.
+It needs admin rights and Python 3. Devices that already ran Unbound setup have both, and they already have `~/.unbound/config.json`, so the token is optional.
 
 ## Install
 
@@ -26,8 +26,9 @@ curl.exe -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/m
 
 Options:
 
-- `--api-key <device token>`: also writes the token to `~/.unbound/config.json` for every user. Other settings in the file stay as they are. To keep the token out of the process list and shell history, set `UNBOUND_API_KEY` instead, for example from an MDM script variable.
-- `--gateway-url <url>`: with `--api-key`, also writes the gateway URL. Without it, the extension uses `https://api.getunbound.ai`.
+- `UNBOUND_API_KEY=<device token>` (environment variable): also writes the token to `~/.unbound/config.json` for every user. Other settings in the file stay as they are. If a user's file isn't valid JSON, the script leaves it alone and skips that user. Set it from an MDM script variable, for example `sudo UNBOUND_API_KEY="$TOKEN" python3 -I -`, so the token stays out of the process list and shell history.
+- `--api-key <device token>`: does the same as `UNBOUND_API_KEY`. The token shows up in `ps` while the script runs, so prefer the variable.
+- `--gateway-url <url>`: with a token, also writes the gateway URL. Without it, the extension uses `https://api.getunbound.ai`.
 - `--debug`: prints more detail.
 
 ## Clear
@@ -62,7 +63,7 @@ The script adds its entry to an existing policy list and leaves other entries al
 2. Open `chrome://extensions`. Unbound shows as installed by your organization.
 3. Send a message on chatgpt.com. The chat shows up under **Logs** on the dashboard.
 
-If the extension doesn't appear, restart Chrome. If Logs stay empty, open the extension's service worker console from `chrome://extensions`. `Specified native messaging host not found` means the host isn't installed. `config unreadable` or `no api_key in config` means `~/.unbound/config.json` has no token, so run the script again with `--api-key`.
+If the extension doesn't appear, restart Chrome. If Logs stay empty, open the extension's service worker console from `chrome://extensions`. `Specified native messaging host not found` means the host isn't installed. `config unreadable` or `no api_key in config` means `~/.unbound/config.json` has no token, so run the script again with `UNBOUND_API_KEY`.
 
 ## MDM notes
 
