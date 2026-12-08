@@ -1745,23 +1745,44 @@ def _claude_ai_connectors_backoff_path() -> Path:
     return CLAUDE_AI_CONNECTORS_CACHE_DIR / '.refresh-backoff'
 
 
-def _read_claude_ai_connectors_backoff() -> Dict:
+def _claude_ai_connectors_backoff_key() -> str:
+    """Names the kind of session: a skip learned in a Claude Desktop session must not stop a CLI one."""
+    names = ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST', 'ANTHROPIC_API_KEY',
+             'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+             'ENABLE_CLAUDEAI_MCP_SERVERS')
+    # Only whether an auth variable is set goes in, never its value.
+    parts = [os.environ.get(n, '') if n in ('CLAUDE_CODE_ENTRYPOINT', 'ENABLE_CLAUDEAI_MCP_SERVERS')
+             else ('1' if os.environ.get(n) else '') for n in names]
+    return hashlib.sha256('\0'.join(parts).encode('utf-8')).hexdigest()[:16]
+
+
+def _read_claude_ai_connectors_backoff_file() -> Dict:
     try:
-        state = json.loads(_claude_ai_connectors_backoff_path().read_text(encoding='utf-8'))
+        states = json.loads(_claude_ai_connectors_backoff_path().read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
+    return states if isinstance(states, dict) else {}
+
+
+def _read_claude_ai_connectors_backoff() -> Dict:
+    state = _read_claude_ai_connectors_backoff_file().get(_claude_ai_connectors_backoff_key())
     return state if isinstance(state, dict) else {}
 
 
 def _write_claude_ai_connectors_backoff(state: Optional[Dict]) -> None:
-    """Saves the skip state; None clears it. A failed write only costs another refresh."""
+    """Saves this kind of session's skip state; None clears it. A failed write only costs another refresh."""
     path = _claude_ai_connectors_backoff_path()
     try:
+        states = _read_claude_ai_connectors_backoff_file()
+        key = _claude_ai_connectors_backoff_key()
         if state is None:
-            path.unlink(missing_ok=True)
-            return
+            if key not in states:
+                return
+            del states[key]
+        else:
+            states[key] = state
         CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state), encoding='utf-8')
+        path.write_text(json.dumps(states), encoding='utf-8')
     except OSError as exc:
         log_error(f"claude.ai connector refresh backoff write failed: {exc}", 'mcp_connector')
 

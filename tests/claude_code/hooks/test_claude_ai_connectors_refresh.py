@@ -222,6 +222,15 @@ class TestRefreshBackoff(_RefreshCase):
         with patch.object(unbound.time, "time", lambda: later):
             self.assertEqual(len(self.session_start_spawns()), 1)
 
+    def test_a_skip_from_another_kind_of_session_does_not_apply(self):
+        # Learned in a Claude Desktop session (the test default); a CLI session still refreshes.
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("disabled")
+        with patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "cli"}):
+            os.environ.pop("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST")
+            self.assertEqual(len(self.session_start_spawns()), 1)
+        self.assertEqual(self.session_start_spawns(), [])
+
     def test_a_listed_connector_clears_the_miss_count(self):
         self.ever_connected(["claude.ai Linear"])
         for _ in range(2):
