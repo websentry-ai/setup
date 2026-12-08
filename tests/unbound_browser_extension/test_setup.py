@@ -242,6 +242,27 @@ class TestPolicyFiles:
 
 
 class TestHostInstall:
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACLs")
+    def test_windows_host_folder_users_could_write_is_locked(self, tmp_path):
+        folder = tmp_path / "Unbound" / "BrowserExtension"
+        folder.mkdir(parents=True)
+        subprocess.run(["icacls", str(folder), "/grant", "*S-1-5-32-545:(OI)(CI)F", "*S-1-1-0:(OI)(CI)M"], check=True,
+                       capture_output=True)
+        SETUP._lock_windows_host_dir(folder)
+        acl = subprocess.run(["icacls", str(folder)], check=True, capture_output=True, text=True).stdout
+        users = [line for line in acl.splitlines() if "Users" in line or "Everyone" in line]
+        assert users and all("(RX)" in line and "(F)" not in line and "(M)" not in line for line in users), acl
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
+    def test_windows_host_folder_that_is_a_junction_is_refused(self, tmp_path):
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (tmp_path / "Unbound").mkdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "Unbound" / "BrowserExtension"), str(elsewhere)],
+                       check=True, capture_output=True)
+        with pytest.raises(OSError):
+            SETUP._lock_windows_host_dir(tmp_path / "Unbound" / "BrowserExtension")
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
     def test_refuses_a_host_folder_users_can_write(self, tmp_path, monkeypatch):
         monkeypatch.setattr(SETUP, "host_dir", lambda system: tmp_path / "host")
@@ -264,10 +285,10 @@ class TestWriteConfig:
     def test_merges_the_token_and_drops_leftover_bytes(self, tmp_path):
         (tmp_path / ".unbound").mkdir()
         old = {"discovery_key": "d", "note": "x" * 500}
-        (tmp_path / ".unbound" / "config.json").write_text(json.dumps(old))
+        (tmp_path / ".unbound" / "config.json").write_text(json.dumps({**old, "api_key": "stale"}))
         assert SETUP._write_config(tmp_path, "tok", "https://gw.acme") is True
         config = json.loads((tmp_path / ".unbound" / "config.json").read_text())
-        assert config == {**old, "device_token": "tok", "api_key": "tok", "gateway_url": "https://gw.acme"}
+        assert config == {**old, "device_token": "tok", "gateway_url": "https://gw.acme"}
 
     @pytest.mark.parametrize("text", ['{"discovery_key": "d"', "[1, 2]", "null"])
     def test_leaves_a_file_that_is_not_a_json_object_alone(self, tmp_path, text):
@@ -281,7 +302,7 @@ class TestWriteConfig:
         (tmp_path / ".unbound").mkdir()
         (tmp_path / ".unbound" / "config.json").write_text(text)
         assert SETUP._write_config(tmp_path, "tok", None) is True
-        assert json.loads((tmp_path / ".unbound" / "config.json").read_text()) == {"device_token": "tok", "api_key": "tok"}
+        assert json.loads((tmp_path / ".unbound" / "config.json").read_text()) == {"device_token": "tok"}
 
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows folder pin")
     def test_windows_pinned_folder_cannot_be_swapped(self, tmp_path):

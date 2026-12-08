@@ -275,6 +275,18 @@ def _register_windows_host(add: bool) -> bool:
     return True
 
 
+def _lock_windows_host_dir(directory: Path) -> None:
+    """Only SYSTEM and Administrators may write the host folder; users may read and run it. The reset drops any
+    entry a user added to a folder made beforehand; /L acts on a link itself, never on where it points."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for path in (directory.parent, directory):
+        if _is_windows_link(path):
+            raise OSError(f"{path} is a link")
+    for args in (["/reset"], ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
+                  "*S-1-5-32-545:(OI)(CI)RX"], ["/setowner", "*S-1-5-32-544"]):
+        subprocess.run(["icacls", str(directory), *args, "/L"], capture_output=True, timeout=30, check=True)
+
+
 def install_host(system: str) -> bool:
     changed = False
     files = host_files(system, host_python(system))
@@ -284,6 +296,8 @@ def install_host(system: str) -> bool:
             folder.mkdir(mode=0o755, parents=True, exist_ok=True)
             if not _admin_owned(str(folder), system):
                 raise OSError(f"{folder} is not owned by root, or users can write to it")
+    else:
+        _lock_windows_host_dir(host_dir(system))
     for path, data, mode in files:
         changed = _write_file(path, data, mode) or changed
     if system == "windows":
@@ -589,7 +603,8 @@ def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
             if not isinstance(config, dict):
                 raise ValueError(f"{config_file} is not a JSON object")
             config["device_token"] = api_key
-            config["api_key"] = api_key  # read by older CLIs and hooks
+            # No hook or CLI reads api_key any more, so a leftover one is dropped whoever wrote it.
+            config.pop("api_key", None)
             if gateway_url:
                 config["gateway_url"] = gateway_url
             f.seek(0)
