@@ -708,7 +708,7 @@ def _sandbox_at(root):
     home, project, tmp, bin_dir = root / 'home', root / 'project', root / 'tmp', root / 'bin'
     for folder in (home / '.ssh', home / '.unbound', project, tmp, bin_dir):
         folder.mkdir(parents=True)
-    (home / '.unbound' / 'config.json').write_text(json.dumps({'api_key': 'test-key'}))
+    (home / '.unbound' / 'config.json').write_text(json.dumps({'device_token': 'test-key'}))
     _write_accounts(home)
     _git(project, home, 'init', '-q', '-b', 'main')
     _git(project, home, 'remote', 'add', 'origin', 'https://github.com/acme/app.git')

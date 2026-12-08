@@ -454,10 +454,10 @@ def _home_device_key(home: Path):
         config = json.loads(_read_user_file(home / ".unbound" / "config.json", follow=False).decode("utf-8"))
     except (OSError, ValueError):
         return None
-    # The hooks' own order (cfg.get('api_key') or cfg.get('device_token')): their errors are this key's.
+    # The hooks read only device_token, so their errors are this key's.
     if not isinstance(config, dict):
         return None
-    key = config.get("api_key") or config.get("device_token")
+    key = config.get("device_token")
     secrets = tuple(v for v in (config.get("api_key"), config.get("device_token")) if isinstance(v, str) and v)
     return (key, secrets) if isinstance(key, str) and key else None
 

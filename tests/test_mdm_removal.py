@@ -86,9 +86,9 @@ def device(tmp_path, monkeypatch):
             home = tmp_path / name
             home.mkdir()
             homes.append((name, home))
-        _config(homes[0][1], api_key="key-shared", base_url="https://backend.test")
+        _config(homes[0][1], device_token="key-shared", base_url="https://backend.test")
         _config(homes[1][1], device_token="key-shared", base_url="https://backend.test")
-        _config(homes[2][1], api_key="key-carol")
+        _config(homes[2][1], device_token="key-carol")
         removals = tmp_path / "removals"
         monkeypatch.setattr(m, "REMOVALS_DIR", str(removals))
         monkeypatch.setattr(m, "get_all_user_homes", lambda: list(homes))
@@ -333,7 +333,7 @@ def test_the_mdm_key_never_vouches_for_a_user_removal(device, monkeypatch):
 def test_a_home_s_base_url_never_receives_the_mdm_key(device, tmp_path, monkeypatch, planted):
     """A user owns their config.json: a base_url there must not pull the org's admin key to their listener."""
     m, curl, _ = device("claude-code")
-    (tmp_path / "alice" / ".unbound" / "config.json").write_text(json.dumps({"api_key": "x", "base_url": planted}))
+    (tmp_path / "alice" / ".unbound" / "config.json").write_text(json.dumps({"device_token": "x", "base_url": planted}))
     monkeypatch.setenv("UNBOUND_BACKEND_URL", planted)  # nor a variable a user's environment could carry
     m.record_removal("claude-code", MDM, mdm_key="mdm-admin-key")
     assert [(e["url"], e["headers"]["X-API-KEY"]) for e in curl.removed()] == [
@@ -360,7 +360,7 @@ def test_each_device_key_still_goes_to_its_own_home_s_url(device, tmp_path):
     """A user's key only ever reaches the URL that same user wrote, so the device-key posts may keep it."""
     m, curl, _ = device("copilot")
     (tmp_path / "carol" / ".unbound" / "config.json").write_text(json.dumps(
-        {"api_key": "key-carol", "base_url": "https://carol.example"}))
+        {"device_token": "key-carol", "base_url": "https://carol.example"}))
     curl.status = 403
     m.record_removal("copilot", MDM, mdm_key="mdm-admin-key")
     assert [(e["url"], e["headers"]["X-API-KEY"]) for e in curl.removed()] == [
