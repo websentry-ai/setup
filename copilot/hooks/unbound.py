@@ -1388,6 +1388,9 @@ def cleanup_old_logs():
     session_order = []
     seen_sessions = set()
     for log in entries:
+        # A kept floor is a Stop at the top of the log; it must not rank its session as oldest.
+        if log.get('event', {}).get('hook_event_name') == 'Stop':
+            continue
         session_id = stop_session_key(log.get('event', {}))
         if session_id and session_id not in seen_sessions:
             session_order.append(session_id)
@@ -1397,13 +1400,25 @@ def cleanup_old_logs():
         most_recent_session = session_order[-1]
         kept = [log for log in entries
                 if stop_session_key(log.get('event', {})) == most_recent_session]
+        # Kept floors keep this branch live on every run, so it caps the size too.
+        kept = kept[-AUDIT_LOG_TOTAL_LIMIT:]
     elif len(entries) > AUDIT_LOG_TOTAL_LIMIT:
         kept = entries[-AUDIT_LOG_TOTAL_LIMIT:]
     else:
         kept = entries
+    # Each session's last Stop is the floor of its next usage window, so it outlives the trim.
+    last_stops = {}
+    for log in entries:
+        key = stop_session_key(log.get('event', {}))
+        if key and log.get('event', {}).get('hook_event_name') == 'Stop':
+            # Re-inserted so the 20 kept are the sessions with the most recent Stops.
+            last_stops.pop(key, None)
+            last_stops[key] = log
+    kept_ids = set(map(id, kept))
+    floors = [log for log in last_stops.values() if id(log) not in kept_ids][-20:]
     # Always keep the watermark markers (one small consolidated row per session; the
     # active session's is always the newest), bounded to the most recent sessions.
-    save_logs(kept + markers[-20:])
+    save_logs(floors + kept + markers[-20:])
 
 
 def get_forwarded_state(session_id):

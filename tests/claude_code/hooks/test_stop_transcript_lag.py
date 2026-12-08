@@ -44,12 +44,20 @@ class TestStopBeforeTheLastReplyLands(unittest.TestCase):
             f.write("".join(json.dumps(line) + "\n" for line in lines))
 
     def _stop(self, sleep):
+        # subprocess.run also waits with time.sleep (at most 0.05s), so count only the re-reads
+        slept = []
+
+        def _sleep(seconds):
+            if seconds == unbound.STOP_TRANSCRIPT_REREAD_SECONDS:
+                slept.append(seconds)
+                sleep(seconds)
+
         with patch.object(unbound, "load_existing_logs", lambda: self.logs), \
                 patch.object(unbound, "send_to_api") as send, \
-                patch.object(unbound.time, "sleep", side_effect=sleep) as slept:
+                patch.object(unbound.time, "sleep", side_effect=_sleep):
             unbound.process_stop_event({"session_id": SESSION, "transcript_path": str(self.transcript),
                                         "last_assistant_message": "done"}, "key")
-        return send.call_args.args[0], slept.call_count
+        return send.call_args.args[0], len(slept)
 
     def test_the_reply_written_after_the_stop_is_counted(self):
         self._write(_reply("2026-10-28T10:00:02Z", "tool_use", 100, "working"))
