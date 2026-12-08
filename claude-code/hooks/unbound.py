@@ -57,7 +57,7 @@ CLAUDE_AI_CONNECTORS_REFRESH_ENV = 'UNBOUND_CLAUDE_AI_CONNECTORS_REFRESH'
 CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS = 20
 CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
 # Where Claude Code says it has claude.ai connectors off, SessionStart skips the refresh for this long.
-CLAUDE_AI_CONNECTORS_SKIP_SECONDS = 24 * 3600
+CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS = 3600
 # Refreshes that started but listed nothing before the skip starts.
 CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES = 3
 # Skips after empty refreshes grow with each further empty refresh, since the cause is unknown.
@@ -1767,9 +1767,29 @@ def _read_claude_ai_connectors_backoff_file() -> Dict:
     return states if isinstance(states, dict) else {}
 
 
+def _claude_ai_connectors_availability() -> str:
+    """Hash of the sign-in and settings that turn claude.ai connectors on or off; a change ends a skip."""
+    parts = []
+    try:
+        oauth = json.loads(CLAUDE_MCP_CONFIG_PATH.read_text(encoding='utf-8')).get('oauthAccount')
+    except Exception:
+        oauth = None
+    parts += [str(oauth.get(k, '')) if isinstance(oauth, dict) else '' for k in ('accountUuid', 'organizationUuid')]
+    for path in [_CONFIG_DIR / 'settings.json', _CONFIG_DIR / 'settings.local.json'] + _managed_settings_files():
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except Exception:
+            data = None
+        parts.append(json.dumps(data.get('disableClaudeAiConnectors')) if isinstance(data, dict) else '')
+    return hashlib.sha256('\0'.join(parts).encode('utf-8')).hexdigest()[:16]
+
+
 def _read_claude_ai_connectors_backoff() -> Dict:
+    """This kind of session's skip state, or nothing once its sign-in or settings have changed."""
     state = _read_claude_ai_connectors_backoff_file().get(_claude_ai_connectors_backoff_key())
-    return state if isinstance(state, dict) else {}
+    if not isinstance(state, dict) or state.get('seen') != _claude_ai_connectors_availability():
+        return {}
+    return state
 
 
 def _write_claude_ai_connectors_backoff(state: Optional[Dict]) -> None:
@@ -1783,7 +1803,7 @@ def _write_claude_ai_connectors_backoff(state: Optional[Dict]) -> None:
                 return
             del states[key]
         else:
-            states[key] = state
+            states[key] = dict(state, seen=_claude_ai_connectors_availability())
         CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(states), encoding='utf-8')
     except OSError as exc:
@@ -1932,15 +1952,18 @@ def _claude_ai_refresh_context() -> str:
 
 
 def _record_claude_ai_connectors_off(session_id: str, cache_path: Path, reason: str) -> None:
-    """Stores an empty map, skips the refresh for a day, and logs Claude Code's reason once."""
+    """Stores an empty map, skips the refresh for an hour, and logs Claude Code's reason when it is new."""
     try:
         _store_claude_ai_connectors(session_id, cache_path, {})
     except Exception as exc:
         log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
-    _write_claude_ai_connectors_backoff({'skip_until': time.time() + CLAUDE_AI_CONNECTORS_SKIP_SECONDS,
+    known = _read_claude_ai_connectors_backoff().get('reason') == reason
+    _write_claude_ai_connectors_backoff({'skip_until': time.time() + CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS,
                                          'reason': reason})
-    log_error(f"claude.ai connectors are off in Claude Code ({reason}): refresh skipped for "
-              f"{CLAUDE_AI_CONNECTORS_SKIP_SECONDS // 3600}h [{_claude_ai_refresh_context()}]", 'mcp_connector')
+    if not known:
+        log_error(f"claude.ai connectors are off in Claude Code ({reason}): refresh skipped for "
+                  f"{CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS // 3600}h at a time [{_claude_ai_refresh_context()}]",
+                  'mcp_connector')
 
 
 def _claude_ai_connector_ever_connected() -> bool:

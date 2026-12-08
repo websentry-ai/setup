@@ -196,7 +196,7 @@ class TestRefreshBackoff(_RefreshCase):
         self.assertLess(elapsed, 5)
         self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
         self.assertIn("claude.ai connectors are off in Claude Code (Disabled: API-key auth precedence active): "
-                      "refresh skipped for 24h [entrypoint=claude-desktop, host-managed=yes]", self.errors())
+                      "refresh skipped for 1h at a time [entrypoint=claude-desktop, host-managed=yes]", self.errors())
         self.assertNotIn("timed out", self.errors())
 
     def test_connectors_turned_off_skips_the_next_sessions_refresh(self):
@@ -219,13 +219,34 @@ class TestRefreshBackoff(_RefreshCase):
             self.run_refresh("slow")
         self.assertEqual(len(self.session_start_spawns()), 1)
 
-    def test_skip_lapses_after_a_day(self):
+    def test_a_connectors_off_skip_lapses_after_an_hour_and_logs_the_same_reason_once(self):
         self.ever_connected(["claude.ai Linear"])
         self.run_refresh("disabled")
         now = time.time()
-        with patch.object(unbound.time, "time", lambda: now + 2 * 3600):
+        with patch.object(unbound.time, "time", lambda: now + 30 * 60):
             self.assertEqual(self.session_start_spawns(), [])
-        with patch.object(unbound.time, "time", lambda: now + 25 * 3600):
+        with patch.object(unbound.time, "time", lambda: now + 61 * 60):
+            self.assertEqual(len(self.session_start_spawns()), 1)
+            self.run_refresh("disabled")
+            self.assertEqual(self.session_start_spawns(), [])
+        self.assertEqual(self.errors().count("connectors are off"), 1)
+
+    def test_signing_in_to_another_account_ends_the_skip(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("disabled")
+        self.config_path.write_text(json.dumps({"claudeAiMcpEverConnected": ["claude.ai Linear"],
+                                                "oauthAccount": {"accountUuid": "a-2", "organizationUuid": "o-2"}}))
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_turning_connectors_back_on_in_settings_ends_the_skip(self):
+        self.ever_connected(["claude.ai Linear"])
+        settings = self.root / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"disableClaudeAiConnectors": True}))
+        with patch.object(unbound, "_CONFIG_DIR", settings.parent):
+            self.run_refresh("disabled")
+            self.assertEqual(self.session_start_spawns(), [])
+            settings.write_text(json.dumps({}))
             self.assertEqual(len(self.session_start_spawns()), 1)
 
     def test_a_skip_after_empty_refreshes_grows_from_an_hour(self):
