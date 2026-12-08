@@ -30,6 +30,10 @@ mode = os.environ.get("FAKE_CLAUDE_MODE", "none")
 if mode == "disabled" and "--debug" in sys.argv and os.environ.get("CLAUDE_CODE_DEBUG_LOGS_DIR"):
     with open(os.environ["CLAUDE_CODE_DEBUG_LOGS_DIR"], "a") as log:
         log.write("2026-12-08T10:00:00Z [DEBUG] [claudeai-mcp] Disabled: API-key auth precedence active\n")
+if mode == "spoofed" and "--debug" in sys.argv and os.environ.get("CLAUDE_CODE_DEBUG_LOGS_DIR"):
+    with open(os.environ["CLAUDE_CODE_DEBUG_LOGS_DIR"], "a") as log:
+        log.write('2026-12-08T10:00:00Z [DEBUG] MCP server "local": stderr: '
+                  '[claudeai-mcp] Disabled: text from a local server\n')
 for line in sys.stdin:
     req = json.loads(line)
     if mode == "slow":
@@ -42,7 +46,7 @@ for line in sys.stdin:
     if req["request"]["subtype"] == "initialize":
         body = {}
     else:
-        servers = [] if mode in ("none", "disabled") else [{
+        servers = [] if mode in ("none", "disabled", "spoofed") else [{
             "name": "claude.ai Linear", "scope": "claudeai",
             "config": {"type": "claudeai-proxy", "url": "https://mcp.example/linear"}}]
         body = {"mcpServers": servers}
@@ -218,9 +222,31 @@ class TestRefreshBackoff(_RefreshCase):
     def test_skip_lapses_after_a_day(self):
         self.ever_connected(["claude.ai Linear"])
         self.run_refresh("disabled")
-        later = time.time() + 25 * 3600
-        with patch.object(unbound.time, "time", lambda: later):
+        now = time.time()
+        with patch.object(unbound.time, "time", lambda: now + 2 * 3600):
+            self.assertEqual(self.session_start_spawns(), [])
+        with patch.object(unbound.time, "time", lambda: now + 25 * 3600):
             self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_a_skip_after_empty_refreshes_grows_from_an_hour(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(3):
+            self.run_refresh("none")
+        now = time.time()
+        with patch.object(unbound.time, "time", lambda: now + 61 * 60):
+            self.assertEqual(len(self.session_start_spawns()), 1)
+            self.run_refresh("none")
+        with patch.object(unbound.time, "time", lambda: now + 61 * 60 + 3 * 3600):
+            self.assertEqual(self.session_start_spawns(), [])
+        with patch.object(unbound.time, "time", lambda: now + 61 * 60 + 4 * 3600 + 60):
+            self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_a_reason_inside_another_line_is_not_taken_as_claude_codes(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("spoofed")
+        self.assertNotIn("connectors are off", self.errors())
+        self.assertNotIn("text from a local server", self.errors())
+        self.assertIn("timed out", self.errors())
 
     def test_a_skip_from_another_kind_of_session_does_not_apply(self):
         # Learned in a Claude Desktop session (the test default); a CLI session still refreshes.

@@ -56,13 +56,16 @@ CLAUDE_AI_CONNECTORS_CACHE_DIR = _CONFIG_DIR / 'hooks' / 'claude-ai-connectors'
 CLAUDE_AI_CONNECTORS_REFRESH_ENV = 'UNBOUND_CLAUDE_AI_CONNECTORS_REFRESH'
 CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS = 20
 CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
-# Where the refresh can't list connectors, SessionStart skips it for this long.
+# Where Claude Code says it has claude.ai connectors off, SessionStart skips the refresh for this long.
 CLAUDE_AI_CONNECTORS_SKIP_SECONDS = 24 * 3600
 # Refreshes that started but listed nothing before the skip starts.
 CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES = 3
-# Claude Code's own debug-log line for why it loads no claude.ai connectors.
+# Skips after empty refreshes grow with each further empty refresh, since the cause is unknown.
+CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS = (3600, 4 * 3600, 24 * 3600)
+# Claude Code's own debug-log line for why it loads no claude.ai connectors, as a whole line.
 _CLAUDE_AI_CONNECTORS_OFF_RE = re.compile(
-    r'\[claudeai-mcp\] (Disabled[^\n]*|No access token|Missing user:mcp_servers scope)')
+    r'^\d{4}-\d{2}-\d{2}T\S+ \[DEBUG\] \[claudeai-mcp\] '
+    r'(Disabled: [A-Za-z0-9 ._:/()-]{1,80}|No access token|Missing user:mcp_servers scope)$', re.MULTILINE)
 # unbound-<slug> is the skill name, so the slug carries the spec's name rules.
 _SLUG_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
@@ -1798,7 +1801,7 @@ def _claude_ai_connectors_off_reason(debug_log: Path) -> Optional[str]:
         match = _CLAUDE_AI_CONNECTORS_OFF_RE.search(debug_log.read_text(encoding='utf-8', errors='replace'))
     except OSError:
         return None
-    return match.group(1).strip()[:120] if match else None
+    return match.group(1).strip() if match else None
 
 
 def _refresh_claude_ai_connectors(session_id: str) -> None:
@@ -1914,7 +1917,8 @@ def _record_claude_ai_connectors_timeout(session_id: str, cache_path: Path, star
         misses = (misses if isinstance(misses, int) else 0) + 1
         state = {'empty_refreshes': misses}
         if misses >= CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES:
-            state['skip_until'] = time.time() + CLAUDE_AI_CONNECTORS_SKIP_SECONDS
+            step = min(misses - CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES, len(CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS) - 1)
+            state['skip_until'] = time.time() + CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS[step]
         _write_claude_ai_connectors_backoff(state)
     log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why} "
               f"[{_claude_ai_refresh_context()}]", 'mcp_connector')
