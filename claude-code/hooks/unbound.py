@@ -1895,8 +1895,15 @@ def _record_claude_ai_connectors_timeout(session_id: str, cache_path: Path, star
         if misses >= CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES:
             state['skip_until'] = time.time() + CLAUDE_AI_CONNECTORS_SKIP_SECONDS
         _write_claude_ai_connectors_backoff(state)
-    log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why}",
-              'mcp_connector')
+    log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why} "
+              f"[{_claude_ai_refresh_context()}]", 'mcp_connector')
+
+
+def _claude_ai_refresh_context() -> str:
+    """Which Claude Code ran the refresh: its entrypoint and whether a host app manages its auth."""
+    entrypoint = re.sub(r'[^A-Za-z0-9_.-]', '', os.environ.get('CLAUDE_CODE_ENTRYPOINT') or '')[:32] or 'unset'
+    host_managed = 'yes' if os.environ.get('CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST') else 'no'
+    return f"entrypoint={entrypoint}, host-managed={host_managed}"
 
 
 def _record_claude_ai_connectors_off(session_id: str, cache_path: Path, reason: str) -> None:
@@ -1908,7 +1915,7 @@ def _record_claude_ai_connectors_off(session_id: str, cache_path: Path, reason: 
     _write_claude_ai_connectors_backoff({'skip_until': time.time() + CLAUDE_AI_CONNECTORS_SKIP_SECONDS,
                                          'reason': reason})
     log_error(f"claude.ai connectors are off in Claude Code ({reason}): refresh skipped for "
-              f"{CLAUDE_AI_CONNECTORS_SKIP_SECONDS // 3600}h", 'mcp_connector')
+              f"{CLAUDE_AI_CONNECTORS_SKIP_SECONDS // 3600}h [{_claude_ai_refresh_context()}]", 'mcp_connector')
 
 
 def _claude_ai_connector_ever_connected() -> bool:

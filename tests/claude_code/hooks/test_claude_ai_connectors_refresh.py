@@ -68,7 +68,8 @@ class _RefreshCase(unittest.TestCase):
         self.reports = []
         env = {"PATH": "%s%s%s" % (bin_dir, os.pathsep, os.environ.get("PATH", "")),
                "HOME": str(self.root), "XDG_CACHE_HOME": str(self.root / "cache"),
-               "FAKE_CLAUDE_MODE": "none"}
+               "FAKE_CLAUDE_MODE": "none", "CLAUDE_CODE_ENTRYPOINT": "claude-desktop",
+               "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "1"}
         for p in (
             patch.dict(os.environ, env),
             patch.object(unbound, "ERROR_LOG", self.error_log),
@@ -152,8 +153,8 @@ class TestRefreshRun(_RefreshCase):
         elapsed = self.run_refresh("none")
         self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
         self.assertNotIn("failed", self.errors())
-        self.assertIn("claude.ai connector refresh timed out after 2s: startup answered, no connector listed",
-                      self.errors())
+        self.assertIn("claude.ai connector refresh timed out after 2s: startup answered, no connector listed "
+                      "[entrypoint=claude-desktop, host-managed=yes]", self.errors())
         self.assertLess(elapsed, 10)
 
     def test_slow_startup_is_recorded_as_such(self):
@@ -190,8 +191,8 @@ class TestRefreshBackoff(_RefreshCase):
             elapsed = self.run_refresh("disabled")
         self.assertLess(elapsed, 5)
         self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
-        self.assertIn("claude.ai connectors are off in Claude Code (Disabled: API-key auth precedence active)",
-                      self.errors())
+        self.assertIn("claude.ai connectors are off in Claude Code (Disabled: API-key auth precedence active): "
+                      "refresh skipped for 24h [entrypoint=claude-desktop, host-managed=yes]", self.errors())
         self.assertNotIn("timed out", self.errors())
 
     def test_connectors_turned_off_skips_the_next_sessions_refresh(self):
