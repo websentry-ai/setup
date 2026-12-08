@@ -26,7 +26,7 @@ curl.exe -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/m
 
 Options:
 
-- `--api-key <device token>`: also writes the token to `~/.unbound/config.json` for every user. Other settings in the file stay as they are.
+- `--api-key <device token>`: also writes the token to `~/.unbound/config.json` for every user. Other settings in the file stay as they are. To keep the token out of the process list and shell history, set `UNBOUND_API_KEY` instead, for example from an MDM script variable.
 - `--gateway-url <url>`: with `--api-key`, also writes the gateway URL. Without it, the extension uses `https://api.getunbound.ai`.
 - `--debug`: prints more detail.
 
@@ -50,7 +50,7 @@ This removes the policy entry and the native host. Chrome then uninstalls the ex
 | Host manifest | `/Library/Google/Chrome/NativeMessagingHosts/com.unbound.host.json` | `/etc/opt/chrome/native-messaging-hosts/com.unbound.host.json` | `C:\Program Files\Unbound\BrowserExtension\com.unbound.host.json`, registered at `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.unbound.host` |
 | Host | `/Library/Application Support/Unbound/BrowserExtension/unbound_host.py` | `/opt/unbound/browser-extension/unbound_host.py` | `unbound_host.py` and `unbound_host.bat` in the folder above |
 
-All files are in admin-owned folders, so users can't change them. Chrome runs the host directly: the `.py` file through its first line on macOS and Linux, and the one-line `.bat` file on Windows.
+All files are in admin-owned folders, so users can't change them. On macOS and Linux the script stops if a host folder is not owned by root or users can write to it. Chrome runs the host directly: the `.py` file through its first line on macOS and Linux, and the one-line `.bat` file on Windows.
 
 The host runs on the Python that ran the setup when root owns that Python. Otherwise, for example with Homebrew, it runs on `/usr/bin/python3`. On Windows, the host runs on the setup Python only when it is under Program Files. Otherwise, or when a user can't reach it, each user's own `py -3` runs the host.
 

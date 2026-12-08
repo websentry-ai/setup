@@ -133,7 +133,7 @@ def apply_policy(policies: dict, add: bool, drop_merge: bool = False) -> dict:
     merge = _as_list(out.get(MERGE_LIST))
     if add and FORCELIST not in merge:
         merge.append(FORCELIST)
-    if not add and drop_merge and not forced:
+    if not add and drop_merge:
         merge = [v for v in merge if v != FORCELIST]
     for name, values in ((FORCELIST, forced), (MERGE_LIST, merge)):
         if values:
@@ -195,7 +195,8 @@ def host_python(system: str) -> str:
         trusted = any(r and exe_norm.startswith(ntpath.normcase(ntpath.normpath(r)) + "\\") for r in roots)
         return exe if trusted else ""
     # A shebang can't hold a space, and a Python its user can edit (Homebrew, pyenv) would run as everyone.
-    ok = python.startswith("/") and " " not in python and _admin_owned(python, system)
+    # Apple's Python reports its Xcode or CommandLineTools path; the /usr/bin shim survives an xcode-select switch.
+    ok = python.startswith("/") and " " not in python and "/Developer/" not in python and _admin_owned(python, system)
     return python if ok else "/usr/bin/python3"
 
 
@@ -234,7 +235,12 @@ def _write_file(path: Path, data: bytes, mode: int) -> bool:
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_bytes(data)
+        # A link planted at the temp name is removed, never followed: unlink, then O_EXCL creates afresh.
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     finally:
@@ -271,7 +277,14 @@ def _register_windows_host(add: bool) -> bool:
 
 def install_host(system: str) -> bool:
     changed = False
-    for path, data, mode in host_files(system, host_python(system)):
+    files = host_files(system, host_python(system))
+    if system != "windows":
+        # Chrome runs the host as every user, so a folder a user can write would let them swap it.
+        for folder in {p.parent for p, _, _ in files}:
+            folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+            if not _admin_owned(str(folder), system):
+                raise OSError(f"{folder} is not owned by root, or users can write to it")
+    for path, data, mode in files:
         changed = _write_file(path, data, mode) or changed
     if system == "windows":
         changed = _register_windows_host(True) or changed
@@ -369,9 +382,9 @@ def _linux_policy_files() -> dict:
     return files
 
 
-def _set_linux_policy(add: bool, drop_merge: bool) -> Tuple[bool, bool]:
-    """(changed, merge entry added). For a key set in several files Chrome uses the one that sorts last,
-    so our entry goes into that file; on clear it leaves every file."""
+def _set_linux_policy(add: bool, merge_file: Optional[str]) -> Tuple[bool, Optional[Path]]:
+    """(changed, file the merge entry was added to). For a key set in several files Chrome uses the one
+    that sorts last, so our entry goes into that file; on clear it leaves every file."""
     files = _linux_policy_files()
     winner = {name: path for path in sorted(files) for name in (FORCELIST, MERGE_LIST) if name in files[path]}
     effective = {name: files[path][name] for name, path in winner.items()}
@@ -384,7 +397,8 @@ def _set_linux_policy(add: bool, drop_merge: bool) -> Tuple[bool, bool]:
                 updated[path] = {**updated.get(path, files[path]), name: new[name]}
     else:
         for path, policies in files.items():
-            new = apply_policy(policies, False, drop_merge)
+            # The merge entry leaves only the one file setup put it in; an admin's copy elsewhere stays.
+            new = apply_policy(policies, False, drop_merge=str(path) == merge_file)
             if new != policies:
                 updated[path] = new
     for path, policies in updated.items():
@@ -392,27 +406,32 @@ def _set_linux_policy(add: bool, drop_merge: bool) -> Tuple[bool, bool]:
             _write_file(path, (json.dumps(policies, indent=2) + "\n").encode("utf-8"), 0o644)
         else:
             path.unlink()
-    return bool(updated), add and FORCELIST not in _as_list(effective.get(MERGE_LIST))
+    added = add and FORCELIST not in _as_list(effective.get(MERGE_LIST))
+    return bool(updated), winner.get(MERGE_LIST, LINUX_POLICY) if added else None
 
 
 def set_policy(system: str, add: bool) -> bool:
     """Adds or removes the force-install entry. True when the policy changed."""
     marker = _merge_marker(system)
     if system == "linux":
-        changed, added_merge = _set_linux_policy(add, marker.exists())
-    else:
-        old = _read_windows_policy() if system == "windows" else _read_policy_file(MAC_POLICY, system)
-        new = apply_policy(old, add, marker.exists())
-        changed, added_merge = new != old, add and FORCELIST not in _as_list(old.get(MERGE_LIST))
-        if changed and system == "windows":
-            _write_windows_policy(old, new)
-        elif changed:
-            if new:
-                _write_file(MAC_POLICY, plistlib.dumps(new), 0o644)
-            else:
-                MAC_POLICY.unlink()
-            # cfprefsd caches managed preferences; restarting it makes the new file visible right away.
-            subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10)
+        # On Linux the marker names the managed file the merge entry went into.
+        merge_file = (marker.read_text(encoding="utf-8").strip() or str(LINUX_POLICY)) if marker.exists() else None
+        changed, merge_path = _set_linux_policy(add, merge_file)
+        if merge_path:
+            _write_file(marker, str(merge_path).encode("utf-8"), 0o644)
+        return changed
+    old = _read_windows_policy() if system == "windows" else _read_policy_file(MAC_POLICY, system)
+    new = apply_policy(old, add, marker.exists())
+    changed, added_merge = new != old, add and FORCELIST not in _as_list(old.get(MERGE_LIST))
+    if changed and system == "windows":
+        _write_windows_policy(old, new)
+    elif changed:
+        if new:
+            _write_file(MAC_POLICY, plistlib.dumps(new), 0o644)
+        else:
+            MAC_POLICY.unlink()
+        # cfprefsd caches managed preferences; restarting it makes the new file visible right away.
+        subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10)
     if added_merge:
         _write_file(marker, b"", 0o644)
     return changed
@@ -522,19 +541,9 @@ def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
         if windows and (_is_windows_link(config_dir) or _is_windows_link(config_file)):
             raise OSError("~/.unbound or its config.json is a link")
         config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            config = json.loads(config_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            config = {}
-        if not isinstance(config, dict):
-            config = {}
-        config["device_token"] = api_key
-        config["api_key"] = api_key  # read by older CLIs and hooks
-        if gateway_url:
-            config["gateway_url"] = gateway_url
-        # Truncated only after the open file is checked, so a swapped-in link never loses its target's data.
-        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(str(config_file), flags, 0o600), "w", encoding="utf-8") as f:
+        # One handle for the read and the write, checked before either, so no swapped-in link is read or written.
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(str(config_file), flags, 0o600), "r+", encoding="utf-8") as f:
             # Only the home is resolved: an admin may have moved C:\Users, but the user owns what is inside it.
             expected = os.path.join(os.path.realpath(home), ".unbound", "config.json")
             if windows and not _opened_where_asked(f.fileno(), expected):
@@ -542,7 +551,18 @@ def _write_config(home: Path, api_key: str, gateway_url: Optional[str]) -> bool:
             # A second name on the file could be a protected file the user hard-linked in.
             if windows and os.fstat(f.fileno()).st_nlink > 1:
                 raise OSError(f"{config_file} has other hard links")
-            f.truncate(0)
+            try:
+                config = json.loads(f.read())
+            except ValueError:
+                config = {}
+            if not isinstance(config, dict):
+                config = {}
+            config["device_token"] = api_key
+            config["api_key"] = api_key  # read by older CLIs and hooks
+            if gateway_url:
+                config["gateway_url"] = gateway_url
+            f.seek(0)
+            f.truncate()
             f.write(json.dumps(config, indent=2))
         return True
     except Exception as e:
@@ -661,8 +681,8 @@ def main():
         print("   Please re-run with sudo, or from an elevated prompt on Windows.")
         return False
 
-    # Same --api-key flag every installer here takes; the token also sits in each user's own config.json.
-    api_key = _arg(args, "--api-key")
+    # --api-key matches every installer here; UNBOUND_API_KEY keeps the token out of argv, ps and shell history.
+    api_key = _arg(args, "--api-key") or os.environ.get("UNBOUND_API_KEY")
     if api_key:
         gateway = _arg(args, "--gateway-url")
         written, users = write_config_for_all_users(api_key, normalize_url(gateway) if gateway else None)

@@ -43,11 +43,7 @@ class TestApplyPolicy:
 
     def test_removing_leaves_only_what_was_there_before(self):
         before = {"ExtensionInstallForcelist": [OTHER], "HomepageLocation": "https://intranet"}
-        assert SETUP.apply_policy(SETUP.apply_policy(before, True), False, drop_merge=True) == {
-            "ExtensionInstallForcelist": [OTHER],
-            "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"],
-            "HomepageLocation": "https://intranet",
-        }
+        assert SETUP.apply_policy(SETUP.apply_policy(before, True), False, drop_merge=True) == before
         assert SETUP.apply_policy(SETUP.apply_policy({}, True), False, drop_merge=True) == {}
 
     def test_removing_keeps_a_merge_entry_this_setup_did_not_add(self):
@@ -114,6 +110,11 @@ class TestHostFiles:
     def test_a_python_its_user_can_edit_falls_back(self, monkeypatch):
         monkeypatch.setattr(SETUP, "_admin_owned", lambda path, system: False)
         monkeypatch.setattr(SETUP.sys, "executable", "/opt/homebrew/bin/python3")
+        assert SETUP.host_python("darwin") == "/usr/bin/python3"
+
+    def test_apples_python_uses_the_usr_bin_shim(self, monkeypatch):
+        monkeypatch.setattr(SETUP, "_admin_owned", lambda path, system: True)
+        monkeypatch.setattr(SETUP.sys, "executable", "/Library/Developer/CommandLineTools/usr/bin/python3")
         assert SETUP.host_python("darwin") == "/usr/bin/python3"
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
@@ -216,6 +217,21 @@ class TestPolicyFiles:
                                                                 "HomepageLocation": "x"}
         assert not ours.exists() and (managed / "broken.json").read_text() == "not json"
 
+    def test_linux_clear_drops_the_merge_entry_only_from_the_file_setup_put_it_in(self, tmp_path, monkeypatch):
+        managed = tmp_path / "managed"
+        managed.mkdir()
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", managed / "unbound-browser-extension.json")
+        admins = {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
+        (managed / "a.json").write_text(json.dumps(admins))
+        (managed / "b.json").write_text(json.dumps({"PolicyListMultipleSourceMergeList": ["URLBlocklist"],
+                                                    "ExtensionInstallForcelist": [OTHER]}))
+        assert SETUP.set_policy("linux", True) is True
+        assert (tmp_path / "merge-list-added").read_text() == str(managed / "b.json")
+        assert SETUP.set_policy("linux", False) is True
+        assert json.loads((managed / "b.json").read_text()) == {"PolicyListMultipleSourceMergeList": ["URLBlocklist"],
+                                                                "ExtensionInstallForcelist": [OTHER]}
+        assert json.loads((managed / "a.json").read_text()) == admins
+
     def test_an_unreadable_policy_file_is_left_alone(self, tmp_path, monkeypatch):
         path = tmp_path / "com.google.Chrome.plist"
         path.write_bytes(b"not a plist")
@@ -223,6 +239,25 @@ class TestPolicyFiles:
         with pytest.raises(Exception):
             SETUP.set_policy("darwin", True)
         assert path.read_bytes() == b"not a plist"
+
+
+class TestHostInstall:
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
+    def test_refuses_a_host_folder_users_can_write(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(SETUP, "host_dir", lambda system: tmp_path / "host")
+        monkeypatch.setattr(SETUP, "manifest_path", lambda system: tmp_path / "nmh" / "com.unbound.host.json")
+        with pytest.raises(OSError):
+            SETUP.install_host("linux")
+        assert not (tmp_path / "host" / "unbound_host.py").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_a_link_planted_at_the_temp_name_is_never_written_through(self, tmp_path):
+        victim = tmp_path / "victim"
+        victim.write_text("keep")
+        target = tmp_path / "unbound_host.py"
+        (tmp_path / f"unbound_host.py.{os.getpid()}.tmp").symlink_to(victim)
+        assert SETUP._write_file(target, b"host", 0o755) is True
+        assert victim.read_text() == "keep" and target.read_bytes() == b"host"
 
 
 class TestWriteConfig:
