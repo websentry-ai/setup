@@ -211,7 +211,7 @@ try:
     cfg = json.loads((Path.home() / ".unbound" / "config.json").read_text(encoding="utf-8"))
 except (OSError, ValueError):
     cfg = {}
-key = cfg.get("device_token") or cfg.get("api_key")
+key = cfg.get("device_token")
 if not isinstance(key, str) or not key:
     print("no key in ~/.unbound/config.json yet")
     sys.exit(0)

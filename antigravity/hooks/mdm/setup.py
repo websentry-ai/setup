@@ -443,7 +443,7 @@ def write_unbound_config_for_user(username: str, home_dir: Path, api_key: str, u
             except (json.JSONDecodeError, OSError):
                 config = {}
         config['device_token'] = api_key
-        config['api_key'] = api_key  # read by older CLIs and hooks
+        config.pop('api_key', None)
         if urls:
             config.update({k: v for k, v in urls.items() if v})
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
@@ -1227,10 +1227,10 @@ def _home_device_key(home: Path):
         config = json.loads(_read_user_file(home / ".unbound" / "config.json").decode("utf-8"))
     except (OSError, ValueError):
         return None
-    # The hooks' own order (cfg.get('api_key') or cfg.get('device_token')): their errors are this key's.
+    # The hooks read only device_token, so their errors are this key's.
     if not isinstance(config, dict):
         return None
-    key = config.get("api_key") or config.get("device_token")
+    key = config.get("device_token")
     secrets = tuple(v for v in (config.get("api_key"), config.get("device_token")) if isinstance(v, str) and v)
     return (key, secrets) if isinstance(key, str) and key else None
 
@@ -1408,7 +1408,7 @@ def _removal_home_config(home):
         return None
     if not isinstance(config, dict):
         return None
-    key = config.get("api_key") or config.get("device_token")
+    key = config.get("device_token")
     base_url = config.get("base_url")
     if not isinstance(key, str) or not key or "\n" in key or "\r" in key:
         return None

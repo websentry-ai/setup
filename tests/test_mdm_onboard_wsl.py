@@ -49,7 +49,7 @@ class TestRunner(unittest.TestCase):
         self._clear_copy("cursor-setup.py")
         self._clear_copy("codex-hooks-setup.py")
         (self.stage / "codex-hooks-setup.py").write_text(RECORDER)
-        calls, _ = self._run({"api_key": "K"})
+        calls, _ = self._run({"device_token": "K"})
         self.assertEqual(calls, [["cursor_setup", ["--clear"]], ["codex_hooks_setup", ["--api-key", "K"]]])
 
     def test_clearing_needs_no_key(self):
@@ -82,7 +82,7 @@ class TestRunner(unittest.TestCase):
         self._clear_copy("cursor-setup.py")
         self._run(None)
         (self.stage / "cursor-setup.py").write_text(RECORDER)
-        self._run({"api_key": "K"})
+        self._run({"device_token": "K"})
         (self.stage / "cursor-setup.py").unlink()
         calls, _ = self._run(None)
         self.assertEqual([c[1] for c in calls], [["--clear"], ["--api-key", "K"], ["--clear"]])
@@ -96,7 +96,7 @@ class TestRunner(unittest.TestCase):
     def test_one_broken_installer_does_not_stop_the_rest(self):
         (self.stage / "a-setup.py").write_text("raise RuntimeError('boom')\n")
         (self.stage / "b-setup.py").write_text(RECORDER)
-        calls, log = self._run({"api_key": "K"})
+        calls, log = self._run({"device_token": "K"})
         self.assertEqual(calls, [["b_setup", ["--api-key", "K"]]])
         self.assertIn("boom", log)
 

@@ -337,14 +337,14 @@ def test_a_home_with_no_key_yet_forwards_nothing(setup, gateway):
 
 
 def test_errors_go_out_with_the_key_the_hooks_read_first(setup, gateway):
-    """The hooks read cfg.get('api_key') or cfg.get('device_token')."""
+    """The hooks read only device_token; a leftover api_key is still redacted."""
     r = setup("copilot")
     (r.home / ".unbound").mkdir()
     (r.home / ".unbound" / "config.json").write_text(json.dumps({"device_token": "token-key-2", "api_key": "api-key-1"}))
     _log(r.home, "copilot", [f"{_pacific(0)}: request with api-key-1 failed"], key=None)
     r()
     [request] = _forwarded(gateway)
-    assert request["headers"]["Authorization"] == "Bearer api-key-1"
+    assert request["headers"]["Authorization"] == "Bearer token-key-2"
     assert _messages(gateway) == ["request with [REDACTED] failed"]
 
 
