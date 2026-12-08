@@ -65,6 +65,19 @@ class TestGenerationCarryingSeveralPrompts(unittest.TestCase):
         self.assertEqual(_user_messages(exchange), ["real"])
 
 
+class TestToolOnlyTurn(unittest.TestCase):
+    def test_shell_output_is_sent_when_the_turn_has_no_assistant_text(self):
+        exchange = unbound.build_llm_exchange([
+            _log("beforeSubmitPrompt", FIRST_PROMPT, prompt="print the env"),
+            _log("afterShellExecution", SECOND_PROMPT, command="env", output="TOKEN=abc"),
+            _log("stop", STOP),
+        ])
+        assistant = exchange["messages"][-1]
+        self.assertEqual(assistant["role"], "assistant")
+        self.assertEqual(assistant["content"], "")
+        self.assertEqual([t["output"] for t in assistant["tool_use"]], ["TOKEN=abc"])
+
+
 class TestPromptsFromCursorTranscript(unittest.TestCase):
     """A prompt typed while Cursor is working joins the running generation without firing
     beforeSubmitPrompt, so the hook events see only the first one. Cursor's own transcript

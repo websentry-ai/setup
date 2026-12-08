@@ -12173,6 +12173,10 @@ def build_exchange_from_transcript(transcript_path, fallback_session_id, session
             result = data.get('result') or {}
             if isinstance(result, dict):
                 call['result'] = result.get('content')
+            # A shell command that ran and failed carries its output in the error message.
+            if (call['result'] is None and call['name'] in SHELL_TOOLS and isinstance(data.get('error'), dict)
+                    and call['error_code'] not in ('denied', 'rejected')):
+                call['result'] = data['error'].get('message')
 
     tool_use = []
     # Per-call project attribution state: the shell starts at the session
