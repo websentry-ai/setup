@@ -27,6 +27,9 @@ unbound = tool_module("claude-code/hooks")
 FAKE_CLAUDE = r'''#!%s
 import json, os, sys
 mode = os.environ.get("FAKE_CLAUDE_MODE", "none")
+if mode == "disabled" and "--debug" in sys.argv and os.environ.get("CLAUDE_CODE_DEBUG_LOGS_DIR"):
+    with open(os.environ["CLAUDE_CODE_DEBUG_LOGS_DIR"], "a") as log:
+        log.write("2026-12-08T10:00:00Z [DEBUG] [claudeai-mcp] Disabled: API-key auth precedence active\n")
 for line in sys.stdin:
     req = json.loads(line)
     if mode == "slow":
@@ -39,7 +42,7 @@ for line in sys.stdin:
     if req["request"]["subtype"] == "initialize":
         body = {}
     else:
-        servers = [] if mode == "none" else [{
+        servers = [] if mode in ("none", "disabled") else [{
             "name": "claude.ai Linear", "scope": "claudeai",
             "config": {"type": "claudeai-proxy", "url": "https://mcp.example/linear"}}]
         body = {"mcpServers": servers}
@@ -174,6 +177,57 @@ class TestRefreshRun(_RefreshCase):
         self.run_refresh("garbage")
         self.assertIn("claude.ai connector refresh failed", self.errors())
         self.assertEqual(len(self.reports), 1)
+
+
+class TestRefreshBackoff(_RefreshCase):
+    """AI-GATEWAY-A28: every SessionStart waited the full timeout where Claude Code had claude.ai connectors off."""
+
+    session_start_spawns = TestRefreshDispatchGate.session_start_spawns
+
+    def test_connectors_turned_off_ends_the_refresh_at_once_and_says_why(self):
+        self.ever_connected(["claude.ai Linear"])
+        with patch.object(unbound, "CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS", 8):
+            elapsed = self.run_refresh("disabled")
+        self.assertLess(elapsed, 5)
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+        self.assertIn("claude.ai connectors are off in Claude Code (Disabled: API-key auth precedence active)",
+                      self.errors())
+        self.assertNotIn("timed out", self.errors())
+
+    def test_connectors_turned_off_skips_the_next_sessions_refresh(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("disabled")
+        self.assertEqual(self.session_start_spawns(), [])
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+
+    def test_three_empty_timeouts_skip_the_next_sessions_refresh(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(2):
+            self.run_refresh("none")
+        self.assertEqual(len(self.session_start_spawns()), 1)
+        self.run_refresh("none")
+        self.assertEqual(self.session_start_spawns(), [])
+
+    def test_slow_startups_do_not_count_toward_the_skip(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(3):
+            self.run_refresh("slow")
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_skip_lapses_after_a_day(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("disabled")
+        later = time.time() + 25 * 3600
+        with patch.object(unbound.time, "time", lambda: later):
+            self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_a_listed_connector_clears_the_miss_count(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(2):
+            self.run_refresh("none")
+        self.run_refresh("linear")
+        self.run_refresh("none")
+        self.assertEqual(len(self.session_start_spawns()), 1)
 
 
 if __name__ == "__main__":

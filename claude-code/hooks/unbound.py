@@ -56,6 +56,13 @@ CLAUDE_AI_CONNECTORS_CACHE_DIR = _CONFIG_DIR / 'hooks' / 'claude-ai-connectors'
 CLAUDE_AI_CONNECTORS_REFRESH_ENV = 'UNBOUND_CLAUDE_AI_CONNECTORS_REFRESH'
 CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS = 20
 CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
+# Where the refresh can't list connectors, SessionStart skips it for this long.
+CLAUDE_AI_CONNECTORS_SKIP_SECONDS = 24 * 3600
+# Refreshes that started but listed nothing before the skip starts.
+CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES = 3
+# Claude Code's own debug-log line for why it loads no claude.ai connectors.
+_CLAUDE_AI_CONNECTORS_OFF_RE = re.compile(
+    r'\[claudeai-mcp\] (Disabled[^\n]*|No access token|Missing user:mcp_servers scope)')
 # unbound-<slug> is the skill name, so the slug carries the spec's name rules.
 _SLUG_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
@@ -1734,6 +1741,45 @@ def _store_claude_ai_connectors(session_id: str, cache_path: Path, connector_url
             old.unlink(missing_ok=True)
 
 
+def _claude_ai_connectors_backoff_path() -> Path:
+    return CLAUDE_AI_CONNECTORS_CACHE_DIR / '.refresh-backoff'
+
+
+def _read_claude_ai_connectors_backoff() -> Dict:
+    try:
+        state = json.loads(_claude_ai_connectors_backoff_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _write_claude_ai_connectors_backoff(state: Optional[Dict]) -> None:
+    """Saves the skip state; None clears it. A failed write only costs another refresh."""
+    path = _claude_ai_connectors_backoff_path()
+    try:
+        if state is None:
+            path.unlink(missing_ok=True)
+            return
+        CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding='utf-8')
+    except OSError as exc:
+        log_error(f"claude.ai connector refresh backoff write failed: {exc}", 'mcp_connector')
+
+
+def _claude_ai_connectors_refresh_skipped() -> bool:
+    until = _read_claude_ai_connectors_backoff().get('skip_until')
+    return isinstance(until, (int, float)) and time.time() < until
+
+
+def _claude_ai_connectors_off_reason(debug_log: Path) -> Optional[str]:
+    """Claude Code's reason for loading no claude.ai connectors, from the refresh's debug log."""
+    try:
+        match = _CLAUDE_AI_CONNECTORS_OFF_RE.search(debug_log.read_text(encoding='utf-8', errors='replace'))
+    except OSError:
+        return None
+    return match.group(1).strip()[:120] if match else None
+
+
 def _refresh_claude_ai_connectors(session_id: str) -> None:
     claude = shutil.which('claude') or shutil.which(str(Path.home() / '.local' / 'bin' / 'claude'))
     cache_path = _claude_ai_connectors_cache_path(session_id)
@@ -1741,7 +1787,10 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
         return
     # A throwaway cwd keeps this run's MCP logs (cached per cwd) and npm logs out of the user's own.
     work = os.path.realpath(tempfile.mkdtemp(prefix='unbound-claude-ai-'))
-    env = {**os.environ, CLAUDE_AI_CONNECTORS_REFRESH_ENV: '1', 'npm_config_logs_dir': work}
+    # --debug writes Claude Code's own reason for loading no connectors here, in the throwaway cwd.
+    debug_log = Path(work) / 'debug.log'
+    env = {**os.environ, CLAUDE_AI_CONNECTORS_REFRESH_ENV: '1', 'npm_config_logs_dir': work,
+           'CLAUDE_CODE_DEBUG_LOGS_DIR': str(debug_log)}
     if _env_config_dir:
         # Resolved here: the refresh runs elsewhere, where a relative CLAUDE_CONFIG_DIR points to another dir.
         env['CLAUDE_CONFIG_DIR'] = str(_CONFIG_DIR)
@@ -1753,7 +1802,8 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
     try:
         proc = subprocess.Popen(
             [claude, '--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
-             '--verbose', '--no-session-persistence', '--settings', '{"disableAllHooks": true}'],
+             '--verbose', '--no-session-persistence', '--settings', '{"disableAllHooks": true}',
+             '--debug'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding='utf-8', cwd=work, env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
@@ -1787,6 +1837,11 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             }
             if connector_urls:
                 _store_claude_ai_connectors(session_id, cache_path, connector_urls)
+                _write_claude_ai_connectors_backoff(None)
+                break
+            off_reason = _claude_ai_connectors_off_reason(debug_log)
+            if off_reason:
+                _record_claude_ai_connectors_off(session_id, cache_path, off_reason)
                 break
             # The claude.ai list loads after startup and no event marks it.
             time.sleep(0.5)
@@ -1832,8 +1887,28 @@ def _record_claude_ai_connectors_timeout(session_id: str, cache_path: Path, star
     except Exception as exc:
         log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
     why = 'startup answered, no connector listed' if init_answered else 'claude did not answer startup'
+    if init_answered:
+        # A slow startup can be a busy machine; a list that never fills recurs every session.
+        misses = _read_claude_ai_connectors_backoff().get('empty_refreshes')
+        misses = (misses if isinstance(misses, int) else 0) + 1
+        state = {'empty_refreshes': misses}
+        if misses >= CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES:
+            state['skip_until'] = time.time() + CLAUDE_AI_CONNECTORS_SKIP_SECONDS
+        _write_claude_ai_connectors_backoff(state)
     log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why}",
               'mcp_connector')
+
+
+def _record_claude_ai_connectors_off(session_id: str, cache_path: Path, reason: str) -> None:
+    """Stores an empty map, skips the refresh for a day, and logs Claude Code's reason once."""
+    try:
+        _store_claude_ai_connectors(session_id, cache_path, {})
+    except Exception as exc:
+        log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
+    _write_claude_ai_connectors_backoff({'skip_until': time.time() + CLAUDE_AI_CONNECTORS_SKIP_SECONDS,
+                                         'reason': reason})
+    log_error(f"claude.ai connectors are off in Claude Code ({reason}): refresh skipped for "
+              f"{CLAUDE_AI_CONNECTORS_SKIP_SECONDS // 3600}h", 'mcp_connector')
 
 
 def _claude_ai_connector_ever_connected() -> bool:
@@ -1853,7 +1928,7 @@ def _dispatch_claude_ai_connectors_refresh(session_id: str) -> None:
         cache_path = _claude_ai_connectors_cache_path(session_id)
         if cache_path:
             cache_path.unlink(missing_ok=True)
-        if not _claude_ai_connector_ever_connected():
+        if not _claude_ai_connector_ever_connected() or _claude_ai_connectors_refresh_skipped():
             if cache_path:
                 _store_claude_ai_connectors(session_id, cache_path, {})
             return
