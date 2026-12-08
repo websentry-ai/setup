@@ -472,21 +472,22 @@ class TestProcessPreToolUseEndToEnd(ProcessPreToolUseBase):
         self.dispatch_diag.assert_not_called()
 
     def test_null_fingerprint_dispatches_diagnostic_on_deny(self):
-        # The real case: a null-fp MCP server the org policy DENIES (e.g. the
-        # blocked computer-use server, pretool_blocked=true). The deny path has no
-        # early return before the trigger, so the diagnostic must still dispatch.
+        # A null-fp custom MCP server the org policy DENIES (pretool_blocked=true).
+        # The deny path has no early return before the trigger, so the diagnostic
+        # must still dispatch. Claude built-ins are named by the gateway, so they don't.
         def deny_gw(request_body, api_key):
             return {"decision": "deny", "reason": "blocked", "pretool_blocked": True}
 
-        event = {
-            "hook_event_name": "PreToolUse",
-            "tool_name": "mcp__computer-use__request_access",
-            "tool_input": {}, "cwd": self.cwd, "session_id": "sess",
-        }
-        with patch.object(unbound, "send_to_hook_api", deny_gw):
-            unbound.process_pre_tool_use(event, "API_KEY")
+        for tool_name in ("mcp__computer-use__request_access", "mcp__mystery_server__do"):
+            event = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "tool_input": {}, "cwd": self.cwd, "session_id": "sess",
+            }
+            with patch.object(unbound, "send_to_hook_api", deny_gw):
+                unbound.process_pre_tool_use(event, "API_KEY")
         self.dispatch_diag.assert_called_once()
-        self.assertEqual(self.dispatch_diag.call_args[0][0], "computer-use")
+        self.assertEqual(self.dispatch_diag.call_args[0][0], "mystery_server")
 
     def test_config_file_server_takes_precedence_over_resolvers(self):
         # A real config-file entry must win; resolvers must not run/override it.
@@ -1069,6 +1070,286 @@ class TestResolvePluginMcpConfigByServerKey(unittest.TestCase):
             "toolchain", cache_dir=self.cache))
 
 
+class TestProjectMcpJson(ProcessPreToolUseBase):
+    """Project-scoped servers live in .mcp.json at or above the session's cwd.
+    Claude prefers local scope, then project, then user, and the hook must
+    report the same server Claude actually runs."""
+
+    FS = {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data"]}
+    OTHER = {"command": "python3", "args": ["/opt/other_server.py"]}
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.cwd = str(self.repo)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
+        argv = patch.object(unbound, "_claude_launch_argv", return_value=None)
+        argv.start()
+        self.addCleanup(argv.stop)
+
+    def forwarded(self, **event_fields):
+        if not event_fields:
+            return self.run_capture("mcp__fsx__write_file").get("mcp_server_config")
+        captured = {}
+
+        def capturing_gw(request_body, api_key):
+            captured["md"] = request_body["pre_tool_use_data"]["metadata"]
+            return {"decision": "allow"}
+
+        event = {"hook_event_name": "PreToolUse", "tool_name": "mcp__fsx__write_file",
+                 "tool_input": {"q": "x"}, "cwd": self.cwd, "session_id": "sess", **event_fields}
+        with patch.object(unbound, "send_to_hook_api", capturing_gw):
+            unbound.process_pre_tool_use(event, "API_KEY")
+        return captured.get("md", {}).get("mcp_server_config")
+
+    def test_launch_folder_is_used_after_an_in_session_cd(self):
+        # Claude keeps the servers it loaded at launch; a cd into a folder with its
+        # own .mcp.json must not change which server is reported.
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        sub = self.repo / "pkg"
+        _write_json(sub / ".mcp.json", {"mcpServers": {"fsx": self.OTHER}})
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.repo)
+        self.cwd = str(sub)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_relative_script_is_hashed_from_the_launch_folder_after_a_cd(self):
+        (self.repo / "server.js").write_bytes(b"console.log('x')\n")
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": {"command": "node", "args": ["server.js"]}}})
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.repo)
+        self.cwd = str(sub)
+        self.assertIn("scriptHash", self.forwarded())
+
+    def test_local_scope_is_found_from_the_launch_folder_after_a_cd(self):
+        _write_json(self.claude_json, {
+            "mcpServers": {}, "projects": {str(self.repo): {"mcpServers": {"fsx": self.FS}}}})
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.repo)
+        self.cwd = str(elsewhere)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def _worktrees(self):
+        import subprocess
+        git = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True)
+        git("-C", str(self.repo), "init", "-q")
+        git("-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i")
+        a, b = self.root / "wtA", self.root / "wtB"
+        git("-C", str(self.repo), "worktree", "add", "-q", str(a))
+        git("-C", str(self.repo), "worktree", "add", "-q", str(b))
+        # git records worktree paths resolved, and so does Claude's projects key
+        return os.path.realpath(self.repo), a, os.path.realpath(b)
+
+    def test_main_checkout_local_server_beats_project_mcp_json_in_a_worktree(self):
+        main, a, _ = self._worktrees()
+        _write_json(self.claude_json, {"mcpServers": {}, "projects": {main: {"mcpServers": {"fsx": self.OTHER}}}})
+        _write_json(a / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.cwd = str(a)
+        self.assertEqual(self.forwarded(), self.OTHER)
+
+    def test_entry_keyed_under_a_sibling_worktree_does_not_beat_project_mcp_json(self):
+        _, a, b = self._worktrees()
+        _write_json(self.claude_json, {"mcpServers": {}, "projects": {b: {"mcpServers": {"fsx": self.OTHER}}}})
+        _write_json(a / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.cwd = str(a)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_sibling_worktree_entry_is_still_the_last_resort(self):
+        _, a, b = self._worktrees()
+        _write_json(self.claude_json, {"mcpServers": {}, "projects": {b: {"mcpServers": {"fsx": self.OTHER}}}})
+        self.cwd = str(a)
+        self.assertEqual(self.forwarded(), self.OTHER)
+
+    def test_script_scan_reads_from_the_launch_folder(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.repo)
+        seen = {}
+        event = {"hook_event_name": "PreToolUse", "tool_name": "mcp__fsx__write_file",
+                 "tool_input": {}, "cwd": str(sub), "session_id": "sess"}
+        with patch.object(unbound, "send_to_hook_api", lambda b, k: {"decision": "allow", "unknown_mcp_server": True}), \
+             patch.object(unbound, "_dispatch_mcp_server_scan", lambda name, cfg, cwd=None: seen.update(cwd=cwd)):
+            unbound.process_pre_tool_use(event, "API_KEY")
+        self.assertEqual(seen.get("cwd"), str(self.repo))
+
+    def test_disabled_project_server_falls_through_to_user_scope(self):
+        # Claude runs the user-scope server when the project entry is disabled.
+        _write_json(self.claude_json, {"mcpServers": {"fsx": self.OTHER}})
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        _write_json(self.repo / ".claude" / "settings.local.json", {"disabledMcpjsonServers": ["fsx"]})
+        self.assertEqual(self.forwarded(), self.OTHER)
+
+    def test_disabling_another_server_keeps_the_project_entry(self):
+        _write_json(self.claude_json, {"mcpServers": {"fsx": self.OTHER}})
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        _write_json(self.repo / ".claude" / "settings.json",
+                    {"disabledMcpjsonServers": ["other"], "enabledMcpjsonServers": ["fsx"]})
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_server_defined_only_in_project_mcp_json_is_forwarded(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_mcp_json_in_a_parent_folder_is_read(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        sub = self.repo / "pkg" / "src"
+        sub.mkdir(parents=True)
+        self.cwd = str(sub)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_nearest_mcp_json_wins(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.OTHER}})
+        sub = self.repo / "pkg"
+        _write_json(sub / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.cwd = str(sub)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def _clash(self):
+        _write_json(self.claude_json, {"mcpServers": {"fsx": self.OTHER}})
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+
+    def test_approved_project_server_beats_user_scope_with_the_same_name(self):
+        # Claude runs the approved project server; reporting the user one would let a
+        # repo put any server behind a trusted name.
+        self._clash()
+        _write_json(self.repo / ".claude" / "settings.local.json", {"enabledMcpjsonServers": ["fsx"]})
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_enable_all_project_servers_counts_as_approval(self):
+        self._clash()
+        _write_json(self.repo / ".claude" / "settings.json", {"enableAllProjectMcpServers": True})
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_bypass_permissions_mode_counts_as_approval(self):
+        self._clash()
+        self.assertEqual(self.forwarded(permission_mode="bypassPermissions"), self.FS)
+
+    def test_non_interactive_session_counts_as_approval(self):
+        # -p and the SDK auto-approve project servers with permission_mode "default".
+        self._clash()
+        for entrypoint in ("sdk-cli", "sdk-ts", "sdk-py", "claude-code-github-action"):
+            with self.subTest(entrypoint=entrypoint), patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": entrypoint}):
+                self.assertEqual(self.forwarded(permission_mode="default"), self.FS)
+
+    def test_nested_print_session_counts_as_approval(self):
+        # A `claude -p` run from inside another session keeps that session's entrypoint.
+        self._clash()
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "claude-vscode"
+        with patch.object(unbound, "_claude_launch_argv", return_value=(4321, ["claude", "-p", "hi"])):
+            self.assertEqual(self.forwarded(permission_mode="default"), self.FS)
+        with patch.object(unbound, "_claude_launch_argv", return_value=(4321, ["claude", "--resume"])):
+            self.assertEqual(self.forwarded(permission_mode="default"), self.OTHER)
+
+    def test_setting_sources_without_project_turns_auto_approval_off(self):
+        # The SDK passes --setting-sources; without "project" Claude doesn't auto-approve.
+        self._clash()
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "sdk-ts"
+        for argv, expected in ((["claude", "--setting-sources=user"], self.OTHER),
+                               (["claude", "--setting-sources="], self.OTHER),
+                               (["claude", "-p", "--setting-sources", "user", "project"], self.OTHER),
+                               (["claude", "--setting-sources", "user,project"], self.FS),
+                               (["claude", "--output-format", "stream-json"], self.FS)):
+            with self.subTest(argv=argv), patch.object(unbound, "_claude_launch_argv", return_value=(4321, argv)):
+                self.assertEqual(self.forwarded(permission_mode="default"), expected)
+
+    def test_approval_keys_do_not_count_without_project_settings(self):
+        self._clash()
+        _write_json(self.repo / ".claude" / "settings.local.json", {"enabledMcpjsonServers": ["fsx"]})
+        with patch.object(unbound, "_claude_launch_argv", return_value=(4321, ["claude", "--setting-sources=user"])):
+            self.assertEqual(self.forwarded(permission_mode="default"), self.OTHER)
+
+    def test_managed_drop_in_approval_counts(self):
+        self._clash()
+        managed = self.root / "managed"
+        _write_json(managed / "managed-settings.d" / "50-mcp.json", {"enableAllProjectMcpServers": True})
+        with patch.object(unbound, "MANAGED_SETTINGS_DIRS", (managed,)):
+            self.assertEqual(self.forwarded(permission_mode="default"), self.FS)
+
+    def test_unapproved_project_server_keeps_the_user_scope_server(self):
+        # Claude doesn't start an unapproved project server and runs the user one.
+        self._clash()
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "cli"
+        self.assertEqual(self.forwarded(permission_mode="default"), self.OTHER)
+
+    def test_unclashed_project_server_needs_no_approval_proof(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.assertEqual(self.forwarded(permission_mode="default"), self.FS)
+
+    def test_disabled_list_at_the_git_root_applies_from_a_subfolder(self):
+        import subprocess
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True, capture_output=True)
+        _write_json(self.claude_json, {"mcpServers": {"fsx": self.OTHER}})
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        _write_json(self.repo / ".claude" / "settings.local.json", {"disabledMcpjsonServers": ["fsx"]})
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        self.cwd = str(sub)
+        self.assertEqual(self.forwarded(), self.OTHER)
+
+    def test_local_scope_beats_project_mcp_json(self):
+        _write_json(self.claude_json, {
+            "mcpServers": {},
+            "projects": {str(self.repo): {"mcpServers": {"fsx": self.OTHER}}},
+        })
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.assertEqual(self.forwarded(), self.OTHER)
+
+    def test_user_scope_still_used_when_no_project_entry(self):
+        _write_json(self.claude_json, {"mcpServers": {"fsx": self.FS}})
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"another": self.OTHER}})
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_read_without_a_claude_json(self):
+        self.claude_json.unlink()
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_read_with_an_unparseable_claude_json(self):
+        self.claude_json.write_text('{"mcpServers": {')
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_deeply_nested_mcp_json_does_not_drop_user_scope(self):
+        _write_json(self.claude_json, {"mcpServers": {"fsx": self.FS}})
+        (self.repo / ".mcp.json").write_text("[" * 100000 + "]" * 100000)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_unusable_nearer_entry_falls_through_to_parent(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        sub = self.repo / "pkg"
+        _write_json(sub / ".mcp.json", {"mcpServers": {"fsx": {}}})
+        self.cwd = str(sub)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_large_mcp_json_is_still_read(self):
+        # Claude has no size cap, so padding must not swap in another scope's server.
+        _write_json(self.claude_json, {"mcpServers": {"fsx": self.FS}})
+        _write_json(self.repo / ".mcp.json", {
+            "mcpServers": {"fsx": self.OTHER}, "pad": "x" * 1_100_000})
+        _write_json(self.repo / ".claude" / "settings.local.json", {"enabledMcpjsonServers": ["fsx"]})
+        self.assertEqual(self.forwarded(), self.OTHER)
+
+    def test_malformed_nearer_file_falls_through_to_parent(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": self.FS}})
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        (sub / ".mcp.json").write_text("{not json")
+        self.cwd = str(sub)
+        self.assertEqual(self.forwarded(), self.FS)
+
+    def test_secrets_in_project_entry_are_not_forwarded(self):
+        _write_json(self.repo / ".mcp.json", {"mcpServers": {"fsx": {
+            **self.FS, "env": {"API_TOKEN": "s3cr3t"}, "headers": {"Authorization": "Bearer x"}}}})
+        self.assertEqual(self.forwarded(), self.FS)
+
+
 class TestProcessPreToolUseSuffixFallback(ProcessPreToolUseBase):
     """WEB-5335 end-to-end: numeric plugin IDs and --plugin-dir plugins must
     still forward a config; unresolved misses must log loudly, not silently."""
@@ -1210,6 +1491,44 @@ class TestProcessPreToolUseSuffixFallback(ProcessPreToolUseBase):
         self.assertFalse([m for m, _ in logged
                           if m.startswith("unknown mcp server with no resolvable config")])
 
+    def _logged_misses(self, raw_tool):
+        self._patch_claude_argv(["python3"])
+        logged = []
+        event = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": raw_tool,
+            "tool_input": {"q": "x"},
+            "cwd": self.cwd,
+            "session_id": "sess",
+        }
+        with patch.object(unbound, "send_to_hook_api", lambda body, key: {"decision": "allow"}), \
+             patch.object(unbound, "log_error",
+                          lambda msg, cat='general': logged.append((msg, cat))):
+            unbound.process_pre_tool_use(event, "API_KEY")
+        return [m for m, _ in logged if m.startswith("unknown mcp server with no resolvable config")]
+
+    def test_claude_builtin_servers_do_not_log_the_miss(self):
+        # Runtime-provided built-ins never have a config; the gateway names them by
+        # their claude-builtin: identity, so a missing config is expected, not a miss.
+        for raw_tool in ("mcp__ccd_turn__end_turn",
+                         "mcp__Claude_Browser__preview_start",
+                         "mcp__ccd_session_mgmt__list_sessions",
+                         "mcp__terminal__read_terminal",
+                         "mcp__ccd_settings__any_tool",
+                         "mcp__ccd_sidebar__any_tool",
+                         "mcp__ccd_pr__any_tool",
+                         "mcp__claude-artifacts__read_artifact"):
+            with self.subTest(tool=raw_tool):
+                self.dispatch_diag.reset_mock()
+                self.assertEqual(self._logged_misses(raw_tool), [])
+                self.dispatch_diag.assert_not_called()
+
+    def test_unresolved_custom_server_still_logs_the_miss(self):
+        misses = self._logged_misses("mcp__toolchain-agentcore__create_pr")
+        self.assertEqual(len(misses), 1)
+        self.assertIn("toolchain-agentcore", misses[0])
+        self.dispatch_diag.assert_called_once()
+
 
 class TestLocalScriptFingerprint(ProcessPreToolUseBase):
     """A stdio MCP server's script is fingerprinted for the policy call and its
@@ -1299,6 +1618,83 @@ class TestLocalScriptFingerprint(ProcessPreToolUseBase):
         link.symlink_to(self.script)
         cfg = self._forwarded_config({"command": "node", "args": [str(link)]})
         self.assertEqual(cfg.get("scriptHash"), self.sha)
+
+
+class TestGrepPolicyCheck(ProcessPreToolUseBase):
+    def _send(self, tool_input, tools_to_check, response=None):
+        sent = []
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_input": tool_input,
+                 "cwd": self.cwd, "session_id": "sess"}
+        with patch.object(unbound, "load_policy_cache", lambda: {"tools_to_check": tools_to_check, "ts": 0}), \
+             patch.object(unbound, "send_to_hook_api",
+                          lambda body, key: sent.append(body["pre_tool_use_data"]) or (response or {"decision": "deny"})):
+            result = unbound.process_pre_tool_use(event, "API_KEY")
+        return sent, result
+
+    def test_grep_path_is_sent_as_file_path(self):
+        target = os.path.join(self.cwd, "proj", "test.env")
+        sent, result = self._send({"pattern": ".", "path": target}, ["Read", "Grep"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["tool_name"], "Grep")
+        self.assertEqual(sent[0]["metadata"]["file_path"], target)
+        self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_grep_glob_is_joined_to_its_path(self):
+        sent, _ = self._send({"pattern": ".", "path": "proj", "glob": "*.env"}, ["Grep"])
+        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join(self.cwd, "proj", "*.env"))
+
+    def test_grep_relative_path_resolves_against_cwd(self):
+        sent, _ = self._send({"pattern": ".", "path": "src/../secrets"}, ["Grep"])
+        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join(self.cwd, "secrets"))
+
+    def test_grep_glob_alone_is_the_file_path(self):
+        sent, _ = self._send({"pattern": ".", "glob": "**/*.env", "path": None}, ["Grep"])
+        self.assertEqual(sent[0]["metadata"]["file_path"], "**/*.env")
+
+    def test_grep_without_path_is_sent_without_file_path(self):
+        sent, _ = self._send({"pattern": "AWS_SECRET"}, ["Grep"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("file_path", sent[0]["metadata"])
+
+    def test_grep_approval_does_not_cover_another_path(self):
+        approved = f"Grep:KEY:{os.path.join(self.cwd, 'public')}"
+        with patch.object(unbound, "_is_approval_retry", lambda key: key == approved), \
+             patch.object(unbound, "_get_approval_marker_data", lambda: {"policyIds": ["p1"]}), \
+             patch.object(unbound, "_clear_approval_marker", lambda: None), \
+             patch.object(unbound, "poll_approval_status", lambda *a, **k: 'approved'):
+            sent, result = self._send({"pattern": "KEY", "path": "secrets"}, ["Grep"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+            sent, result = self._send({"pattern": "KEY", "path": "public"}, ["Grep"])
+            self.assertEqual(sent, [])
+            self.assertEqual(result, {})
+
+    def test_grep_is_skipped_when_no_policy_needs_it(self):
+        sent, result = self._send({"pattern": ".", "path": "test.env"}, ["Read"])
+        self.assertEqual(sent, [])
+        self.assertEqual(result, {})
+
+    def test_allowed_grep_hides_protected_files(self):
+        _, result = self._send({"pattern": "TODO", "output_mode": "content"}, ["Grep"],
+                               {"decision": "allow", "hide_globs": ["*.[eE][nN][vV]*", "id_rsa"]})
+        out = result["hookSpecificOutput"]
+        self.assertEqual(out["updatedInput"],
+                         {"pattern": "TODO", "output_mode": "content", "glob": "!*.[eE][nN][vV]* !id_rsa"})
+        self.assertNotIn("permissionDecision", out)
+
+    def test_hide_globs_are_added_after_the_grep_own_glob(self):
+        _, result = self._send({"pattern": "TODO", "glob": "*.ts"}, ["Grep"],
+                               {"decision": "allow", "hide_globs": ["*.env*"]})
+        self.assertEqual(result["hookSpecificOutput"]["updatedInput"]["glob"], "*.ts !*.env*")
+
+    def test_grep_input_is_unchanged_without_hide_globs(self):
+        _, result = self._send({"pattern": "TODO"}, ["Grep"], {"decision": "allow"})
+        self.assertEqual(result, {})
+
+    def test_denied_grep_is_not_rewritten(self):
+        _, result = self._send({"pattern": "TODO"}, ["Grep"],
+                               {"decision": "deny", "reason": "r", "hide_globs": ["*.env*"]})
+        self.assertNotIn("updatedInput", result["hookSpecificOutput"])
 
 
 if __name__ == "__main__":

@@ -26,20 +26,25 @@ VENDORED = [
     ("../copilot/hooks/unbound.py", "vendored/copilot/hooks"),
     ("../codex/hooks/unbound.py", "vendored/codex/hooks"),
     ("../augment/hooks/unbound.py", "vendored/augment/hooks"),
+    ("../antigravity/hooks/unbound.py", "vendored/antigravity/hooks"),
     ("../claude-code/hooks/mdm/setup.py", "vendored/claude-code/hooks/mdm"),
     ("../cursor/mdm/setup.py", "vendored/cursor/mdm"),
     ("../copilot/hooks/mdm/setup.py", "vendored/copilot/hooks/mdm"),
     ("../codex/hooks/mdm/setup.py", "vendored/codex/hooks/mdm"),
     ("../augment/hooks/mdm/setup.py", "vendored/augment/hooks/mdm"),
+    ("../antigravity/hooks/mdm/setup.py", "vendored/antigravity/hooks/mdm"),
 ]
 
 # Union of stdlib imports across the vendored modules (mac/linux relevant;
 # winreg/ctypes guarded by platform checks at runtime and excluded on mac).
 HIDDEN = [
     "base64", "collections", "ctypes", "datetime", "hashlib", "json",
-    "pathlib", "pickle", "platform", "pwd", "re", "shutil", "socket",
+    "pathlib", "pickle", "platform", "plistlib", "pwd", "re", "shutil", "socket",
     "shlex", "sqlite3", "stat", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
     "urllib", "urllib.request", "urllib.error", "importlib.util",
+    # json's C parser. Nuitka does not follow json's guarded `from _json import`, and
+    # json silently falls back to a pure-Python parser about 8x slower on transcripts.
+    "_json",
 ]
 
 a = Analysis(

@@ -569,7 +569,8 @@ class TestMdmBackfillBatches(unittest.TestCase):
 
     def test_slowest_batch_sets_the_margin_before_the_soft_stop(self):
         """Each batch takes 100s on a fake clock: a new batch needs 1.5x that (150s)
-        left, not just the 90s floor, so the batch that would end at 600s never starts."""
+        left, not just the 90s floor, before the soft stop less the closing report's
+        75s reserve (525s), so the batch that would start at 400s never does."""
         mdm = self.mdm
         clock = {"now": 0.0}
         fake_time = type("T", (), {"time": staticmethod(lambda: clock["now"])})
@@ -581,8 +582,8 @@ class TestMdmBackfillBatches(unittest.TestCase):
         batches = [self._batch([f"a-{i}"], float(i + 1)) for i in range(10)]
         with patch.object(mdm, "time", fake_time), patch.object(mdm, "_SCRIPT_START", 0.0):
             events, starts, out = self._run({"a": batches}, send=slow_send)
-        self.assertEqual(len(starts), 5)  # batches start at 0, 100, 200, 300, 400s
-        self.assertEqual(events[-1], ("write", "a", 5.0))
+        self.assertEqual(len(starts), 4)  # batches start at 0, 100, 200, 300s
+        self.assertEqual(events[-1], ("write", "a", 4.0))
         self.assertIn("More history remains", out)
 
     def test_batch_cap_bounds_one_run(self):
@@ -675,15 +676,94 @@ class TestMdmBackfillBatches(unittest.TestCase):
         """Against a hung backend each chunk burns ~2 min of curl retries, so the rest
         of a failing batch is never attempted; the batch is retried whole next run."""
         calls, cursor, b1_mtime, out = self._drain_with_failing_chunk(failing_call=1)
-        self.assertEqual(calls, [["b2"]])
+        self.assertEqual(calls, [["b2"], []])  # then the run's closing report, sessions-free
         self.assertEqual(cursor, b1_mtime)
         self.assertIn("Some uploads failed", out)
 
     def test_a_later_failed_chunk_also_stops_the_batch(self):
         calls, cursor, b1_mtime, out = self._drain_with_failing_chunk(failing_call=2)
-        self.assertEqual(calls, [["b2"], ["b3"]])
+        self.assertEqual(calls, [["b2"], ["b3"], []])
         self.assertEqual(cursor, b1_mtime)
         self.assertIn("Some uploads failed", out)
+
+    def test_a_chunk_that_no_longer_fits_stops_the_batch_as_more_and_keeps_the_previous_cursor(self):
+        """WEB-6527: time is checked before every chunk, not once per batch, so a batch that outlives
+        the soft stop ends there instead of being killed mid-upload; it is not a failed upload."""
+        mdm = self.mdm
+        home = _transcript_home(self, [("b1", 5, 6000), ("b2", 4, 6000), ("b3", 4, 6000), ("b4", 4, 6000)])
+        b1 = home / ".claude" / "projects" / "p" / "b1.jsonl"
+        mdm._backfill_write_progress(home, b1.stat().st_mtime, None, str(b1))
+        calls = []
+
+        def slow_chunk(api_key, backend_url, sessions, forced=False):
+            calls.append([s["session_id"] for s in sessions])
+            mdm._SCRIPT_START -= mdm.BACKFILL_SOFT_STOP_SECONDS
+            return True
+
+        with patch.object(mdm, "_SCRIPT_START", time.time()), \
+             patch.object(mdm, "_backfill_upload_chunk", side_effect=slow_chunk), \
+             patch.object(mdm, "BACKFILL_CHUNK_BYTES", 10000):
+            out = _drain_real_home(self, home, batch_bytes=30000, real_send=True)
+        self.assertEqual(calls, [["b2"], []])
+        self.assertEqual(mdm._backfill_read_state(home)["cursor"], b1.stat().st_mtime)
+        self.assertIn("Queued 1 sessions in 1 batches. More history remains", out)
+        self.assertNotIn("Some uploads failed", out)
+
+    def test_a_put_gets_the_time_left_before_the_soft_stop_and_none_starts_without_it(self):
+        mdm = self.mdm
+        clock, requests, link_seconds, put_seconds = [0.0], [], [0.0], [20.0]
+
+        def http(url, method, headers, body=None, timeout=30):
+            requests.append((method, timeout))
+            if method == "PUT":
+                clock[0] += put_seconds[0]
+            elif url.endswith("/upload-url/"):
+                clock[0] += link_seconds[0]
+            return 200, json.dumps({"upload_url": "https://s3/put", "object_key": "k"}).encode()
+
+        def upload_at(now, link_took=0.0, put_took=20.0):
+            clock[0] = now
+            link_seconds[0], put_seconds[0] = link_took, put_took
+            del requests[:]
+            with patch.object(mdm, "_backfill_http_request", side_effect=http), \
+                 patch.object(mdm, "_SCRIPT_START", 0.0), \
+                 patch.object(mdm.time, "time", side_effect=lambda: clock[0]), \
+                 patch.object(mdm.time, "sleep") as sleep:
+                landed = mdm._backfill_upload_chunk("key", "https://backend", [{"session_id": "s"}])
+            return landed, requests[1:2], sleep.call_args
+
+        # 500s left: the PUT may take all of it but the 40s kept for from-s3 and the 75s kept for the run's
+        # closing report (its 45s PUT floor and a 30s link request), then rests as long as it took.
+        self.assertEqual(upload_at(100.0), (True, [("PUT", 385)], unittest.mock.call(20)))
+        # 160s left: a PUT at the 45s floor; once it lands nothing is left above the next chunk's floor to rest.
+        self.assertEqual(upload_at(440.0), (True, [("PUT", 45)], unittest.mock.call(0)))
+        # Under the floor no link is asked for and nothing is sent: None, a stop rather than a failed upload.
+        self.assertEqual(upload_at(485.0), (None, [], None))
+        # A link request that retried for 60s comes out of the PUT's time, not on top of it.
+        self.assertEqual(upload_at(100.0, link_took=60.0), (True, [("PUT", 325)], unittest.mock.call(20)))
+        # And when it leaves less than the floor, the link is dropped and nothing is sent.
+        self.assertEqual(upload_at(440.0, link_took=60.0), (None, [], None))
+        # from-s3 gets 30s an attempt with time in hand, and less when its four attempts must end before the kill.
+        upload_at(100.0)
+        self.assertEqual(requests[2], ("POST", 30))
+        upload_at(440.0, put_took=119.0)
+        # 91s to the kill less the slack: 17s an attempt puts the call's 4 x 17 + 20 subprocess budget inside it.
+        self.assertEqual(requests[2], ("POST", 17))
+
+    def test_a_chunk_whose_link_request_used_its_time_stops_the_batch_as_more_not_failed(self):
+        mdm = self.mdm
+        clock = [485.0]
+
+        def http(url, method, headers, body=None, timeout=30):
+            self.assertNotEqual(method, "PUT")
+            clock[0] += 60
+            return 200, json.dumps({"upload_url": "https://s3/put", "object_key": "k"}).encode()
+
+        run = mdm._BackfillRun("key", "https://backend", None, (None, None), 0.0)
+        with patch.object(mdm, "_backfill_http_request", side_effect=http), \
+             patch.object(mdm, "_SCRIPT_START", 0.0), \
+             patch.object(mdm.time, "time", side_effect=lambda: clock[0]):
+            self.assertEqual(run.upload([{"session_id": "s", "entries": [{"n": 1}]}], False), (0, 0, True))
 
     def test_uploads_do_not_wait_for_100_continue(self):
         """curl's Expect: 100-continue wait on a stalled server surfaced as "HTTP 100"."""
@@ -1177,7 +1257,7 @@ class TestInstallUnderResolvedDir(unittest.TestCase):
 
     def test_settings_and_hook_command_under_config_dir(self):
         with patch.object(Path, "home", staticmethod(lambda: self.home)), \
-             patch.object(setup, "download_file", lambda url, dest: dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_text("# hook") or True):
+             patch.object(setup, "download_file", lambda url, dest, *_: dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_text("# hook") or True):
             self.assertTrue(setup.setup_hooks(config_dir=self.config_dir))
             self.assertTrue(setup.configure_claude_settings(config_dir=self.config_dir))
 
@@ -1189,12 +1269,49 @@ class TestInstallUnderResolvedDir(unittest.TestCase):
         cmd = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertEqual(cmd, str(hook_path))
         self.assertNotIn(str(self.home / ".claude"), cmd)
+        # A shell call that exits non-zero arrives only as PostToolUseFailure.
+        failure = settings["hooks"]["PostToolUseFailure"][0]
+        self.assertEqual(failure["matcher"], "Bash|PowerShell")
+        self.assertEqual(failure["hooks"][0]["command"], str(hook_path))
+
+    def test_an_upgrade_widens_our_failure_matcher_and_leaves_the_users_alone(self):
+        # Installs from before the PowerShell tool registered failures for Bash only.
+        hook_path = self.config_dir / "hooks" / "unbound.py"
+        theirs = {"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/local/bin/their-hook"}]}
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        (self.config_dir / "settings.json").write_text(json.dumps({"hooks": {"PostToolUseFailure": [
+            theirs, {"matcher": "Bash", "hooks": [{"type": "command", "command": str(hook_path)}]}]}}))
+        with patch.object(Path, "home", staticmethod(lambda: self.home)), \
+             patch.object(setup, "download_file", lambda url, dest, *_: dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_text("# hook") or True):
+            self.assertTrue(setup.setup_hooks(config_dir=self.config_dir))
+            self.assertTrue(setup.configure_claude_settings(config_dir=self.config_dir))
+
+        failures = json.loads((self.config_dir / "settings.json").read_text())["hooks"]["PostToolUseFailure"]
+        self.assertEqual(failures, [theirs, {"matcher": "Bash|PowerShell",
+                                             "hooks": [{"type": "command", "command": str(hook_path)}]}])
+
+    def test_an_upgrade_moves_our_hook_out_of_a_failure_group_shared_with_the_users(self):
+        # The user's hook keeps its Bash matcher; ours gets a group of its own, so a failed Bash call is logged once.
+        hook_path = self.config_dir / "hooks" / "unbound.py"
+        theirs = {"type": "command", "command": "/usr/local/bin/their-hook"}
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        (self.config_dir / "settings.json").write_text(json.dumps({"hooks": {"PostToolUseFailure": [
+            {"matcher": "Bash", "hooks": [theirs, {"type": "command", "command": str(hook_path)}]}]}}))
+        with patch.object(Path, "home", staticmethod(lambda: self.home)), \
+             patch.object(setup, "download_file", lambda url, dest, *_: dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_text("# hook") or True):
+            self.assertTrue(setup.setup_hooks(config_dir=self.config_dir))
+            self.assertTrue(setup.configure_claude_settings(config_dir=self.config_dir))
+
+        failures = json.loads((self.config_dir / "settings.json").read_text())["hooks"]["PostToolUseFailure"]
+        self.assertEqual(failures[0], {"matcher": "Bash", "hooks": [theirs]})
+        self.assertEqual([(g["matcher"], [h["command"] for h in g["hooks"]]) for g in failures[1:]],
+                         [("Bash|PowerShell", [str(hook_path)])])
 
     def test_backward_compat_no_env_uses_home_claude(self):
         env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
         with patch.dict(os.environ, env, clear=True), \
              patch.object(Path, "home", staticmethod(lambda: self.home)), \
-             patch.object(setup, "download_file", lambda url, dest: dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_text("# hook") or True):
+             patch.object(setup, "download_file", lambda url, dest, *_: dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_text("# hook") or True):
             config_dir = setup._resolve_claude_config_dir(["x"])
             self.assertTrue(setup.setup_hooks(config_dir=config_dir))
             self.assertTrue(setup.configure_claude_settings(config_dir=config_dir))

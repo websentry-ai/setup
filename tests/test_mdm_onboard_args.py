@@ -37,7 +37,64 @@ def test_clear_still_works_with_a_stale_discovery_key():
         ["--clear", "--discovery-key", "STALE"])
     assert is_clear
     assert discovery_key == "STALE"
-    assert mdm_args == ["--clear"]
+    assert mdm_args == ["--clear", "--initiated-by", "mdm"]
+
+
+def test_every_tool_s_clear_is_marked_as_the_mdm_s(monkeypatch):
+    """Each installer reports an unattended root clear with this flag as an admin removal."""
+    calls = {}
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: calls.setdefault(name, args) or True)
+    monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--clear"])
+    assert onboard.main() == 0
+    assert len(calls) == len(onboard.TOOLS) + 1  # pi's clear always runs
+    assert all(args == ["--clear", "--initiated-by", "mdm"] for args in calls.values()), calls
+
+
+@pytest.mark.parametrize("argv, handed, key, backend", [
+    (["--clear", "--api-key", "MDM-KEY"], {}, "MDM-KEY", None),
+    (["--clear", "--api-key", "MDM-KEY", "--backend-url", "https://tenant.example"], {}, "MDM-KEY",
+     "https://tenant.example"),
+    # onboard.ps1 hands the key over in env and the backend on argv
+    (["--clear", "--backend-url", "https://tenant.example"], {"UNBOUND_MDM_KEY": "MDM-KEY"}, "MDM-KEY",
+     "https://tenant.example"),
+    (["--clear"], {}, None, None),
+])
+def test_each_clear_gets_the_admin_key_in_env_never_argv(monkeypatch, argv, handed, key, backend):
+    seen = {}
+    for name, value in handed.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, (
+        [a for a in args if a not in ("--backend-url", "https://tenant.example")],
+        (env or {}).get("UNBOUND_MDM_KEY"), (env or {}).get("UNBOUND_MDM_BACKEND_URL"),
+        os.environ.get("UNBOUND_MDM_KEY"))) or True)
+    monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py"] + argv)
+    assert onboard.main() == 0
+    assert len(seen) == len(onboard.TOOLS) + 1
+    # (argv, the key and backend in the child's env, the key left in onboard's own env for other children)
+    assert all(v == (["--clear", "--initiated-by", "mdm"], key, backend, None) for v in seen.values()), seen
+
+
+def test_setup_gets_no_admin_key_in_env(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, env) or True)
+    monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: None)
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "MDM-KEY"])
+    assert onboard.main() == 0
+    assert set(seen.values()) == {None}
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (["--clear", "--initiated-by", "mdm"], ["--clear", "--initiated-by", "mdm"]),  # onboard.ps1 passes it
+    (["--clear", "--initiated-by", "user"], ["--clear", "--initiated-by", "user"]),
+    (["--api-key", "K"], ["--api-key", "K"]),  # only a clear is a removal
+])
+def test_the_flag_is_added_once_and_only_to_a_clear(argv, expected):
+    assert onboard.parse_args(argv)[2] == expected
 
 
 def test_api_key_and_backend_url_still_pass_through():
@@ -59,7 +116,7 @@ def test_unresolvable_owner_skips_discovery_without_failing_the_enrollment(monke
     because the owner key could not be resolved. `unbound-hook setup` returns
     ("skipped", ...) here; this path has to agree."""
     monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
-    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: True)
     monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: None)
     monkeypatch.setattr(onboard, "run_discovery", lambda *a: pytest.fail("no key, no scan"))
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "K"])
@@ -72,7 +129,7 @@ def test_unresolvable_owner_skips_discovery_without_failing_the_enrollment(monke
 
 def test_a_scan_that_actually_fails_is_still_a_failure(monkeypatch, capsys):
     monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
-    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: True)
     monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: "owner-key")
     monkeypatch.setattr(onboard, "run_discovery", lambda *a: False)
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "K"])
@@ -97,6 +154,15 @@ def test_the_tool_table_declares_backfill_only_where_a_store_exists():
     # No historical transcript store to walk.
     assert supports["Cursor"] is False
     assert supports["Augment"] is False
+    assert supports["Antigravity"] is False
+
+
+def test_skip_cowork_passes_through_to_every_tool():
+    """Claude Code's installer reads it; the others skip a flag they do not know."""
+    _, _, mdm_args, _, _, _ = onboard.parse_args(["--api-key", "K", "--skip-cowork"])
+    assert "--skip-cowork" in mdm_args
+    assert onboard.tool_arguments(mdm_args, True, True, False) == mdm_args
+    assert onboard.tool_arguments(mdm_args, False, False, False) == mdm_args
 
 
 def test_skip_managed_settings_is_still_appended_only_where_declared():
@@ -109,7 +175,7 @@ def test_skip_managed_settings_is_still_appended_only_where_declared():
 
 def _step_timeouts(monkeypatch, argv):
     """Run onboard.main() with downloads and children faked; return each tool
-    step's subprocess timeout, keyed by the temp script's tool slug."""
+    step's subprocess timeout, keyed by the temp dir's tool slug."""
     timeouts = {}
 
     class _Done:
@@ -117,7 +183,7 @@ def _step_timeouts(monkeypatch, argv):
 
     def _fake_run(cmd, *args, timeout=None, **kwargs):
         if cmd and cmd[0] == onboard.sys.executable:
-            slug = os.path.basename(cmd[1])[len("unbound-mdm-"):].rsplit("-", 1)[0]
+            slug = os.path.basename(os.path.dirname(cmd[2]))[len("unbound-mdm-"):].rsplit("-", 1)[0]
             timeouts[slug] = timeout
         return _Done()
 
@@ -136,6 +202,7 @@ def test_backfill_steps_get_the_longer_timeout_only_with_backfill(monkeypatch):
     with_backfill = _step_timeouts(monkeypatch, ["--api-key", "K", "--backfill"])
     assert with_backfill == {
         "claude-code": 720, "cursor": 600, "codex": 720, "github-copilot": 720, "augment": 600,
+        "antigravity": 600,
     }
     without = _step_timeouts(monkeypatch, ["--api-key", "K"])
     assert set(without.values()) == {600}

@@ -33,6 +33,7 @@ PRETOOL_EVENT = {
     "codex": "PreToolUse",
     "copilot": "PreToolUse",
     "augment": "PreToolUse",
+    "antigravity": "PreToolUse",
     "cursor": "beforeShellExecution",
 }
 
@@ -41,6 +42,7 @@ KEY_ENV = {
     "codex": "UNBOUND_DEVICE_TOKEN",
     "copilot": "UNBOUND_DEVICE_TOKEN",
     "augment": "UNBOUND_DEVICE_TOKEN",
+    "antigravity": "UNBOUND_DEVICE_TOKEN",
     "cursor": "UNBOUND_DEVICE_TOKEN",
 }
 

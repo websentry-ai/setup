@@ -11,7 +11,7 @@ from tests.conftest import load_module
 
 onboard = load_module("mdm/onboard.py")
 
-FIVE_TOOLS = ["Claude Code", "Cursor", "Codex", "GitHub Copilot", "Augment"]
+TOOL_NAMES = ["Claude Code", "Cursor", "Codex", "GitHub Copilot", "Augment", "Antigravity"]
 
 
 def _touch(path):
@@ -342,7 +342,7 @@ def _run_main(monkeypatch, argv, detected, tool_result=lambda name: True):
     True/False, or a callable installed as onboard.pi_detected."""
     calls = []
 
-    def _run_tool(name, url, args):
+    def _run_tool(name, url, args, env=None):
         calls.append((name, url, list(args)))
         return tool_result(name)
 
@@ -360,7 +360,7 @@ def test_pi_step_runs_when_pi_is_detected(monkeypatch, capsys):
         monkeypatch, ["--api-key", "K", "--backfill", "--skip-managed-settings"], True)
 
     assert code == 0
-    assert [name for name, _url, _args in calls] == FIVE_TOOLS + ["Pi Coding Agent"]
+    assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent"]
     name, url, args = calls[-1]
     assert url.endswith("/pi/mdm/setup.py")
     # pi has no transcript store and no managed-settings file.
@@ -375,7 +375,7 @@ def test_pi_step_is_skipped_when_pi_is_not_detected(monkeypatch, capsys):
     code, calls = _run_main(monkeypatch, ["--api-key", "K"], False)
 
     assert code == 0
-    assert [name for name, _url, _args in calls] == FIVE_TOOLS
+    assert [name for name, _url, _args in calls] == TOOL_NAMES
     out = capsys.readouterr().out
     assert "not detected" in out
     assert "Pi Coding Agent (skipped)" in out
@@ -398,8 +398,8 @@ def test_clear_always_runs_the_pi_step_without_asking_detection(monkeypatch, cap
         monkeypatch, ["--clear"], lambda: pytest.fail("--clear must not consult detection"))
 
     assert code == 0
-    assert [name for name, _url, _args in calls] == FIVE_TOOLS + ["Pi Coding Agent"]
-    assert calls[-1][2] == ["--clear"]
+    assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent"]
+    assert calls[-1][2] == ["--clear", "--initiated-by", "mdm"]
     out = capsys.readouterr().out
     assert "Pi Coding Agent" in out
     assert "(skipped)" not in out
@@ -422,6 +422,6 @@ def test_a_skipped_pi_step_does_not_hide_another_tools_failure(monkeypatch, caps
 
 
 def test_pi_is_not_a_row_in_the_tool_table():
-    assert [name for name, *_ in onboard.TOOLS] == FIVE_TOOLS
+    assert [name for name, *_ in onboard.TOOLS] == TOOL_NAMES
     assert onboard.PI_TOOL[0] == "Pi Coding Agent"
     assert onboard.PI_TOOL[2:] == (False, False)

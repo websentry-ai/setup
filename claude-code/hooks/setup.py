@@ -18,6 +18,7 @@ import socketserver
 import socket
 import hashlib
 import bisect
+import importlib.util
 import json
 from datetime import datetime, timezone
 import shlex
@@ -29,7 +30,9 @@ DEFAULT_GATEWAY_URL = "https://api.getunbound.ai"
 
 BACKFILL_CHUNK_BYTES = 14 * 1024 * 1024
 BACKFILL_TOOL_TYPE = "claude-code"
-BACKFILL_MAX_FILE_BYTES = 50 * 1024 * 1024
+# A transcript over one chunk is read a slice at a time (_backfill_read_slice), so this only stops a runaway file.
+BACKFILL_MAX_FILE_BYTES = 1024 ** 3
+# Lines read from one subagent file, or scanned for a transcript's session id.
 BACKFILL_MAX_LINES_PER_FILE = 50000
 # Usage records of the subagents one session ran; the server reads at most this many.
 BACKFILL_MAX_SUBAGENT_REPLIES = 50000
@@ -38,6 +41,15 @@ BACKFILL_MAX_ENTRIES_PER_SLICE = 10000
 BACKFILL_MAX_SESSIONS_PER_RUN = 5000
 BACKFILL_MAX_AGE_DAYS = 30
 BACKFILL_STATE_FILE = '.unbound_last_backfill'
+# How a run that could not send its closing report ended, for the next run to send as previous_outcome.
+BACKFILL_OUTCOME_FILE = '.unbound_backfill_outcome'
+BACKFILL_OUTCOMES = ('completed', 'stopped_by_time_limit', 'stopped_by_cap', 'failed')
+# An S3 PUT is given up on only after this long below this speed, then re-sent on a fresh link.
+BACKFILL_PUT_STALL_SECONDS = 60
+BACKFILL_PUT_STALL_BYTES_PER_SECOND = 1024
+BACKFILL_PUT_ATTEMPTS = 3
+BACKFILL_PUT_MAX_SECONDS = 300  # one chunk's PUT attempts share this, so retries cannot stack past a watchdog
+BACKFILL_PUT_MIN_SECONDS = 45  # with less than this left of it, no further attempt starts
 
 DEBUG = False
 
@@ -453,21 +465,44 @@ def remove_gateway_artifacts(config_dir: Path = None) -> None:
             debug_print(f"Failed to remove {key_helper_path}: {e}")
 
 
-def download_file(url: str, dest_path: Path) -> bool:
+def download_file(url: str, dest_path: Path, gateway_url: Optional[str] = None) -> bool:
+    # Fetch beside dest_path and swap in whole: a hook firing mid-download, or a
+    # dropped connection, must never leave the live file partly written.
+    tmp_path = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.tmp")
     try:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        # Only temps a killed run left behind: a live download is never older than
+        # curl's 30s timeout, and must not lose its file to a concurrent run.
+        for stale in dest_path.parent.glob(f"{dest_path.name}.*.tmp"):
+            try:
+                if time.time() - stale.stat().st_mtime > 300:
+                    stale.unlink()
+            except FileNotFoundError:
+                pass
         debug_print(f"Downloading {url} to {dest_path}")
         result = subprocess.run(
-            ["curl", "-fsSL", "-o", str(dest_path), url],
+            ["curl", "-fsSL", "-o", str(tmp_path), url],
             capture_output=True,
             timeout=30
         )
-        if result.returncode == 0:
-            debug_print(f"File downloaded successfully: {dest_path}")
-        return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        if result.returncode != 0:
+            return False
+        if gateway_url:
+            rewrite_gateway_url_in_file(tmp_path, gateway_url)
+        if dest_path.exists():
+            shutil.copymode(dest_path, tmp_path)
+        os.replace(tmp_path, dest_path)
+        debug_print(f"File downloaded successfully: {dest_path}")
+        return True
+    except (subprocess.TimeoutExpired, OSError, ValueError) as e:
         print(f"❌ Failed to download {url}: {e}")
         return False
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
 
 
 def rewrite_gateway_url_in_file(path: Path, gateway_url: str) -> None:
@@ -475,13 +510,11 @@ def rewrite_gateway_url_in_file(path: Path, gateway_url: str) -> None:
     so tenant deployments don't depend on the env var being set at runtime."""
     if not gateway_url or gateway_url == DEFAULT_GATEWAY_URL:
         return
-    try:
-        text = path.read_text(encoding="utf-8")
-        new_text = text.replace(f'"{DEFAULT_GATEWAY_URL}"', f'"{gateway_url}"')
-        if new_text != text:
-            path.write_text(new_text, encoding="utf-8")
-    except Exception as e:
-        debug_print(f"Could not rewrite gateway URL in {path}: {e}")
+    # Raises on failure: download_file must never swap in a half-rewritten hook.
+    text = path.read_text(encoding="utf-8")
+    new_text = text.replace(f'"{DEFAULT_GATEWAY_URL}"', json.dumps(gateway_url))
+    if new_text != text:
+        path.write_text(new_text, encoding="utf-8")
 
 
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL, config_dir: Path = None):
@@ -490,10 +523,9 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL, config_dir: Path = None)
     script_path = hooks_dir / "unbound.py"
 
     # print("\n📥 Downloading unbound.py script...")
-    if not download_file(SCRIPT_URL, script_path):
+    if not download_file(SCRIPT_URL, script_path, gateway_url):
         return False
     # print("✅ unbound.py downloaded")
-    rewrite_gateway_url_in_file(script_path, gateway_url)
     
     try:
         current_mode = script_path.stat().st_mode
@@ -595,6 +627,20 @@ def configure_claude_settings(config_dir: Path = None) -> bool:
                     ]
                 }
             ],
+            # Claude reports a shell call that failed here instead, such as a command that exits non-zero.
+            "PostToolUseFailure": [
+                {
+                    "matcher": "Bash|PowerShell",
+                    "hooks": [
+                        _hook({
+                            "type": "command",
+                            "command": hook_command,
+                            "async": True,
+                            "timeout": 60
+                        })
+                    ]
+                }
+            ],
             "UserPromptSubmit": [
                 {
                     "hooks": [
@@ -658,13 +704,18 @@ def configure_claude_settings(config_dir: Path = None) -> bool:
                         # scalar would be iterated and raise, aborting the
                         # merge and leaving our hook unregistered.
                         existing_hooks = existing_item.get("hooks")
-                        for hook in existing_hooks if isinstance(existing_hooks, list) else []:
-                            if not isinstance(hook, dict):
-                                continue
-                            existing_cmd = hook.get("command", "")
-                            if _command_targets_hook(existing_cmd, script_path):
-                                our_hook_exists = True
-                                break
+                        hooks = [h for h in existing_hooks if isinstance(h, dict)] if isinstance(existing_hooks, list) else []
+                        ours = [_command_targets_hook(h.get("command", ""), script_path) for h in hooks]
+                        matcher = new_config[0].get("matcher")
+                        if any(ours) and (all(ours) or matcher is None or existing_item.get("matcher") == matcher):
+                            our_hook_exists = True
+                            # An install from before a matcher widened keeps the old one; ours takes the new one.
+                            if matcher is not None:
+                                existing_item["matcher"] = matcher
+                        elif any(ours):
+                            # A group shared with the user's hooks keeps their matcher; ours moves to its own group.
+                            existing_item["hooks"] = [h for h in existing_hooks if not (
+                                isinstance(h, dict) and _command_targets_hook(h.get("command", ""), script_path))]
                 
                 if not our_hook_exists:
                     settings["hooks"][event].extend(new_config)
@@ -762,10 +813,21 @@ def _clear_path(path: Path, label: str) -> str:
         return "failed"
 
 
+def _config_has_key(home_dir: Optional[Path] = None) -> bool:
+    try:
+        cfg = json.loads(((home_dir or Path.home()) / ".unbound" / "config.json").read_text(encoding="utf-8"))
+        return bool(cfg.get("device_token"))
+    except Exception:
+        return False
+
+
 # Temporary: removes the per-tool key env var older installs wrote. Delete once fleets have re-run setup.
 def remove_legacy_key_env() -> None:
     try:
         remove_env_var("UNBOUND_CLAUDE_API_KEY")
+        # The env copy goes only once config.json holds the key, so a failed config write never strands the hooks.
+        if _config_has_key():
+            remove_env_var("UNBOUND_DEVICE_TOKEN")
     except Exception:
         pass
 
@@ -852,6 +914,17 @@ def clear_setup(config_dir: Path = None) -> bool:
     return not any_failed
 
 
+_PLACEHOLDER_SERIALS = {
+    '', '0', '00000000', '000000000', '0000000000', '000000000000', 'none',
+    'na', 'n/a', 'unknown', 'default', 'default string',
+    'to be filled by o.e.m.', 'to be filled by oem', 'serialnumber',
+    'system serial number', 'serial number', 'chassis serial number',
+    'system manufacturer', 'not applicable', 'not specified',
+    'not available', 'oem', 'o.e.m.', 'invalid', '123456789', 'xxxxxxxx',
+    'xxxxxxxxxxxxxx',
+}
+
+
 def get_device_identifier() -> Optional[str]:
     system = platform.system().lower()
     try:
@@ -859,7 +932,7 @@ def get_device_identifier() -> Optional[str]:
             # ioreg's IOPlatformSerialNumber key is locale-stable; system_profiler's
             # "Serial Number" label is localized and fails on non-English macOS.
             result = subprocess.run(
-                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
                 capture_output=True,
                 text=True,
                 timeout=10
@@ -920,32 +993,14 @@ def get_device_identifier() -> Optional[str]:
                 result = subprocess.run(
                     ["powershell", "-NoProfile", "-Command",
                      "(Get-CimInstance -ClassName Win32_BIOS).SerialNumber"],
-                    capture_output=True,
-                    text=True,
-                    timeout=10
+                    capture_output=True, text=True, timeout=10,
                 )
-                if result.returncode == 0:
-                    serial = result.stdout.strip()
-                    if serial:
-                        return serial
+                serial = result.stdout.strip() if result.returncode == 0 else ""
+                if serial and serial.lower() not in _PLACEHOLDER_SERIALS:
+                    return serial
             except Exception:
-                debug_print("PowerShell BIOS query failed, trying registry MachineGuid")
-
-            try:
-                import winreg
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                                    r"SOFTWARE\Microsoft\Cryptography") as key:
-                    value, _ = winreg.QueryValueEx(key, "MachineGuid")
-                    if value:
-                        return str(value).strip()
-            except Exception:
-                debug_print("MachineGuid registry read failed, falling back to hostname")
-
-            try:
-                import socket
-                return socket.gethostname()
-            except Exception:
-                return None
+                pass
+            return None
 
     except Exception as e:
         debug_print(f"Failed to get device identifier: {e}")
@@ -1144,19 +1199,20 @@ def _backfill_subagent_usage(transcript_path: Path) -> List[Dict]:
     server bills each to the turn that ran it. No content leaves the machine."""
     subdir = None
     for candidate in (transcript_path.with_suffix('') / 'subagents', transcript_path.parent / 'subagents'):
-        if candidate.is_dir() and not candidate.is_symlink():
+        if candidate.is_dir() and not _is_reparse_point(candidate) and not _is_reparse_point(candidate.parent):
             subdir = candidate
             break
     if subdir is None:
         return []
     # reply id -> (usage, sidechain) for the reply and each advisor turn in it, kept apart as the hook keeps them.
     replies, advisors, first = {}, {}, {}
-    for path in sorted(subdir.rglob('*.jsonl')):
+    for path in sorted(_backfill_jsonl_files(subdir)):
         try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > BACKFILL_MAX_FILE_BYTES:
+            if not path.is_file() or path.stat().st_size > BACKFILL_MAX_FILE_BYTES:
                 continue
             with open(path, 'r', encoding='utf-8') as f:
-                for lineno, line in enumerate(f):
+                # Bounded pieces: a line longer than a chunk is never held whole, and its pieces don't parse.
+                for lineno, line in enumerate(iter(lambda: f.readline(BACKFILL_CHUNK_BYTES), '')):
                     if lineno >= BACKFILL_MAX_LINES_PER_FILE:
                         break
                     try:
@@ -1218,6 +1274,69 @@ def _backfill_subagent_owners(entries: List[Dict], boundaries: List[int], record
     return owners
 
 
+_BACKFILL_HOOK_PATH: Optional[Path] = None
+_BACKFILL_HOOK = None
+_BACKFILL_ROOTS: Dict[str, tuple] = {}
+
+
+def _backfill_use_hook(path: Optional[Path]) -> None:
+    global _BACKFILL_HOOK_PATH, _BACKFILL_HOOK
+    _BACKFILL_HOOK_PATH, _BACKFILL_HOOK = path, None
+
+
+def _backfill_hook():
+    """The installed hook, whose lookup finds a call's repository as the live hook does; loaded once, never as root."""
+    global _BACKFILL_HOOK, _BACKFILL_HOOK_PATH
+    # Neither the real nor the effective user may be root, so nothing git starts here can regain it.
+    if _BACKFILL_HOOK is None and _BACKFILL_HOOK_PATH is not None and not (hasattr(os, 'getuid') and 0 in (os.getuid(), os.geteuid())):
+        path, _BACKFILL_HOOK_PATH = _BACKFILL_HOOK_PATH, None
+        try:
+            spec = importlib.util.spec_from_file_location('unbound_backfill_hook', str(path))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _BACKFILL_HOOK = module if callable(getattr(module, '_repo_for_tool_use', None)) else None
+        except Exception as e:
+            debug_print(f"backfill could not load the hook for repository lookups: {e!r}")
+    return _BACKFILL_HOOK
+
+
+def _backfill_mark_repositories(entry) -> None:
+    """Mark each tool call on a transcript line with the repository it worked in, following its cds from the line's folder."""
+    if not isinstance(entry, dict) or entry.get('type') != 'assistant':
+        return
+    message = entry.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    hook = _backfill_hook() if isinstance(content, list) else None
+    if hook is None:
+        return
+    shell_dir = entry.get('cwd') if isinstance(entry.get('cwd'), str) else None
+    for block in content:
+        if not (isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('input'), dict)):
+            continue
+        tool_input, command = block['input'], block['input'].get('command')
+        # A PowerShell command is read in PowerShell's own shape first, as the live hook does.
+        if block.get('name') == 'PowerShell' and isinstance(command, str) and hasattr(hook, '_transfer_powershell_text'):
+            tool_input = {**tool_input, 'command': hook._transfer_powershell_text(command)}
+        try:
+            project, _, shell_dir = hook._repo_for_tool_use(block.get('name'), tool_input, shell_dir, _BACKFILL_ROOTS)
+        except Exception:
+            project = None
+        if project:
+            block['unbound_project'] = project
+
+
+def _backfill_unmark(entries) -> bool:
+    """Drop the repository marks from these lines; whether any were there."""
+    dropped = False
+    for entry in entries:
+        message = entry.get('message') if isinstance(entry, dict) else None
+        content = message.get('content') if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.pop('unbound_project', None) is not None:
+                dropped = True
+    return dropped
+
+
 def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
     """Read a transcript and return {session_id, entries} for server-side parsing.
     The client only JSON-decodes lines and pulls a session id — all semantic
@@ -1228,14 +1347,16 @@ def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
     try:
         with open(transcript_path, 'r', encoding='utf-8') as f:
             for lineno, line in enumerate(f):
-                if lineno >= BACKFILL_MAX_LINES_PER_FILE:
-                    break
+                # The id is looked for only as far as _backfill_first_session_id looks; the content is read whole.
+                if not session_id and lineno >= BACKFILL_MAX_LINES_PER_FILE:
+                    return None
                 if not line.strip():
                     continue
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
+                _backfill_mark_repositories(entry)
                 entries.append(entry)
                 if not session_id:
                     sid = entry.get('sessionId') or entry.get('session_id')
@@ -1278,18 +1399,31 @@ def _backfill_http_request(url: str, method: str, headers: Dict[str, str], body:
     # --retry rides out transient backend errors (5xx/429/timeout/conn-refused)
     # so a flaky gateway during onboard doesn't drop a chunk; --max-time caps
     # each attempt and the subprocess budget below outlasts all the retries.
-    cmd = ["curl", "-sS", "-X", method, "-w", "\n%{http_code}",
-           "--max-time", str(timeout), "--retry", "3", "--retry-delay", "2", "--retry-connrefused"]
+    cmd = ["curl", "-sS", "-X", method, "-w", "\n%{http_code}", "--max-time", str(timeout)]
+    if method == 'PUT':
+        # A slow upload runs to the total cap, a stalled one is cut; the caller re-sends, on a fresh link.
+        cmd += ["--speed-limit", str(BACKFILL_PUT_STALL_BYTES_PER_SECOND),
+                "--speed-time", str(BACKFILL_PUT_STALL_SECONDS), "--retry", "0"]
+        process_timeout = timeout + 20
+    else:
+        cmd += ["--retry", "3", "--retry-delay", "2", "--retry-connrefused"]
+        process_timeout = timeout * 4 + 20
     for header_name, header_value in headers.items():
         cmd += ["-H", f"{header_name}: {header_value}"]
     if body is not None:
         cmd += ["--data-binary", "@-"]
     cmd += ["--", url]  # -- stops option parsing so a '-'-leading URL can't be read as a flag
     try:
-        result = subprocess.run(cmd, input=body, capture_output=True, timeout=timeout * 4 + 20)
-    except (subprocess.TimeoutExpired, OSError) as e:
+        result = subprocess.run(cmd, input=body, capture_output=True, timeout=process_timeout)
+    except subprocess.TimeoutExpired as e:
+        # Not str(e): it carries the whole curl command, auth header and upload link included.
+        debug_print(f"{method} request timed out after {e.timeout}s")
+        return -28, b''  # curl's own timeout exit, negated
+    except OSError as e:
         debug_print(f"HTTP request failed: {e}")
         return 0, b''
+    # A transport failure reads as curl's exit code negated, so it can be told from an HTTP status.
+    transport_failure = -abs(result.returncode)
     if result.returncode != 0:
         # curl transport error (DNS/TLS/refused); -sS keeps the message on stderr.
         debug_print(f"curl exit {result.returncode}: {(result.stderr or b'').decode('utf-8', 'replace').strip()}")
@@ -1298,12 +1432,15 @@ def _backfill_http_request(url: str, method: str, headers: Dict[str, str], body:
     sep = out.rfind(b'\n')
     if sep == -1:
         debug_print(f"HTTP request failed: curl exit {result.returncode}")
-        return 0, b''
+        return transport_failure, b''
     try:
         code = int(out[sep + 1:].strip() or b'0')
     except ValueError:
         debug_print(f"HTTP request failed: curl exit {result.returncode}")
-        return 0, b''
+        return transport_failure, b''
+    # An interim status such as 100 from a transfer that then died is the transport failure, not an answer.
+    if result.returncode != 0 and code < 200:
+        return transport_failure, b''
     return code, out[:sep]
 
 
@@ -1344,6 +1481,8 @@ def _backfill_force_config(api_key: str, backend_url: str) -> Tuple[Optional[flo
 def _backfill_upload_chunk(api_key: str, backend_url: str, sessions: List[Dict],
                            force: bool = False) -> bool:
     payload = {'tool_type': BACKFILL_TOOL_TYPE, 'sessions': sessions}
+    if _backfill_uploader_stats is not None:
+        payload['uploader_stats'] = _backfill_uploader_stats
     if force:
         # Marks this upload as the org's requested re-walk. The server still checks the
         # request itself, so this only narrows what force applies to; it cannot grant it.
@@ -1355,37 +1494,60 @@ def _backfill_upload_chunk(api_key: str, backend_url: str, sessions: List[Dict],
         'Content-Type': 'application/json',
     })
 
-    code, body = _backfill_http_request(
-        f"{backend_url.rstrip('/')}/api/v1/coding-tools/backfill/upload-url/",
-        method='POST',
-        headers=auth_headers,
-        body=json.dumps({'tool_type': BACKFILL_TOOL_TYPE}).encode('utf-8'),
-        timeout=30,
-    )
-    if code < 200 or code >= 300:
-        debug_print(f"upload-url request failed: HTTP {code}")
-        return False
-    try:
-        url_resp = json.loads(body.decode('utf-8'))
-    except (ValueError, UnicodeDecodeError):
-        debug_print("upload-url response was not JSON")
-        return False
+    chunk_started = time.time()
 
-    upload_url = url_resp.get('upload_url')
-    object_key = url_resp.get('object_key')
-    if not upload_url or not object_key:
-        debug_print("upload-url response missing fields")
-        return False
+    def put_seconds_left() -> int:
+        return int(BACKFILL_PUT_MAX_SECONDS - (time.time() - chunk_started))
 
-    code, _ = _backfill_http_request(
-        upload_url,
-        method='PUT',
-        headers=_backfill_edr_headers({'Content-Type': 'application/json'}),
-        body=payload_bytes,
-        timeout=30,
-    )
-    if code < 200 or code >= 300:
+    for _ in range(BACKFILL_PUT_ATTEMPTS):
+        if put_seconds_left() < BACKFILL_PUT_MIN_SECONDS:
+            debug_print("S3 PUT not retried: the chunk's time is used up")
+            return False
+        code, body = _backfill_http_request(
+            f"{backend_url.rstrip('/')}/api/v1/coding-tools/backfill/upload-url/",
+            method='POST',
+            headers=auth_headers,
+            body=json.dumps({'tool_type': BACKFILL_TOOL_TYPE}).encode('utf-8'),
+            timeout=30,
+        )
+        if code < 200 or code >= 300:
+            debug_print(f"upload-url request failed: HTTP {code}")
+            return False
+        try:
+            url_resp = json.loads(body.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            debug_print("upload-url response was not JSON")
+            return False
+
+        upload_url = url_resp.get('upload_url')
+        object_key = url_resp.get('object_key')
+        if not upload_url or not object_key:
+            debug_print("upload-url response missing fields")
+            return False
+
+        # Measured after the link request, which comes out of the same budget.
+        put_cap = put_seconds_left()
+        if put_cap < BACKFILL_PUT_MIN_SECONDS:
+            debug_print("S3 PUT not started: the link request used the chunk's time")
+            return False
+        put_started = time.time()
+        code, put_answer = _backfill_http_request(
+            upload_url,
+            method='PUT',
+            headers=_backfill_edr_headers({'Content-Type': 'application/json'}),
+            body=payload_bytes,
+            timeout=put_cap,
+        )
+        if 200 <= code < 300:
+            break
         debug_print(f"S3 PUT failed: HTTP {code}")
+        timed_out_at_s3 = code == 408 or (code == 400 and b'RequestTimeout' in put_answer)
+        if (0 <= code < 500 and not timed_out_at_s3) or (code < 0 and time.time() - put_started >= put_cap - 1):
+            # Refused, or still moving when the cap cut it: another attempt would end the same way.
+            return False
+        # A stall (S3 calls it out itself after ~20s of silence), another transport failure or a 5xx:
+        # the next attempt asks for a fresh link.
+    else:
         return False
 
     code, _ = _backfill_http_request(
@@ -1399,6 +1561,8 @@ def _backfill_upload_chunk(api_key: str, backend_url: str, sessions: List[Dict],
         debug_print(f"from-s3 request failed: HTTP {code}")
         return False
 
+    # Rest as long as the upload took (at most 30s), so a long history holds the uplink half the time at most.
+    time.sleep(min(max(time.time() - put_started, 0), 30))
     return True
 
 
@@ -1433,25 +1597,142 @@ def _backfill_write_cutoff(config_dir: Path, ts: float) -> None:
         debug_print(f"failed to persist backfill timestamp: {e}")
 
 
-def _backfill_iter_transcripts(root: Path, cutoff_mtime: float):
-    # Skip hidden, symlinked, oversized (50MB cap), or files older than cutoff. Subagent files go up with
-    # their session (_backfill_subagent_usage).
-    for p in root.rglob('*.jsonl'):
+def _backfill_outcome_path(config_dir: Path) -> Path:
+    return _backfill_state_path(config_dir).with_name(BACKFILL_OUTCOME_FILE)
+
+
+def _backfill_read_outcome(config_dir: Path) -> Optional[str]:
+    try:
+        value = _backfill_outcome_path(config_dir).read_text().strip()
+    except OSError:
+        return None
+    return value if value in BACKFILL_OUTCOMES else None
+
+
+def _backfill_save_outcome(config_dir: Path, outcome: Optional[str]) -> None:
+    # None clears it. Never raises: it also runs from the error path.
+    path = _backfill_outcome_path(config_dir)
+    try:
+        if outcome is None:
+            path.unlink()
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f'{path.name}.{os.getpid()}.tmp'
+        tmp.write_text(outcome)
+        os.replace(tmp, path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        debug_print(f"failed to persist backfill outcome: {e}")
+
+
+def _backfill_send_outcome(api_key: str, backend_url: str, config_dir: Path, outcome: str,
+                           uploads_failed: int, previous: Optional[str]) -> None:
+    """The run's closing upload: the walk's counts, how the run ended, and an earlier run's unsent outcome.
+    Left on disk for the next run when it can't go."""
+    global _backfill_uploader_stats
+    counts = _backfill_uploader_stats
+    stats = dict(counts, outcome=outcome, uploads_failed=uploads_failed)
+    if previous:
+        stats['previous_outcome'] = previous
+    _backfill_uploader_stats = stats
+    try:
+        sent = _backfill_upload_chunk(api_key, backend_url, [])
+    finally:
+        _backfill_uploader_stats = counts  # data uploads carry the counts alone
+    if not sent:
+        debug_print(f"backfill outcome {outcome} not sent; the next run sends it")
+    _backfill_save_outcome(config_dir, None if sent else outcome)
+
+
+def _backfill_jsonl_files(root: Path, skip_dirs=()):
+    """Every .jsonl under root, never entering or yielding a symlink or Windows junction."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not _is_reparse_point(base / d)]
+        for name in filenames:
+            if name.endswith('.jsonl') and not _is_reparse_point(base / name):
+                yield base / name
+
+
+# Size bands for transcripts over the cap, by upper bound, so a raised cap can be priced from real sizes.
+BACKFILL_SKIP_BANDS = (('under_100mb', 100 * 1024 * 1024), ('under_250mb', 250 * 1024 * 1024),
+                       ('under_500mb', 500 * 1024 * 1024), ('under_1gb', 1024 ** 3), ('1gb_or_more', None))
+
+
+def _backfill_empty_stats() -> Dict:
+    return {'files_seen': 0, 'unreadable': 0,
+            'skipped_over_cap': {'count': 0, 'largest_bytes': 0, 'total_bytes': 0,
+                                 'by_size': {name: {'count': 0, 'total_bytes': 0} for name, _ in BACKFILL_SKIP_BANDS}}}
+
+
+# What this run could not send, carried on every upload so the server can report it per device.
+_backfill_uploader_stats = _backfill_empty_stats()
+
+
+def _backfill_iter_transcripts(root: Path, cutoff_mtime: float, stats: Optional[Dict] = None):
+    # Skip hidden, linked, oversized (50MB cap), or files older than cutoff. Subagent files go up with
+    # their session (_backfill_subagent_usage). stats counts the transcripts seen and those over the cap.
+    stats = stats if stats is not None else _backfill_empty_stats()
+    for p in _backfill_jsonl_files(root, skip_dirs=('subagents',)):
         if p.name.startswith('.'):
             continue
-        if 'subagents' in p.relative_to(root).parts:
-            continue
-        if not p.is_file() or p.is_symlink():
+        if not p.is_file():
             continue
         try:
             st = p.stat()
+            stats['files_seen'] += 1
             if st.st_size > BACKFILL_MAX_FILE_BYTES:
+                over = stats['skipped_over_cap']
+                over['count'] += 1
+                over['total_bytes'] += st.st_size
+                over['largest_bytes'] = max(over['largest_bytes'], st.st_size)
+                band = over['by_size'][next(n for n, upper in BACKFILL_SKIP_BANDS if upper is None or st.st_size < upper)]
+                band['count'] += 1
+                band['total_bytes'] += st.st_size
                 continue
             if st.st_mtime < cutoff_mtime:
                 continue
         except OSError:
             continue
         yield p
+
+
+def _backfill_first_session_id(transcript_path: Path):
+    """The session id _backfill_collect_session would file a transcript under, or None, by its rules up to that id.
+    A file that breaks only after it is still counted readable: telling would mean reading every transcript whole."""
+    try:
+        with open(transcript_path, 'r', encoding='utf-8') as f:
+            seen = 0
+            # Read in bounded pieces and stopped after one chunk: a transcript the collector reads whole is no bigger.
+            for lineno, line in enumerate(iter(lambda: f.readline(BACKFILL_CHUNK_BYTES), '')):
+                seen += len(line)
+                if lineno >= BACKFILL_MAX_LINES_PER_FILE or seen > BACKFILL_CHUNK_BYTES:
+                    return None
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    continue
+                if not isinstance(entry, dict):
+                    return None
+                sid = entry.get('sessionId') or entry.get('session_id')
+                if sid:
+                    return sid
+    except Exception:
+        return None
+    return None
+
+
+def _backfill_walk_stats(root: Path) -> Dict:
+    """uploader_stats for every transcript under root, whatever its age: how many, which are over the cap, and
+    which can't be read."""
+    stats = _backfill_empty_stats()
+    for path in _backfill_iter_transcripts(root, 0, stats):
+        if not _backfill_first_session_id(path):
+            stats['unreadable'] += 1
+    return stats
 
 
 def _backfill_is_real_user_prompt(content) -> bool:
@@ -1472,21 +1753,19 @@ def _backfill_is_real_user_prompt(content) -> bool:
     return False
 
 
+def _backfill_is_exchange_start(entry) -> bool:
+    """A real user prompt outside a subagent: where the server starts a new exchange."""
+    if not isinstance(entry, dict) or entry.get('isSidechain') or entry.get('type') != 'user':
+        return False
+    # Another session's message (e.g. a subagent hand-back) is model output, not a prompt.
+    if isinstance(entry.get('origin'), dict) and entry['origin'].get('kind') == 'peer':
+        return False
+    msg = entry.get('message')
+    return isinstance(msg, dict) and msg.get('role') == 'user' and _backfill_is_real_user_prompt(msg.get('content'))
+
+
 def _backfill_exchange_boundaries(entries: List[Dict]) -> List[int]:
-    boundaries = []
-    for i, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            continue
-        if entry.get('isSidechain'):
-            continue
-        if entry.get('type') != 'user':
-            continue
-        msg = entry.get('message') or {}
-        if msg.get('role') != 'user':
-            continue
-        if _backfill_is_real_user_prompt(msg.get('content')):
-            boundaries.append(i)
-    return boundaries
+    return [i for i, entry in enumerate(entries) if _backfill_is_exchange_start(entry)]
 
 
 def _backfill_slice_session(session: Dict, max_chunk_bytes: int):
@@ -1520,7 +1799,8 @@ def _backfill_slice_session(session: Dict, max_chunk_bytes: int):
     for size, owner in zip(subagent_sizes, owners):
         entry_sizes[owner] += size
     n = len(entries)
-    record_index_base = 0
+    # A slice cut again keeps its place in the session.
+    record_index_base = session.get('record_index_base') or 0
     start_idx = 0
     while start_idx < n:
         ends = [b for b in boundaries if b > start_idx]
@@ -1550,6 +1830,13 @@ def _backfill_slice_session(session: Dict, max_chunk_bytes: int):
             last_fit_end = end_idx
             last_fit_base_count = sum(1 for b in boundaries if start_idx <= b < end_idx)
 
+        if last_fit_end is None and _backfill_unmark(entries[start_idx:ends[0]]):
+            # Over only with its marks: sized again unmarked, as it was before marks existed.
+            for i in range(start_idx, ends[0]):
+                unmarked = len(json.dumps(entries[i]).encode('utf-8')) + 2
+                entry_sizes[i] -= bare_sizes[i] - unmarked
+                bare_sizes[i] = unmarked
+            continue
         # An exchange that fits only without its subagent records still goes, without them, so its turns are kept.
         bare = last_fit_end is None and len(json.dumps({
             'session_id': session_id, 'record_index_base': record_index_base, 'entries': [], **identity,
@@ -1575,18 +1862,169 @@ def _backfill_slice_session(session: Dict, max_chunk_bytes: int):
         start_idx = last_fit_end
 
 
+def _backfill_read_session(transcript_path: Path) -> Optional[Dict]:
+    """A transcript up to one chunk read whole; a bigger one as its session id, path and subagent usage, read a slice
+    at a time as it is sent (_backfill_read_slice). None when it names no session."""
+    try:
+        st = transcript_path.stat()
+        if st.st_size <= BACKFILL_CHUNK_BYTES:
+            return _backfill_collect_session(transcript_path)
+    except OSError:
+        return None
+    session_id = _backfill_first_session_id(transcript_path)
+    if not session_id:
+        return None
+    session = {'session_id': session_id, 'transcript_path': str(transcript_path), 'file_id': [st.st_dev, st.st_ino]}
+    try:
+        # Read once here, not once per slice.
+        subagents = _backfill_subagent_usage(transcript_path)
+    except Exception:
+        subagents = []
+    if subagents:
+        session['subagents'] = subagents
+    return session
+
+
+def _backfill_exchanges(f, offset: int, max_bytes: int):
+    """(exchange, last) for each exchange of a transcript opened in binary, read line by line from offset: its first
+    line's offset, entries, their payload bytes, real prompts and newest time. One over max_bytes keeps no entries."""
+    f.seek(offset)
+    exchange, whole = None, True
+    for raw in iter(lambda: f.readline(max_bytes), b''):
+        at, offset, starts_line = offset, offset + len(raw), whole
+        whole = raw.endswith(b'\n') or len(raw) < max_bytes
+        if not (starts_line and whole):
+            # Longer than any slice: read past in pieces, never held whole, and its exchange is too big to send.
+            if exchange is None:
+                exchange = {'offset': at, 'entries': None, 'bytes': 0, 'prompts': 0, 'newest': None}
+            exchange['entries'] = None
+            continue
+        try:
+            entry = json.loads(raw)
+        except (ValueError, RecursionError):  # blank, undecodable, unparseable or nested too deep: skipped
+            continue
+        # Before its size is counted, so a slice still fits with the marks it carries.
+        _backfill_mark_repositories(entry)
+        starts = _backfill_is_exchange_start(entry)
+        if starts and exchange is not None:
+            exchange['end'] = at
+            yield exchange, False
+            exchange = None
+        if exchange is None:
+            exchange = {'offset': at, 'entries': [], 'bytes': 0, 'prompts': int(starts), 'newest': None}
+        if exchange['entries'] is not None:
+            exchange['entries'].append(entry)
+            exchange['bytes'] += len(json.dumps(entry).encode('utf-8')) + 2
+            if exchange['bytes'] > max_bytes and _backfill_unmark(exchange['entries']):
+                # Over only with its marks: sent unmarked, as it was before marks existed.
+                exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in exchange['entries'])
+            if exchange['bytes'] > max_bytes:
+                exchange['entries'] = None
+        if isinstance(entry, dict) and entry.get('type') in ('user', 'assistant', 'progress'):
+            when = _backfill_ts(entry.get('timestamp'))
+            if when is not None and (exchange['newest'] is None or when > exchange['newest']):
+                exchange['newest'] = when
+    if exchange is not None:
+        exchange['end'] = offset
+        yield exchange, True
+
+
+def _backfill_read_slice(session: Dict, resume: Optional[Dict], max_bytes: int):
+    """(slice, resume) for a transcript too big to read whole: the whole exchanges from resume on that fit one slice,
+    and where the next slice starts, or None after the last. None when the file can't be read."""
+    resume = resume or {'offset': 0, 'base': 0, 'latest': None}
+    records = session.get('subagents') or []
+    piece = {'session_id': session['session_id'], 'record_index_base': resume['base'], 'entries': [],
+             **({'subagents': []} if records else {}),
+             **{k: session[k] for k in ('device_serial', 'user_email') if session.get(k)}}
+    # +2: the last item of each array has no `, ` after it, as _backfill_slice_session counts it.
+    room = max_bytes - len(json.dumps(piece).encode('utf-8')) + 2
+    latest = _backfill_ts(resume['latest'])
+    times = [_backfill_ts(r.get('timestamp')) for r in records]
+    # A reply rides with the first exchange whose newest line reaches its time, so one at or before the cut went
+    # earlier; one with no time rides with the last, as _backfill_subagent_owners assigns them.
+    timed = sorted((t, i) for i, t in enumerate(times) if t is not None and (latest is None or t > latest))
+    untimed = [i for i, t in enumerate(times) if t is None]
+    sizes = [len(json.dumps(r).encode('utf-8')) + 2 for r in records]
+    base, used, owned, k = resume['base'], 0, [], 0
+    nxt = None
+    try:
+        with open(session['transcript_path'], 'rb') as f:
+            st = os.fstat(f.fileno())
+            if session.get('file_id') and [st.st_dev, st.st_ino] != list(session['file_id']):
+                # Not the file the walk found: replaced, or swapped for a link since.
+                debug_print(f"stopped reading {session['transcript_path']}: the file changed under the walk")
+                return None
+            if resume['offset']:
+                if resume['offset'] <= st.st_size:
+                    f.seek(resume['offset'] - 1)
+                if resume['offset'] > st.st_size or f.read(1) != b'\n':
+                    # No line starts there any more, so the file was replaced: send it from the top.
+                    return _backfill_read_slice(session, None, max_bytes)
+            for exchange, last in _backfill_exchanges(f, resume['offset'], room):
+                newest = exchange['newest']
+                reached = newest if newest is not None and (latest is None or newest > latest) else latest
+                j = k if reached is None else bisect.bisect_right(timed, (reached, len(records)))
+                j = len(timed) if last else j
+                mine = [i for _, i in timed[k:j]] + (untimed if last else [])
+                mine_bytes = sum(sizes[i] for i in mine)
+                entries = exchange['entries']
+                fits = entries is not None and used + exchange['bytes'] <= room and (
+                    not piece['entries'] or len(piece['entries']) + len(entries) <= BACKFILL_MAX_ENTRIES_PER_SLICE)
+                if piece['entries'] and not (fits and used + exchange['bytes'] + mine_bytes <= room):
+                    if entries is None:
+                        # Too big for any slice: passed over here rather than read again by the next one.
+                        debug_print(f"skipped an exchange of session {session['session_id']} over {max_bytes} bytes")
+                        base, latest = base + exchange['prompts'], reached
+                        if last:
+                            break
+                    nxt = {'offset': exchange['end'] if entries is None else exchange['offset'], 'base': base,
+                           'latest': latest.isoformat() if latest else None}
+                    break
+                if fits:
+                    if used + exchange['bytes'] + mine_bytes > room and _backfill_unmark(entries):
+                        # Its subagent usage fits only without the marks: they give way, as that usage went before them.
+                        exchange['bytes'] = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in entries)
+                    piece['entries'] += entries
+                    used += exchange['bytes']
+                    # An exchange that fits only without its subagent records still goes, so its turns are kept.
+                    if used + mine_bytes <= room:
+                        owned += mine
+                        used += mine_bytes
+                else:
+                    # Too big for any slice: the rest of the session still goes, and its prompt still counts.
+                    debug_print(f"skipped an exchange of session {session['session_id']} over {max_bytes} bytes")
+                base += exchange['prompts']
+                latest, k = reached, j
+                if not piece['entries']:
+                    piece['record_index_base'] = base
+    except Exception as e:
+        # One unreadable transcript stops only itself.
+        debug_print(f"could not read {session['transcript_path']}: {e!r}")
+        return None
+    if not piece['entries']:
+        return None, nxt
+    if records:
+        piece['subagents'] = [records[i] for i in sorted(owned)]
+    return piece, nxt
+
+
 _DESKTOP_SESSION_MAX_BYTES = 512 * 1024
 _IS_JUNCTION = getattr(os.path, 'isjunction', None)
+# Reparse tags with this bit redirect to another path (junction, symlink, WSL link); OneDrive placeholders lack it.
+_NAME_SURROGATE_BIT = 0x20000000
 
 
 def _is_reparse_point(path: Path) -> bool:
     """Symlink, or a Windows directory junction. os.path.islink reports False for
-    junctions and os.path.isjunction only exists on 3.12+, so both are checked and
-    an unreadable path is treated as suspect."""
+    junctions and os.path.isjunction only exists on 3.12+, so the link's reparse tag
+    is read too, and an unreadable path is treated as suspect."""
     try:
-        if path.is_symlink():
+        if path.is_symlink() or (_IS_JUNCTION and _IS_JUNCTION(path)):
             return True
-        return bool(_IS_JUNCTION and _IS_JUNCTION(path))
+        return bool(getattr(os.lstat(path), 'st_reparse_tag', 0) & _NAME_SURROGATE_BIT)
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
 
@@ -1743,18 +2181,42 @@ def _backfill_attach_identity(sessions: List[Dict], serial: Optional[str], email
             session['user_email'] = email
 
 
+def _backfill_stream_slices(session: Dict):
+    """Every slice of a transcript too big to read whole, read and yielded one at a time."""
+    resume = None
+    while True:
+        result = _backfill_read_slice(session, resume, BACKFILL_CHUNK_BYTES)
+        if result is None:
+            return
+        piece, resume = result
+        if piece:
+            yield piece
+        if resume is None:
+            return
+
+
 def run_backfill(api_key: str, backend_url: str, config_dir: Path = None) -> None:
     """Walk config_dir/projects and seed historical sessions. Never raises."""
+    global _backfill_uploader_stats
     if os.environ.get('UNBOUND_BACKFILL_DISABLED') == '1':
         debug_print("UNBOUND_BACKFILL_DISABLED=1 — skipping backfill")
         return
 
+    try:
+        # Catch-up work, and the last thing setup does: yield the CPU to the person using the machine.
+        os.nice(19)
+    except (OSError, AttributeError) as e:
+        debug_print(f"lowering backfill priority failed: {e}")
+
+    reported, previous = False, None
     try:
         # The signed-in email and the desktop session cache are keyed off the home
         # dir; only the transcripts and the cutoff follow the config dir.
         home = Path.home()
         if config_dir is None:
             config_dir = home / '.claude'
+        previous = _backfill_read_outcome(config_dir)
+        _backfill_use_hook(config_dir / 'hooks' / 'unbound.py')
         started_at = time.time()
         cutoff_mtime = _backfill_read_cutoff(config_dir)
         force_epoch, force_days = _backfill_force_config(api_key, backend_url)
@@ -1768,27 +2230,17 @@ def run_backfill(api_key: str, backend_url: str, config_dir: Path = None) -> Non
             cutoff_mtime = min(cutoff_mtime, window)
             print("[backfill] Re-reading full history at your organization's request.")
         projects_root = config_dir / 'projects'
-        sessions: List[Dict] = []
+        transcripts: List[Path] = []
         capped = False
+        _backfill_uploader_stats = _backfill_empty_stats()
         if projects_root.exists():
-            for transcript_path in sorted(_backfill_iter_transcripts(projects_root, cutoff_mtime)):
-                if len(sessions) >= BACKFILL_MAX_SESSIONS_PER_RUN:
-                    # Hit the per-run cap with files still unprocessed — don't advance
-                    # the cutoff, or those older files would be skipped permanently.
-                    capped = True
-                    debug_print(f"reached session cap {BACKFILL_MAX_SESSIONS_PER_RUN}; remaining skipped")
-                    break
-                session = _backfill_collect_session(transcript_path)
-                if session:
-                    sessions.append(session)
-        _backfill_attach_identity(sessions, get_device_identifier(), _backfill_account_email(home))
-        if not sessions:
-            _backfill_write_cutoff(config_dir, started_at)
-            print("[backfill] No past sessions found.")
-            return
+            _backfill_uploader_stats = _backfill_walk_stats(projects_root)
+            transcripts = sorted(_backfill_iter_transcripts(projects_root, cutoff_mtime))
+        serial, email = get_device_identifier(), _backfill_account_email(home)
+        if transcripts:
+            print(f"[backfill] Found {len(transcripts)} past transcripts. Uploading (this may take a few minutes)...")
 
-        print(f"[backfill] Found {len(sessions)} past sessions. Uploading (this may take a few minutes)...")
-
+        found = 0
         chunks_total = 0
         chunks_sent = 0
         sessions_sent_ids: set = set()
@@ -1807,8 +2259,24 @@ def run_backfill(api_key: str, backend_url: str, config_dir: Path = None) -> Non
             current_chunk = []
             current_size = 2
 
-        for session in sessions:
-            for slice_session in _backfill_slice_session(session, BACKFILL_CHUNK_BYTES):
+        for transcript_path in transcripts:
+            if found >= BACKFILL_MAX_SESSIONS_PER_RUN:
+                # Hit the per-run cap with files still unprocessed — don't advance
+                # the cutoff, or those older files would be skipped permanently.
+                capped = True
+                debug_print(f"reached session cap {BACKFILL_MAX_SESSIONS_PER_RUN}; remaining skipped")
+                break
+            # Read as it is sent, so memory holds about one chunk however long the history is.
+            session = _backfill_read_session(transcript_path)
+            if not session:
+                continue
+            found += 1
+            _backfill_attach_identity([session], serial, email)
+            if 'transcript_path' in session:
+                pieces = _backfill_stream_slices(session)
+            else:
+                pieces = _backfill_slice_session(session, BACKFILL_CHUNK_BYTES)
+            for slice_session in pieces:
                 try:
                     slice_bytes = len(json.dumps(slice_session).encode('utf-8'))
                 except (TypeError, ValueError):
@@ -1821,8 +2289,16 @@ def run_backfill(api_key: str, backend_url: str, config_dir: Path = None) -> Non
                 current_size += slice_bytes + 1
 
         _flush()
-
         failed = chunks_total - chunks_sent
+        # No run clock here, so a run is never stopped for time; the per-run session cap can stop it.
+        outcome = 'failed' if failed else 'stopped_by_cap' if capped else 'completed'
+        _backfill_send_outcome(api_key, backend_url, config_dir, outcome, failed, previous)
+        reported = True
+        if not found:
+            _backfill_write_cutoff(config_dir, started_at)
+            print("[backfill] No past sessions found.")
+            return
+
         sessions_sent = len(sessions_sent_ids)
         if sessions_sent == 0:
             print(f"[backfill] No sessions queued (all {chunks_total} uploads failed).")
@@ -1834,10 +2310,136 @@ def run_backfill(api_key: str, backend_url: str, config_dir: Path = None) -> Non
             print(f"[backfill] Done — queued {sessions_sent} past sessions for processing.")
     except Exception as e:
         print(f"[backfill] Skipped due to error: {e}", file=sys.stderr)
+        if not reported and config_dir is not None:
+            # Sent now with any earlier unsent outcome; saved for the next run if it can't go.
+            try:
+                if _backfill_uploader_stats is None:
+                    _backfill_uploader_stats = _backfill_empty_stats()
+                _backfill_send_outcome(api_key, backend_url, config_dir, 'failed', 0, previous)
+            except Exception as send_error:
+                debug_print(f"backfill failed outcome not sent: {send_error}")
+                _backfill_save_outcome(config_dir, 'failed')
+
+
+def _wsl_distros():
+    """This Windows user's WSL distros, from the registry: wsl.exe blocks on an install prompt when WSL is absent."""
+    import winreg
+    names = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, i)) as sub:
+                        names.append(winreg.QueryValueEx(sub, "DistributionName")[0])
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    # WSL itself rejects any other distro name (E_INVALIDARG), so this drops only corrupt entries.
+    return [n for n in names if isinstance(n, str) and n and all(c.isalnum() or c in "._-" for c in n)
+            and not n.lower().startswith(("docker-desktop", "rancher-desktop", "podman-"))]
+
+
+# The name mdm/onboard.py stages this installer under for its WSL logon task.
+MDM_WSL_NAME = "claude-code-hooks-setup.py"
+
+
+def setup_wsl(argv) -> bool:
+    """Windows and its WSL distros are one machine: run this same setup on the other side too.
+    False when the other side failed, so the MDM logon task retries a clear."""
+    key = next((a.split("=", 1)[1] for a in argv if a.startswith("--api-key=")), None) or (
+        argv[argv.index("--api-key") + 1] if "--api-key" in argv[:-1] else None)
+    in_wsl = platform.system() == "Linux" and "microsoft" in platform.release().lower()
+    if not (platform.system() == "Windows" or in_wsl):
+        return True
+    # --config-dir is a path on this side only; the key goes in on stdin so ps on the other side can't read it.
+    drop = ("--config-dir", "--api-key")
+    args = [a for i, a in enumerate(argv) if a.split("=")[0] not in drop and (i == 0 or argv[i - 1] not in drop)]
+    # The run forwarded from the other side carries this flag and never fans back out.
+    if globals().get("_UNBOUND_FORWARDED"):
+        return True
+    if in_wsl:
+        # Drives mount under /mnt unless wsl.conf moves them; wslpath reports where C: actually landed.
+        try:
+            c = subprocess.check_output(["/usr/bin/wslpath", "-u", "C:\\"], timeout=10).decode().strip().rstrip("/")
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            c = ""
+        mnt = os.path.dirname(c or "/mnt/c")
+    # MDM's logon task sets this tool up in WSL with the device key; a user-level run must not swap in its own.
+    # The task itself runs the staged file, so that one still fans out. ProgramW6432 first: a 32-bit Python's
+    # ProgramFiles is the (x86) folder, and onboard always stages under the 64-bit one.
+    pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")
+    if in_wsl:
+        # Windows' own ProgramW6432, since Program Files can sit on another drive or path.
+        try:
+            pf = subprocess.check_output([os.path.join(mnt, "c", "Windows", "System32", "cmd.exe"), "/d", "/c",
+                                          "echo %ProgramW6432%"], cwd=os.path.join(mnt, "c"), timeout=10).decode().strip()
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            pass
+        pf = pf if len(pf) > 3 and pf[1:3] == ":\\" else r"C:\Program Files"
+        pf = os.path.join(mnt, pf[0].lower(), *pf[3:].split("\\"))
+    staged = os.path.join(pf, "Unbound WSL", MDM_WSL_NAME)
+    here = globals().get("__file__", "<stdin>")
+    same = os.path.normcase(os.path.realpath(here)) == os.path.normcase(os.path.realpath(staged))
+    # Best effort, like any user-level check: the user owns these files, and the next logon restores MDM's setup.
+    if os.path.isfile(staged) and not same:
+        if in_wsl:
+            print("Skipped: MDM manages this tool on Windows and in WSL")
+            raise SystemExit(3)
+        print("WSL: managed by MDM")
+        return True
+    # --domain alone is a direct run: the CLI always logs in first and passes --api-key.
+    if not (key or "--clear" in argv):
+        return True
+    # A run fed on stdin has no file to forward, even with a file named <stdin> in cwd.
+    if here == "<stdin>":
+        return True
+    # A pipe or <(curl ...) is read to its end before this runs, so there is no script left to forward.
+    if not os.path.isfile(here):
+        print(f"{'Windows' if in_wsl else 'WSL'}: skipped, run the installer from a saved file to set this side up too")
+        return True
+    try:
+        source = b"_UNBOUND_FORWARDED = True\n" + Path(here).read_bytes()
+        if key:
+            source = f"import sys; sys.argv[1:1] = {['--api-key', key]!r}\n".encode() + source
+    except OSError:
+        return False
+    if in_wsl:
+        # Interop runs it as this distro's Windows user; -X utf8 keeps status lines printable on a pipe.
+        # -I on both sides: a script read from stdin would otherwise import modules from the caller's cwd.
+        # The all-users launcher, else PATH folders that resolve onto a Windows drive, so /mnt/c/../home can't reach Linux ones.
+        # A Windows-drive folder the user put on PATH (direnv, a venv) already runs code as them, so it is trusted like PATH.
+        dirs = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p.startswith("/")]
+        win_path = os.pathsep.join(p for p in dirs if len(os.path.relpath(p, mnt).split("/")[0]) == 1 and p != mnt)
+        py = next((p for p in (os.path.join(mnt, "c", "Windows", "py.exe"),) if os.path.isfile(p)), None) or shutil.which("py.exe", path=win_path)
+        if not py:
+            print("Windows: skipped, py.exe not found")
+        targets = [("Windows", [py, "-3", "-I", "-X", "utf8", "-", *args])] if py else []
+    else:
+        # Absolute path: a bare name lets CreateProcess pick up a wsl.exe from the current directory.
+        root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        wsl = next((p for p in (root / "Sysnative" / "wsl.exe", root / "System32" / "wsl.exe") if p.is_file()), None)
+        targets = [(f"WSL {d}", [str(wsl), "-d", d, "--exec", "python3", "-I", "-", *args]) for d in (_wsl_distros() if wsl else [])]
+    ok = True
+    for name, cmd in targets:
+        try:
+            r = subprocess.run(cmd, input=source,
+                               capture_output=True, timeout=900, env={**os.environ, "WSL_UTF8": "1"},
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = (r.stdout + r.stderr).decode("utf-8", "replace")
+            status = {0: "done", 3: "managed by MDM"}.get(r.returncode) or (
+                "skipped, python3 not installed" if "execvpe(python3)" in out
+                else f"failed (exit {r.returncode}): {(out.strip().splitlines() or [''])[-1]}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            status = f"failed ({type(e).__name__})"
+        ok = ok and not status.startswith("failed")
+        print(f"{name}: {status}")
+    return ok
 
 
 def main():
     global DEBUG
+    setup_wsl(sys.argv[1:])
 
     # Parse arguments
     clear_mode = "--clear" in sys.argv
@@ -1945,19 +2547,13 @@ def main():
             pass
     remove_gateway_artifacts(config_dir)
 
-    debug_print("Setting UNBOUND_DEVICE_TOKEN environment variable...")
-    # Same key for every tool: the backend issues one application per user whatever app_type is sent.
-    success, message = set_env_var("UNBOUND_DEVICE_TOKEN", api_key)
-    if not success:
-        print(f"❌ Failed to set environment variable: {message}")
-        return False
-    debug_print("UNBOUND_DEVICE_TOKEN set successfully")
-    remove_legacy_key_env()
-
     _install_state = detect_install_state(config_dir)
     _device_id = get_device_identifier()
 
-    write_unbound_config(api_key, urls={"base_url": backend_url, "gateway_url": gateway_url, "frontend_url": normalize_url(domain) if domain else None})
+    if not write_unbound_config(api_key, urls={"base_url": backend_url, "gateway_url": gateway_url, "frontend_url": normalize_url(domain) if domain else None}):
+        print("\n❌ Could not write ~/.unbound/config.json")
+        return False
+    remove_legacy_key_env()
 
     debug_print("Setting up hooks...")
     if not setup_hooks(gateway_url=gateway_url, config_dir=config_dir):

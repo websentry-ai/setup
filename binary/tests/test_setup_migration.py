@@ -10,6 +10,7 @@ import io
 import json
 import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -29,20 +30,28 @@ def env(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     notified = []
+    removal_events = []
     backfilled = []
     bounded = []
     modules = {}
-    for tool in ("claude-code", "cursor", "codex", "copilot", "augment"):
+    for tool in ("claude-code", "cursor", "codex", "copilot", "augment", "antigravity"):
         m = load_mdm_setup_module(tool)
         modules[tool] = m
         monkeypatch.setattr(m, "_run_as_user", lambda u, fn, *a, _timeout=None, **k: fn(*a, **k))
         monkeypatch.setattr(m, "get_all_user_homes", lambda h=home: [(ME, h)])
         monkeypatch.setattr(m, "check_admin_privileges", lambda: True)
         monkeypatch.setattr(m, "get_device_identifier", lambda: "TESTSERIAL1")
+        # Writes Claude Desktop's machine-wide config; covered on its own in the claude-code mdm tests.
+        if hasattr(m, "configure_cowork_content_capture"):
+            monkeypatch.setattr(m, "configure_cowork_content_capture", lambda: "skipped")
         monkeypatch.setattr(m, "fetch_api_key_from_mdm",
                             lambda base, app, auth, dev, app_type=None: "per-device-key")
         monkeypatch.setattr(m, "notify_setup_complete",
                             lambda *a, **k: notified.append((a, k)))
+        # A clear's uninstall event never leaves the machine from a test.
+        monkeypatch.setattr(m, "_removal_post",
+                            lambda url, body, key, t=tool: removal_events.append((t, url, body, key)) or 200)
+        monkeypatch.setattr(m, "REMOVALS_DIR", str(tmp_path / "removals"))
         if hasattr(m, "run_backfill"):
             monkeypatch.setattr(m, "run_backfill",
                                 lambda *a, **k: backfilled.append(a))
@@ -80,8 +89,13 @@ def env(tmp_path, monkeypatch):
     discovery_bin.write_text("#!/bin/sh\nexit 0\n")
     discovery_bin.chmod(0o755)
     monkeypatch.setattr(setup_cmd, "DISCOVERY_BINARY", discovery_bin)
+    # The run's own reports never leave the machine from a test; test_setup_reporting
+    # points them at a local server instead.
+    monkeypatch.setattr(setup_cmd, "_post_json", lambda *a, **k: (0, b""))
+    # Which tools look installed must not depend on the machine running the tests.
+    monkeypatch.setattr(setup_cmd, "_MACHINE_ROOT", tmp_path / "machine")
     return {"tmp": tmp_path, "home": home, "modules": modules,
-            "notified": notified, "backfilled": backfilled, "bounded": bounded, "bootouts": bootouts,
+            "notified": notified, "removal_events": removal_events, "backfilled": backfilled, "bounded": bounded, "bootouts": bootouts,
             "daemon_bootouts": daemon_bootouts}
 
 
@@ -101,6 +115,8 @@ def test_setup_full_run_configures_everything(env):
             {"type": "command", "command": _cmd("claude-code", "PreToolUse"), "timeout": 15000}]}],
         "PostToolUse": [{"matcher": "*", "hooks": [
             {"type": "command", "command": _cmd("claude-code", "PostToolUse"), "async": True, "timeout": 60}]}],
+        "PostToolUseFailure": [{"matcher": "Bash|PowerShell", "hooks": [
+            {"type": "command", "command": _cmd("claude-code", "PostToolUseFailure"), "async": True, "timeout": 60}]}],
         "UserPromptSubmit": [{"hooks": [
             {"type": "command", "command": _cmd("claude-code", "UserPromptSubmit"), "timeout": 60}]}],
         "Stop": [{"hooks": [
@@ -180,8 +196,14 @@ def test_setup_full_run_configures_everything(env):
     assert cfg["device_token"] == "per-device-key"
     assert cfg["base_url"] == "https://backend.getunbound.ai"
 
-    # completion notify fired once per tool (5: claude, cursor, codex, copilot, augment)
-    assert len(env["notified"]) == 5
+    # antigravity per-user hooks.json entry: every event runs the binary, no unbound.py.
+    antigravity = json.loads((env["home"] / ".gemini" / "config" / "hooks.json").read_text())
+    ag_mod = env["modules"]["antigravity"]
+    assert antigravity == {"unbound": ag_mod.build_hook_entry(f'"{BIN}" hook antigravity')}
+    assert not (env["home"] / ".gemini" / "antigravity-hooks" / "unbound.py").exists()
+
+    # completion notify fired once per tool (6: claude, cursor, codex, copilot, augment, antigravity)
+    assert len(env["notified"]) == 6
     # backfill NOT run without --backfill
     assert env["backfilled"] == []
 
@@ -271,6 +293,28 @@ def test_setup_is_idempotent(env):
     first = (env["tmp"] / "managed-claude" / "managed-settings.json").read_text()
     assert setup_cmd.run(["--api-key", "admin-key"]) == 0
     assert (env["tmp"] / "managed-claude" / "managed-settings.json").read_text() == first
+
+
+def test_claude_code_registers_post_tool_use_failure_once(env):
+    # The hook reads a failed shell call from this event; a rerun keeps exactly one entry.
+    ours = [{"matcher": "Bash|PowerShell", "hooks": [
+        {"type": "command", "command": _cmd("claude-code", "PostToolUseFailure"), "async": True, "timeout": 60}]}]
+    for _ in range(2):
+        assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+        settings = json.loads((env["tmp"] / "managed-claude" / "managed-settings.json").read_text())
+        assert settings["hooks"]["PostToolUseFailure"] == ours
+
+
+def test_a_claude_code_install_from_before_post_tool_use_failure_is_not_tampered(env):
+    # An install written before the event was added still holds every hook it then wrote.
+    path = env["tmp"] / "managed-claude" / "managed-settings.json"
+    path.parent.mkdir(parents=True)
+    older = {k: v for k, v in setup_cmd._claude_hooks_config().items() if k != "PostToolUseFailure"}
+    path.write_text(json.dumps({"hooks": older}))
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    states = [k.get("install_state") for a, k in env["notified"] if a[1] == "claude-code"]
+    assert states == ["persisted"]
+    assert "PostToolUseFailure" in json.loads(path.read_text())["hooks"]
 
 
 def test_augment_rerun_adds_user_context_to_an_existing_install(env):
@@ -806,6 +850,27 @@ def test_clear_command_removes_the_codex_install(env, monkeypatch):
     assert not hooks_json.exists() or not any(_codex_registrations(env["home"]).values())
 
 
+def test_antigravity_binary_install_replaces_the_python_era_script_keeps_user_hooks_and_clears(env):
+    hooks_json = env["home"] / ".gemini" / "config" / "hooks.json"
+    script = env["home"] / ".gemini" / "antigravity-hooks" / "unbound.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("# python era\n")
+    lint = {"enabled": True, "Stop": [{"type": "command", "command": "./lint.sh"}]}
+    hooks_json.parent.mkdir(parents=True)
+    hooks_json.write_text(json.dumps({"lint": lint, "unbound": {"Stop": [
+        {"type": "command", "command": str(script)}]}}))
+    assert setup_cmd.run(["--api-key", "admin-key", "--tools", "antigravity"]) == 0
+    assert not script.exists()
+    doc = json.loads(hooks_json.read_text())
+    assert doc["lint"] == lint
+    assert doc["unbound"]["PreToolUse"][0]["hooks"][0]["command"] == f'"{BIN}" hook antigravity'
+    assert _states(env, "antigravity") == ["persisted"]
+    assert setup_cmd.run(["--api-key", "admin-key", "--tools", "antigravity"]) == 0
+    assert _states(env, "antigravity") == ["persisted", "persisted"]
+    assert clear_cmd.run([]) == 0
+    assert json.loads(hooks_json.read_text()) == {"lint": lint}
+
+
 def _without_hanging(fn, seconds=5):
     """Run fn, failing if anything in it blocks. Setup swallows per-tool errors,
     so the alarm is recorded rather than trusted to propagate."""
@@ -1212,6 +1277,30 @@ def test_skip_managed_settings_flag_is_accepted_by_the_parser(env):
     assert setup_cmd._parse_args(["--api-key", "k"])["skip_managed_settings"] is False
 
 
+def test_skip_cowork_flag_is_accepted_by_the_parser():
+    assert setup_cmd._parse_args(["--api-key", "k", "--skip-cowork"])["skip_cowork"] is True
+    assert setup_cmd._parse_args(["--api-key", "k"])["skip_cowork"] is False
+
+
+def test_the_old_include_cowork_flag_still_parses():
+    # Unknown flags exit 2, and commands copied from Configure before the default changed still carry it.
+    assert setup_cmd._parse_args(["--api-key", "k", "--include-cowork"]) is not None
+
+
+def test_cowork_capture_runs_by_default_before_the_steps_that_can_defer_claude_code(monkeypatch):
+    calls = []
+    fake = types.SimpleNamespace(
+        configure_cowork_content_capture=lambda: calls.append("cowork") or "skipped",
+        normalize_url=lambda url: url,
+        get_device_identifier=lambda: None)
+    monkeypatch.setattr(setup_cmd, "_module", lambda tool: fake)
+    assert setup_cmd._setup_claude_code(setup_cmd._parse_args(["--api-key", "k"]))[0] == "deferred"
+    assert calls == ["cowork"]
+    calls.clear()
+    setup_cmd._setup_claude_code(setup_cmd._parse_args(["--api-key", "k", "--skip-cowork"]))
+    assert calls == []
+
+
 # The discovery key is retired. Legacy Jamf policies still pass it to the binary,
 # so every form must parse and be ignored — an unknown argument exits 2 and fails
 # the whole enrollment.
@@ -1264,7 +1353,7 @@ def test_every_vendored_function_setup_cmd_calls_actually_exists():
 
     tree = ast.parse(source)
     modules = {}
-    for tool in ("claude-code", "codex", "copilot", "cursor", "augment"):
+    for tool in ("claude-code", "codex", "copilot", "cursor", "augment", "antigravity"):
         try:
             modules[tool] = load_mdm_setup_module(tool)
         except Exception:
@@ -1797,7 +1886,28 @@ def test_a_python_era_copilot_hook_behind_a_locked_folder_is_tampered(env, monke
         setup_cmd.run(["--api-key", "admin-key"])
     finally:
         hooks_dir.chmod(0o755)
+    # One report: why setup deferred, carrying the tamper it found (WEB-6392).
     assert _states(env, "copilot") == ["tampered"]
+    [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
+    assert (report["status"], report["reason"]) == ("deferred", "hook install failed for all users")
+
+
+def test_copilot_failing_for_one_of_two_users_is_deferred_not_configured(env, monkeypatch):
+    """The MDM script says the same: the failed user has no hook, so the tool isn't configured on this device."""
+    second = env["tmp"] / "home2"
+    second.mkdir()
+    monkeypatch.setattr(env["modules"]["copilot"], "get_all_user_homes",
+                        lambda: [(ME, env["home"]), (ME, second)])
+    monkeypatch.setattr(setup_cmd, "_tool_installed", lambda tool, homes: True)
+    real_install = setup_cmd._install_copilot_hooks_for_user
+    monkeypatch.setattr(setup_cmd, "_install_copilot_hooks_for_user",
+                        lambda m, u, home: False if home == second else real_install(m, u, home))
+
+    setup_cmd.run(["--api-key", "admin-key"])
+
+    [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
+    assert (report["status"], report["reason"]) == (
+        "deferred", "Installed Copilot hooks for 1 of 2 user(s) — 1 failed")
 
 
 @pytest.mark.parametrize("tool", ["claude-code", "augment_code"])
@@ -1881,6 +1991,171 @@ def test_clear_command_removes_the_shared_token(env, monkeypatch):
     for m in env["modules"].values():
         monkeypatch.setattr(m, "device_token_in_use", lambda home_dir: True, raising=False)
         monkeypatch.setattr(m, "remove_env_var_from_user",
-                            lambda u, h, name: removed.append(name) or "cleared")
+                            lambda u, h, name: removed.append(name) or "cleared", raising=False)
     assert clear_cmd.run([]) == 0
     assert "UNBOUND_DEVICE_TOKEN" in removed
+
+
+# --- Who removed it: the uninstall event and receipt `unbound-hook clear` leaves -----------------------
+
+TOOL_TYPES = ("claude-code", "cursor", "codex", "copilot", "augment_code", "antigravity")
+
+
+class _Stdin:
+    def isatty(self):
+        return False
+
+
+def _as_mdm(monkeypatch):
+    """An MDM agent's run: root, no sudo, no terminal."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sys, "stdin", _Stdin())
+    monkeypatch.delenv("SUDO_USER", raising=False)
+
+
+@pytest.mark.parametrize("argv", [["--initiated-by"], ["--initiated-by", "admin"], ["--force"]])
+def test_clear_refuses_an_argument_it_does_not_know(env, argv, capsys):
+    assert clear_cmd.run(argv) == 2
+    assert "Usage: unbound-hook clear [--debug] [--initiated-by mdm]" in capsys.readouterr().err
+    assert env["removal_events"] == []
+
+
+def test_an_mdm_clear_tells_the_backend_for_every_tool_before_it_deletes(env, monkeypatch):
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    managed = env["tmp"] / "managed-claude" / "managed-settings.json"
+    present = []
+    claude = env["modules"]["claude-code"]
+    real_clear = claude.clear_managed_hooks
+    monkeypatch.setattr(claude, "clear_managed_hooks",
+                        lambda: present.append(len(env["removal_events"])) or real_clear())
+    _as_mdm(monkeypatch)
+    assert managed.exists()
+
+    assert clear_cmd.run(["--initiated-by", "mdm"]) == 0
+
+    events = env["removal_events"]
+    assert present == [1], "claude-code's event went before its managed hooks were removed"
+    assert [body["tool_type"] for _, _, body, _ in events] == list(TOOL_TYPES)
+    assert {url for _, url, _, _ in events} == {"https://backend.getunbound.ai/api/v1/setup/removed/"}
+    assert {key for *_, key in events} == {"per-device-key"}
+    bodies = [body for _, _, body, _ in events]
+    assert {(b["initiated_by"], b["source"], b["command"], b["managed"], b["serial_number"]) for b in bodies} == {
+        ("mdm", "unbound_hook", "unbound-hook clear", True, "TESTSERIAL1")}
+    assert len({b["removal_id"] for b in bodies}) == 1, "one clear, one removal_id across its tools"
+    removals = env["tmp"] / "removals"
+    assert sorted(p.name for p in removals.iterdir()) == sorted(f"{t}.json" for t in TOOL_TYPES)
+    assert json.loads((removals / "codex.json").read_text()) == bodies[2]
+    assert not managed.exists()
+
+
+def test_a_clear_without_the_flag_is_a_user_removal(env, monkeypatch):
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    _as_mdm(monkeypatch)
+    assert clear_cmd.run([]) == 0
+    assert {body["initiated_by"] for _, _, body, _ in env["removal_events"]} == {"user"}
+
+
+def test_the_cli_s_variables_win_over_the_binary_s(env, monkeypatch):
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    monkeypatch.setenv("UNBOUND_CLEAR_SOURCE", "unbound_cli")
+    monkeypatch.setenv("UNBOUND_CLEAR_COMMAND", "unbound nuke")
+    monkeypatch.setenv("UNBOUND_REMOVAL_ID", "6f1c1d2e-9a4b-4c3d-8e7f-0a1b2c3d4e5f")
+    assert clear_cmd.run([]) == 0
+    assert {(b["source"], b["command"], b["removal_id"]) for _, _, b, _ in env["removal_events"]} == {
+        ("unbound_cli", "unbound nuke", "6f1c1d2e-9a4b-4c3d-8e7f-0a1b2c3d4e5f")}
+
+
+def test_a_bad_removal_id_is_replaced_once_for_the_whole_clear(env, monkeypatch):
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    monkeypatch.setenv("UNBOUND_REMOVAL_ID", "not-a-uuid")
+    assert clear_cmd.run([]) == 0
+    ids = {b["removal_id"] for _, _, b, _ in env["removal_events"]}
+    assert len(ids) == 1 and ids != {"not-a-uuid"}
+
+
+def test_a_failed_event_never_fails_the_clear(env, monkeypatch):
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    for m in env["modules"].values():
+        monkeypatch.setattr(m, "_removal_post", lambda *a: (_ for _ in ()).throw(OSError("network down")))
+    assert clear_cmd.run(["--initiated-by", "mdm"]) == 0
+    assert not (env["tmp"] / "managed-claude" / "managed-settings.json").exists()
+    assert len(list((env["tmp"] / "removals").iterdir())) == len(TOOL_TYPES), "the receipts still landed"
+
+
+def test_an_offline_backend_costs_one_timeout_for_the_whole_clear(env, monkeypatch):
+    """Each tool is its own module, so the first event that gets no answer marks the process offline."""
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    tried = []
+    for m in env["modules"].values():
+        monkeypatch.setattr(m, "_removal_post", lambda *a: tried.append(a) or 0)
+    _as_mdm(monkeypatch)
+    assert clear_cmd.run(["--initiated-by", "mdm"]) == 0
+    assert len(tried) == 1
+    assert len(list((env["tmp"] / "removals").iterdir())) == len(TOOL_TYPES), "the receipts still landed"
+
+
+def test_clear_takes_the_mdm_key_out_of_env_before_anything_runs(env, monkeypatch):
+    """The key is handed over in env; nothing clear starts (curl, launchctl, a user's fork) may inherit it."""
+    import subprocess
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    _as_mdm(monkeypatch)
+    monkeypatch.setenv("UNBOUND_MDM_KEY", "mdm-admin-key")
+    monkeypatch.setenv("UNBOUND_MDM_BACKEND_URL", "https://tenant.example/")
+    handed = ("UNBOUND_MDM_KEY", "UNBOUND_MDM_BACKEND_URL")
+    leaks = []
+    real_run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: (leaks.append(("subprocess", cmd[:1])) if any(
+        v in (k.get("env") or os.environ) for v in handed) else None) or real_run(cmd, *a, **k))
+    for m in env["modules"].values():
+        real_as_user = m._run_as_user
+        monkeypatch.setattr(m, "_run_as_user", lambda u, fn, *a, _f=real_as_user, **k: (
+            leaks.append(("as user", fn.__name__)) if any(v in os.environ for v in handed) else None)
+            or _f(u, fn, *a, **k))
+    assert clear_cmd.run(["--initiated-by", "mdm"]) == 0
+    assert leaks == []
+    events = env["removal_events"]
+    assert [(tool, url, key) for tool, url, _, key in events] == [
+        (t, "https://tenant.example/api/v1/setup/removed/", "mdm-admin-key") for t in env["modules"]], \
+        "each tool's module got the key and the admin's backend, and one event each with them"
+
+
+def test_binary_setup_re_posts_an_admin_receipt_with_the_mdm_key_first(env, monkeypatch):
+    removals = env["tmp"] / "removals"
+    removals.mkdir(mode=0o755)
+    admin = {"tool_type": "claude-code", "initiated_by": "mdm", "removal_id": "admin-removal"}
+    user = {"tool_type": "codex", "initiated_by": "user", "removal_id": "user-removal"}
+    for receipt in (admin, user):
+        path = removals / f"{receipt['tool_type']}.json"
+        path.write_text(json.dumps(receipt))
+        path.chmod(0o644)
+    order = []
+    for t, m in env["modules"].items():
+        monkeypatch.setattr(m, "_removal_post", lambda url, body, key, t=t: order.append(("removed", t, key, body)) or 200)
+        monkeypatch.setattr(m, "notify_setup_complete",
+                            lambda key, tool_type, **k: order.append(("complete", tool_type, key, k.get("removal"))) or True)
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    claude = [o for o in order if o[1] in ("claude-code",)]
+    assert claude == [("removed", "claude-code", "admin-key", admin), ("complete", "claude-code", "per-device-key", admin)]
+    assert ("complete", "codex", "per-device-key", user) in order
+    assert not any(o[0] == "removed" and o[1] == "codex" for o in order), "a user receipt is not re-posted"
+
+
+def test_binary_setup_sends_each_receipt_and_deletes_it_on_a_2xx(env, monkeypatch):
+    removals = env["tmp"] / "removals"
+    removals.mkdir(mode=0o755)
+    receipts = {}
+    for tool_type in ("claude-code", "augment_code"):
+        receipts[tool_type] = {"tool_type": tool_type, "initiated_by": "mdm", "removal_id": tool_type}
+        (removals / f"{tool_type}.json").write_text(json.dumps(receipts[tool_type]))
+        (removals / f"{tool_type}.json").chmod(0o644)
+    sent = []
+    for m in env["modules"].values():
+        # The backend takes claude-code's report and refuses augment's.
+        monkeypatch.setattr(m, "notify_setup_complete",
+                            lambda key, tool_type, **k: sent.append((tool_type, k.get("removal")))
+                            or tool_type == "claude-code")
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    assert dict(sent) == {"claude-code": receipts["claude-code"], "cursor": None, "codex": None,
+                          "copilot": None, "augment_code": receipts["augment_code"], "antigravity": None}
+    assert not (removals / "claude-code.json").exists()
+    assert (removals / "augment_code.json").exists(), "kept for the next run until the backend takes it"

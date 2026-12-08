@@ -2,6 +2,7 @@
 # Smoke-run both freshly built bundles on the runner (WEB-4789):
 #   * --version on each binary
 #   * a REAL tool+event hook dispatch that proves a vendored module loaded
+#   * SessionStart re-launches the binary itself (sync-skills) through sys.executable
 #   * if Rosetta is available, repeat --version under forced x86_64 so the
 #     Intel slice is proven to EXECUTE, not just exist in lipo output.
 # Usage: smoke-test.sh <dist-dir>
@@ -17,6 +18,14 @@ echo "--- unbound-hook --version"
 
 echo "--- unbound-discovery --version"
 "$discovery" --version
+
+# json falls back to its pure-Python parser without _json and nothing fails, the
+# hooks just parse transcripts about 8x slower.
+echo "--- unbound-hook bundles json's C parser (_json)"
+if [[ -z "$(find "$dist/unbound-hook" -name '_json*.so' -print -quit)" ]]; then
+  echo "FAIL: no _json extension in $dist/unbound-hook — json would run its pure-Python parser" >&2
+  exit 1
+fi
 
 # Real vendored-module dispatch — NOT just dispatcher boot.
 #
@@ -100,6 +109,31 @@ if ! grep -qxF 'https://127.0.0.1:9/v1/hooks/pretool' "$smoke_tmp/curl.log"; the
 fi
 if grep -qv '^https://127\.0\.0\.1:9/' "$smoke_tmp/curl.log"; then
   echo "FAIL: the hook requested a URL outside the recorded gateway (see log above)." >&2
+  exit 1
+fi
+
+# Self re-launch: SessionStart starts a detached `<this binary> sync-skills`
+# through sys.executable. A bundle whose sys.executable is not runnable
+# (Nuitka points it at <dist>/python) fails open, so only the child's own
+# request proves the re-launch worked: wait for its skills-sync URL in the log.
+echo "--- unbound-hook hook claude-code SessionStart (sync-skills re-launch)"
+: > "$smoke_tmp/curl.log"
+session_start='{"hook_event_name":"SessionStart","source":"startup","session_id":"ci-smoke"}'
+out="$(printf '%s' "$session_start" | env -u UNBOUND_GATEWAY_URL -u UNBOUND_DEVICE_TOKEN -u UNBOUND_CLAUDE_API_KEY \
+  HOME="$smoke_tmp/home" PATH="$smoke_tmp/bin:/usr/bin:/bin" \
+  SMOKE_CURL_LOG="$smoke_tmp/curl.log" "$hook" hook claude-code SessionStart)"
+echo "$out"
+synced=false
+for _ in $(seq 1 30); do
+  if grep -qxF 'https://127.0.0.1:9/v1/hooks/skills/sync' "$smoke_tmp/curl.log"; then
+    synced=true
+    break
+  fi
+  sleep 1
+done
+cat "$smoke_tmp/curl.log"
+if [[ "$synced" != true ]]; then
+  echo "FAIL: SessionStart did not re-launch '$hook sync-skills', so org skills would never sync on devices." >&2
   exit 1
 fi
 

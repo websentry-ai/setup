@@ -6,39 +6,72 @@ flag, per-user copilot hooks, cursor restart) — those writers operate on the
 same files whether the registered command was python or the binary — then
 removes the legacy per-user remote-fetch discovery LaunchAgents.
 
+Each clear_setup() first tells the backend who removed its tool and leaves a
+receipt for the next setup run. --initiated-by mdm marks an MDM agent's
+unattended run as an admin removal.
+
 Parity note: like the python --clear, this does NOT remove
 ~/.unbound/config.json. The pkg-owned system LaunchDaemon is left to the
 pkg's own uninstall.
 """
 
+import os
 import sys
+import uuid
 
 from ._loader import load_mdm_setup_module
 from . import migration
 
-CLEAR_TOOLS = ("claude-code", "cursor", "codex", "copilot", "augment")
+CLEAR_TOOLS = ("claude-code", "cursor", "codex", "copilot", "augment", "antigravity")
+USAGE = "Usage: unbound-hook clear [--debug] [--initiated-by mdm]"
+
+
+def _bad_argument(argv):
+    """The first argument clear doesn't take, or None. --initiated-by takes mdm or user."""
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--initiated-by" and i + 1 < len(argv) and argv[i + 1] in ("mdm", "user"):
+            i += 2
+        elif argv[i] == "--debug":
+            i += 1
+        else:
+            return argv[i]
+    return None
+
+
+def _set_removal_env() -> None:
+    """Every tool's clear reports the same removal: the CLI's values when it ran this, else the binary's."""
+    os.environ.setdefault("UNBOUND_CLEAR_SOURCE", "unbound_hook")
+    os.environ.setdefault("UNBOUND_CLEAR_COMMAND", "unbound-hook clear")
+    try:
+        uuid.UUID(os.environ.get("UNBOUND_REMOVAL_ID", ""))
+    except ValueError:
+        os.environ["UNBOUND_REMOVAL_ID"] = str(uuid.uuid4())
 
 
 def run(argv) -> int:
-    for a in argv:
-        if a != "--debug":
-            print(f"Unknown argument: {a}", file=sys.stderr)
-            print("Usage: unbound-hook clear [--debug]", file=sys.stderr)
-            return 2
-
     m0 = load_mdm_setup_module("claude-code")
+    # The MDM admin key and its backend a wrapper handed over, out of env before anything forks or runs.
+    mdm_key, mdm_backend = m0.take_mdm_key()
+    bad = _bad_argument(argv)
+    if bad is not None:
+        print(f"Unknown argument: {bad}", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        return 2
+
     if not m0.check_admin_privileges():
         print("unbound-hook clear requires administrator/root privileges. Re-run with sudo.",
               file=sys.stderr)
         return 1
 
+    _set_removal_env()
     failures = []
     for tool in CLEAR_TOOLS:
         print(f"\n{'=' * 60}\n[{tool}] clear\n{'=' * 60}")
         try:
             m = load_mdm_setup_module(tool)
             m.DEBUG = True
-            m.clear_setup()
+            m.clear_setup(argv=argv, mdm_key=mdm_key, mdm_backend=mdm_backend)
         except SystemExit:
             failures.append(tool)
         except Exception as e:

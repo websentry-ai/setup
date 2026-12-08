@@ -21,6 +21,7 @@ TOOL_PY = {
     "copilot": REPO / "copilot" / "hooks" / "unbound.py",
     "codex": REPO / "codex" / "hooks" / "unbound.py",
     "augment": REPO / "augment" / "hooks" / "unbound.py",
+    "antigravity": REPO / "antigravity" / "hooks" / "unbound.py",
 }
 
 
@@ -31,6 +32,12 @@ def _run(cmd, payload, home, extra_env=None, stdin_close=False):
     env.setdefault("UNBOUND_GATEWAY_URL", "http://127.0.0.1:9")
     env.pop("UNBOUND_HOOK_FROZEN", None)
     env.pop("UNBOUND_DEVICE_TOKEN", None)
+    env.pop("UNBOUND_CLAUDE_API_KEY", None)
+    env.pop("UNBOUND_CURSOR_API_KEY", None)
+    env.pop("UNBOUND_COPILOT_API_KEY", None)
+    env.pop("UNBOUND_CODEX_API_KEY", None)
+    env.pop("UNBOUND_AUGMENT_API_KEY", None)
+    env.pop("UNBOUND_ANTIGRAVITY_API_KEY", None)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -55,6 +62,27 @@ def run_binary(args, payload, home, extra_env=None, stdin_close=False):
     if not BUILT_BINARY.exists():
         pytest.skip(f"built binary not found at {BUILT_BINARY}; run binary/build.sh")
     return _run([str(BUILT_BINARY)] + args, payload, home, extra_env, stdin_close)
+
+
+@pytest.fixture(autouse=True)
+def _removals_stay_in_the_sandbox(tmp_path_factory, monkeypatch):
+    """Every vendored module keeps its removal receipts in a sandbox, and no test inherits the clear's
+    removal variables."""
+    from unbound_hook import _loader
+    for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID", "UNBOUND_REMOVAL_OFFLINE"):
+        monkeypatch.delenv(name, raising=False)
+    removals = str(tmp_path_factory.mktemp("removals"))
+    for module in list(_loader._cache.values()):
+        if hasattr(module, "REMOVALS_DIR"):
+            monkeypatch.setattr(module, "REMOVALS_DIR", removals)
+    real_load = _loader._load
+
+    def load(path, module_name):
+        module = real_load(path, module_name)
+        if hasattr(module, "REMOVALS_DIR") and module.REMOVALS_DIR is None:
+            module.REMOVALS_DIR = removals  # first loaded during this test
+        return module
+    monkeypatch.setattr(_loader, "_load", load)
 
 
 @pytest.fixture

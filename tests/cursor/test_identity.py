@@ -288,7 +288,9 @@ class TestBuildAccountIdentity(unittest.TestCase):
         self.assertIsNone(result["auth_mode"])   # cursor has no auth_mode
 
     def test_keys_limited_to_identity_fields(self):
-        result = unbound.build_account_identity()
+        # The serial is read from a machine-wide cache, so pin it rather than depend on which test wrote it first.
+        with patch.object(unbound, "_device_serial", return_value="C02TESTSERIAL"):
+            result = unbound.build_account_identity()
         self.assertEqual(
             set(result.keys()),
             {"org_id", "plan", "auth_mode", "email_domain",

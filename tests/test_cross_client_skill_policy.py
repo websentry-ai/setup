@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tests.conftest import tool_module
 
@@ -135,6 +135,7 @@ class CrossClientSkillLifecycleTests(unittest.TestCase):
                 api_key, payload = request.call_args.args
                 self.assertEqual(api_key, "secret")
                 self.assertEqual(payload["installed"][0]["slug"], "old")
+                self.assertEqual(payload["app_label"], name)
                 self.assertTrue((self.root / "unbound-secure-sql" / "SKILL.md").exists())
                 self.assertFalse((self.root / "unbound-old").exists())
             self._reset_root()
@@ -158,6 +159,25 @@ class CrossClientSkillLifecycleTests(unittest.TestCase):
                 )
                 self.assertFalse((self.root / "unbound-secure-sql").exists())
             self._reset_root()
+
+    def test_sync_request_posts_over_curl_and_reads_the_plan(self):
+        plan = {"install": [], "remove": ["old"]}
+        for name, module in CLIENTS.items():
+            with self.subTest(client=name):
+                ok = MagicMock(returncode=0, stdout=json.dumps(plan).encode())
+                with patch.object(module.subprocess, "run", return_value=ok) as run:
+                    self.assertEqual(module._request_skill_sync("secret", {"app_label": name}), plan)
+                argv = run.call_args.args[0]
+                config = run.call_args.kwargs["input"].decode()
+                self.assertIn("curl", argv)
+                self.assertIn("--max-filesize", argv)
+                self.assertFalse(any("secret" in arg for arg in argv))
+                self.assertIn('header = "Authorization: Bearer secret"', config)
+                self.assertIn('data-binary = "{\\"app_label\\": \\"%s\\"}"' % name, config)
+
+                failed = MagicMock(returncode=22, stdout=b"")
+                with patch.object(module.subprocess, "run", return_value=failed):
+                    self.assertIsNone(module._request_skill_sync("secret", {}))
 
     def test_sync_failure_logs_never_include_the_api_key(self):
         for name, module in CLIENTS.items():

@@ -586,6 +586,16 @@ class TestSkillsSync(ProcessPreToolUseSkillBase):
         sent = json.loads(run.call_args.kwargs["input"].decode())
         expected = hashlib.sha256((directory / "SKILL.md").read_bytes()).hexdigest()
         self.assertEqual(sent["installed"], [{"slug": "secure-sql", "sha256": expected}])
+        self.assertEqual(sent["app_label"], "claude-code")
+
+    def test_the_cowork_label_reaches_the_child_request(self):
+        with patch.object(unbound.subprocess, "Popen") as popen:
+            unbound._dispatch_skills_sync("test-key", "cowork")
+        with patch.dict(os.environ, popen.call_args[1]["env"]):
+            run = self._sync({"install": [], "remove": []})
+
+        sent = json.loads(run.call_args.kwargs["input"].decode())
+        self.assertEqual(sent["app_label"], "cowork")
 
     def test_a_failed_request_changes_nothing(self):
         directory = self._managed("keep-me")
