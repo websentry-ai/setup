@@ -48,6 +48,7 @@ def test_every_tool_s_clear_is_marked_as_the_mdm_s(monkeypatch):
     monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--clear"])
     assert onboard.main() == 0
+    assert calls.pop(onboard.BROWSER_EXTENSION[0]) == ["--clear"]  # it is not an MDM tool script
     assert len(calls) == len(onboard.TOOLS) + 1  # pi's clear always runs
     assert all(args == ["--clear", "--initiated-by", "mdm"] for args in calls.values()), calls
 
@@ -73,6 +74,8 @@ def test_each_clear_gets_the_admin_key_in_env_never_argv(monkeypatch, argv, hand
     monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py"] + argv)
     assert onboard.main() == 0
+    # The extension's clear reports nothing to the backend, so it gets no admin key.
+    assert seen.pop(onboard.BROWSER_EXTENSION[0]) == (["--clear"], None, None, None)
     assert len(seen) == len(onboard.TOOLS) + 1
     # (argv, the key and backend in the child's env, the key left in onboard's own env for other children)
     assert all(v == (["--clear", "--initiated-by", "mdm"], key, backend, None) for v in seen.values()), seen
@@ -163,6 +166,50 @@ def test_skip_cowork_passes_through_to_every_tool():
     assert "--skip-cowork" in mdm_args
     assert onboard.tool_arguments(mdm_args, True, True, False) == mdm_args
     assert onboard.tool_arguments(mdm_args, False, False, False) == mdm_args
+
+
+def _run_with_extension(monkeypatch, argv, extension_ok=True):
+    calls = {}
+    name, url = onboard.BROWSER_EXTENSION
+    monkeypatch.setenv("UNBOUND_API_KEY", "AMBIENT")
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda tool, tool_url, args, env=None: (
+        calls.setdefault(tool, (tool_url, args, env)) and (tool != name or extension_ok)))
+    monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, backend: None)
+    monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py"] + argv)
+    return onboard.main(), calls, name, url
+
+
+@pytest.mark.parametrize("argv, extension_args", [
+    (["--api-key", "MDM-KEY", "--include-browser-extension"], []),
+    (["--include-browser-extension", "--api-key", "MDM-KEY", "--backfill"], []),
+    (["--clear", "--include-browser-extension"], ["--clear"]),
+    (["--clear"], ["--clear"]),  # every clear removes it, flag or not
+    (["--clear", "--api-key", "MDM-KEY"], ["--clear"]),
+])
+def test_the_flag_runs_the_extension_installer_with_no_key(monkeypatch, argv, extension_args):
+    code, calls, name, url = _run_with_extension(monkeypatch, argv)
+    assert code == 0
+    ext_url, ext_args, ext_env = calls.pop(name)
+    # The installer writes any key it is given as every user's device token.
+    assert (ext_url, ext_args) == (url, extension_args)
+    assert "UNBOUND_API_KEY" not in ext_env and "UNBOUND_MDM_KEY" not in ext_env
+    assert all("--include-browser-extension" not in args for _url, args, _env in calls.values()), calls
+
+
+def test_without_the_flag_an_install_never_runs_the_extension_installer(monkeypatch, capsys):
+    code, calls, name, _url = _run_with_extension(monkeypatch, ["--api-key", "MDM-KEY"])
+    assert code == 0
+    assert name not in calls
+    assert name not in capsys.readouterr().out
+
+
+def test_a_failed_extension_step_fails_the_run(monkeypatch, capsys):
+    code, _calls, name, _url = _run_with_extension(
+        monkeypatch, ["--api-key", "K", "--include-browser-extension"], extension_ok=False)
+    assert code == 1
+    assert f"failure(s): {name}" in capsys.readouterr().out
 
 
 def test_skip_managed_settings_is_still_appended_only_where_declared():

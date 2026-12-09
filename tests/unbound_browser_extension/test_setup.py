@@ -405,3 +405,26 @@ class TestRestartChrome:
             assert SETUP.restart_chrome() is False
         run.assert_not_called()
         assert "next time it restarts" in capsys.readouterr().out
+
+
+class TestOutput:
+    def _quiet(self, monkeypatch, argv, changed):
+        monkeypatch.setattr(SETUP, "check_admin_privileges", lambda: True)
+        monkeypatch.setattr(SETUP, "_system", lambda: "linux")
+        monkeypatch.setattr(SETUP, "install_host", lambda system: changed)
+        monkeypatch.setattr(SETUP, "remove_host", lambda system: changed)
+        monkeypatch.setattr(SETUP, "set_policy", lambda system, add: changed)
+        monkeypatch.setattr(SETUP, "restart_chrome", lambda: True)
+        monkeypatch.setattr(SETUP, "DEBUG", False)
+        monkeypatch.setattr(SETUP.sys, "argv", ["setup.py"] + argv)
+        return SETUP.main()
+
+    def test_an_install_prints_one_line(self, monkeypatch, capsys):
+        assert self._quiet(monkeypatch, [], changed=True) is True
+        assert capsys.readouterr().out == "✅ Unbound extension installed\n"
+
+    def test_a_clear_prints_one_line_only_when_it_removed_something(self, monkeypatch, capsys):
+        assert self._quiet(monkeypatch, ["--clear"], changed=True) is True
+        assert capsys.readouterr().out == "✅ Unbound extension removed\n"
+        assert self._quiet(monkeypatch, ["--clear"], changed=False) is True
+        assert capsys.readouterr().out == ""

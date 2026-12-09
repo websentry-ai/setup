@@ -662,7 +662,7 @@ def restart_chrome() -> bool:
             prefix = ["launchctl", "asuser", str(pwd.getpwnam(user).pw_uid), "sudo", "-u", user]
         if not _chrome_running(user):
             return True
-        print("\nRestarting Chrome...")
+        debug_print("Restarting Chrome")
         subprocess.run(prefix + ["osascript", "-e", f'quit app "{CHROME_APP}"'], capture_output=True, timeout=30)
         for _ in range(20):
             if not _chrome_running(user):
@@ -673,7 +673,7 @@ def restart_chrome() -> bool:
             return False
         subprocess.run(prefix + ["open", "-a", CHROME_APP, "--args", "--restore-last-session"],
                        capture_output=True, timeout=30)
-        print("✅ Chrome restarted")
+        debug_print("Chrome restarted")
         return True
     except Exception as e:
         debug_print(f"Chrome restart failed: {e}")
@@ -682,22 +682,23 @@ def restart_chrome() -> bool:
 
 
 def clear_setup() -> bool:
-    print("=" * 60)
-    print("Unbound Browser Extension - Clearing Setup")
-    print("=" * 60)
     if not check_admin_privileges():
         print("❌ This script requires administrator/root privileges")
         return False
     system = _system()
-    ok = True
+    ok, removed = True, False
     for label, step in (("Chrome policy", lambda: set_policy(system, False)),
                         ("native host", lambda: remove_host(system))):
         try:
-            print(f"✅ Removed {label}" if step() else f"{label}: nothing to remove")
+            done = step()
+            debug_print(f"Removed {label}" if done else f"{label}: nothing to remove")
+            removed = removed or done
         except Exception as e:
             print(f"❌ Could not remove {label}: {e}")
             ok = False
-    print("\nChrome removes the extension when it next reads its policy.")
+    # Silent when nothing was installed, so a clear on a device without the extension prints nothing.
+    if ok and removed:
+        print("✅ Unbound extension removed")
     return ok
 
 
@@ -718,9 +719,6 @@ def main():
     if "--clear" in args:
         return clear_setup()
 
-    print("=" * 60)
-    print("Unbound Browser Extension - Setup")
-    print("=" * 60)
     system = _system()
     if system not in ("darwin", "linux", "windows"):
         print(f"❌ Unsupported operating system: {system}")
@@ -738,25 +736,23 @@ def main():
         if written < users:
             print(f"⚠️  Wrote ~/.unbound/config.json for {written} of {users} user(s)")
         else:
-            print(f"✅ Device token written for {written} user(s)")
+            debug_print(f"Device token written for {written} user(s)")
 
     try:
         install_host(system)
-        print(f"✅ Native host installed: {manifest_path(system)}")
+        debug_print(f"Native host installed: {manifest_path(system)}")
     except Exception as e:
         print(f"❌ Could not install the native host: {e}")
         return False
 
     try:
         changed = set_policy(system, True)
-        print("✅ Chrome force-installs the Unbound extension")
+        debug_print("Chrome policy set")
     except Exception as e:
         print(f"❌ Could not set the Chrome policy: {e}")
         return False
 
-    print("\n" + "=" * 60)
-    print("Setup Complete!")
-    print("=" * 60)
+    print("✅ Unbound extension installed")
     if changed:
         restart_chrome()
     return True
