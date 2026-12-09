@@ -967,6 +967,22 @@ def test_b23_a_gh_call_names_the_repository_on_the_host_it_reached(tool, account
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b24_a_gh_call_names_no_repository_it_did_not_act_on(tool, accounts, gateway):
+    """`owner`/`name` fields name a repository only in a GraphQL call; a bare REPO is the signed-in user's, which can't
+    be read offline; `gh repo set-default` picks the checkout remote ahead of gh's name order."""
+    _git(accounts['project'], accounts['home'], 'config', 'remote.backup.gh-resolved', 'base')
+    expected = {
+        'gh api user -X GET -f owner=acme -f name=app': None,
+        'gh repo view scratch': None,
+        'gh repo delete scratch --yes': None,
+        'gh pr create --title ship --body done': 'acme-backup/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

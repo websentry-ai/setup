@@ -2152,12 +2152,36 @@ function callRepo(args, env) {
   }
   return env("GH_REPO");
 }
+var REPO_OPERAND = /* @__PURE__ */ new Set([
+  "view",
+  "delete",
+  "archive",
+  "unarchive",
+  "edit",
+  "sync",
+  "clone",
+  "fork",
+  "set-default"
+]);
+function bareOperand(args) {
+  const [group, after] = subcommand(args);
+  const [action, rest] = subcommand(after);
+  if (group !== "repo" || !REPO_OPERAND.has(action)) return false;
+  for (let at = 0; at < rest.length; at++) {
+    const arg = rest[at];
+    const before = at > 0 ? rest[at - 1] : "";
+    if (arg === "--") return false;
+    if (arg.startsWith("-") || before.startsWith("-") && !before.includes("=") && !SWITCHES.has(before)) continue;
+    return !arg.includes("/");
+  }
+  return false;
+}
 function onCheckout(args) {
   const [group, after] = subcommand(args);
   const action = subcommand(after)[0];
   return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
-function checkoutRemote(remotes) {
+function checkoutRemotes(remotes) {
   const urls = /* @__PURE__ */ new Map();
   for (const line of (remotes ?? "").split(/\r?\n/)) {
     const tab = line.indexOf("	");
@@ -2167,13 +2191,12 @@ function checkoutRemote(remotes) {
   }
   const named = REMOTE_ORDER.filter((name) => urls.has(name));
   const ordered = [...named, ...[...urls.keys()].filter((name) => !REMOTE_ORDER.includes(name)).sort()];
-  return ordered[0] === void 0 ? void 0 : urls.get(ordered[0]);
+  return ordered.map((name) => [name, urls.get(name)]);
 }
 function remoteParts(url) {
   const host = hostOf(url);
-  const repo = remoteRepoOf(url);
-  if (host === void 0 || repo === void 0) return void 0;
-  return [host, !url.includes("://") || url.trim().startsWith("ssh://"), repo];
+  if (host === void 0) return void 0;
+  return [host, !url.includes("://") || url.trim().startsWith("ssh://"), remoteRepoOf(url)];
 }
 async function apiRepo(args, after, env, checkout) {
   const fields = /* @__PURE__ */ new Map();
@@ -2214,7 +2237,7 @@ async function apiRepo(args, after, env, checkout) {
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
-  else if (owner !== void 0 && name !== void 0) repo = repoText([host, fill(owner), fill(name)]);
+  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0) repo = repoText([host, fill(owner), fill(name)]);
   return repo === void 0 ? void 0 : [repo, fromCheckout];
 }
 function endpointRepo(endpoint2, host) {
@@ -2230,6 +2253,7 @@ function apiHost(args, env) {
 async function ghRepoOf(args, env, checkout) {
   const [group, after] = subcommand(args);
   if (group === "api") return apiRepo(args, after, env, checkout);
+  if (bareOperand(args)) return void 0;
   const [named, readable] = callRepo(args, env);
   if (!readable) return void 0;
   if (named !== void 0) {
@@ -2549,7 +2573,9 @@ async function run(argv, state, keepMs = 0) {
     if (remaining <= 0) return void 0;
     let [file, ...args] = argv;
     if (file === void 0) return void 0;
-    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v")) return void 0;
+    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 5 && args[2] === "config" && args[3] === "--get" && /^remote\..+\.gh-resolved$/.test(args[4] ?? ""))) {
+      return void 0;
+    }
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join6(tmpdir2(), "unbound-ssh-"));
       const end2 = argv.indexOf("--");
@@ -5883,13 +5909,29 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
 }
 async function checkoutRepo(cwd, state) {
   if (cwd === void 0) return void 0;
-  if (!state.remotes.has(cwd)) state.remotes.set(cwd, await run(["git", "-C", cwd, "remote", "-v"], state));
-  const url = checkoutRemote(state.remotes.get(cwd));
+  const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
+  let url = remotes[0]?.[1];
+  let resolved;
+  for (const [name, remoteUrl] of remotes) {
+    const found = (await lookupOnce(["git", "-C", cwd, "config", "--get", `remote.${name}.gh-resolved`], state) ?? "").trim();
+    if (/[\s\x00-\x1f]/.test(found)) return void 0;
+    if (found !== "") {
+      [url, resolved] = [remoteUrl, found];
+      break;
+    }
+  }
   const parts = url === void 0 ? void 0 : remoteParts(url);
   if (parts === void 0) return void 0;
-  const [host, ssh, [owner, name]] = parts;
+  const [host, ssh, fromUrl] = parts;
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
-  return !ssh || mapped.includes(".") ? [mapped, owner, name] : void 0;
+  if (ssh && !mapped.includes(".")) return void 0;
+  const repo = resolved !== void 0 && resolved !== "base" ? resolved.split("/") : fromUrl;
+  return repo?.length === 2 ? [mapped, repo[0], repo[1]] : void 0;
+}
+async function lookupOnce(argv, state) {
+  const key = argv.join("\0");
+  if (!state.remotes.has(key)) state.remotes.set(key, await run(argv, state));
+  return state.remotes.get(key);
 }
 
 // packages/pi/src/agentEnd.ts

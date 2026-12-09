@@ -10276,6 +10276,12 @@ _ACCOUNT_GH_REMOTE_ORDER = ('upstream', 'github', 'origin')
 
 def _account_gh_remote_url(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
     """The URL of the remote gh takes as the checkout's repository; None when the checkout has none or can't be read."""
+    remotes = _account_gh_remotes(cwd, env, state)
+    return remotes[0][1] if remotes else None
+
+
+def _account_gh_remotes(cwd: Optional[str], env: Dict, state: Dict) -> List[tuple]:
+    """The checkout's (remote, fetch URL) pairs in gh's order; empty when it has none or can't be read."""
     out = _account_once(state, ('gh-remotes', cwd, _account_env_key(env)),
                         lambda: _account_run(['git', 'remote', '-v'], cwd, env, state))
     urls = {}
@@ -10285,7 +10291,7 @@ def _account_gh_remote_url(cwd: Optional[str], env: Dict, state: Dict) -> Option
             urls.setdefault(name, rest[:-len(' (fetch)')])
     named = [name for name in _ACCOUNT_GH_REMOTE_ORDER if name in urls]
     ordered = named + sorted(name for name in urls if name not in _ACCOUNT_GH_REMOTE_ORDER)
-    return urls[ordered[0]] if ordered else None
+    return [(name, urls[name]) for name in ordered]
 
 
 def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
@@ -10363,6 +10369,8 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
     group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
     if group == 'api':
         return _account_gh_api_repo(args, after, env, cwd, state)
+    if _account_gh_bare_operand(args):
+        return None
     named, readable = _account_gh_repo(args, env)
     if not readable:
         return None
@@ -10374,10 +10382,31 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
     return (text, checkout) if text else None
 
 
+# `gh repo` actions whose operand is the repository; gh reads one without a slash as the signed-in user's.
+_ACCOUNT_GH_REPO_OPERAND = frozenset({'view', 'delete', 'archive', 'unarchive', 'edit', 'sync', 'clone', 'fork',
+                                      'set-default'})
+
+
+def _account_gh_bare_operand(args: List[str]) -> bool:
+    """Whether a `gh repo` call names its repository as a bare REPO, whose owner can't be read offline."""
+    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+    action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
+    if group != 'repo' or action not in _ACCOUNT_GH_REPO_OPERAND:
+        return False
+    for at, arg in enumerate(rest):
+        before = rest[at - 1] if at else ''
+        if arg == '--':
+            return False
+        if arg.startswith('-') or (before.startswith('-') and '=' not in before and before not in _ACCOUNT_GH_SWITCHES):
+            continue
+        return '/' not in arg
+    return False
+
+
 def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Optional[str],
                          state: Dict) -> Optional[tuple]:
-    """The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields: an endpoint
-    without placeholders is a path gh sends as it is, which may name a repository or none."""
+    """The repository a `gh api` call names, only through gh's placeholders or a GraphQL call's `owner` and `name`
+    fields: an endpoint without placeholders is a path gh sends as it is, which may name a repository or none."""
     fields, endpoint, typed_values = {}, None, []
     for at, arg in enumerate(after):
         before = after[at - 1] if at else ''
@@ -10414,7 +10443,7 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
             return None
     if templated:
         repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
-    elif 'owner' in fields and 'name' in fields:
+    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields:
         owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
         repo = _account_gh_repo_text(host, owner, name)
     else:
@@ -10461,14 +10490,24 @@ def _account_gh_named_repo(named: str, env: Dict) -> Optional[tuple]:
 
 def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
     """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read."""
-    url = _account_gh_remote_url(cwd, env, state)
+    remotes = _account_gh_remotes(cwd, env, state)
+    url, resolved = (remotes[0][1], None) if remotes else (None, None)
+    for name, remote_url in remotes:
+        # `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
+        found, readable = _account_git_config('remote.%s.gh-resolved' % name, cwd, env, state)
+        if not readable:
+            return None
+        if found:
+            url, resolved = remote_url, found
+            break
     host = _account_host_of(url) if url else None
     if host and ('://' not in url or url.startswith('ssh://')):
         # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
         host = _transfer_ssh_hostname(host, [], cwd, state)[0]
         host = host if '.' in host else None
-    repo = _account_repo_of(url) if host else None
-    return (host,) + tuple(repo.split('/', 1)) if repo else None
+    repo = (resolved if resolved != 'base' else None) or (_account_repo_of(url) if host else None)
+    parts = repo.split('/') if host and repo else []
+    return (host, parts[0], parts[1]) if len(parts) == 2 else None
 
 
 def _account_gh_repo_text(host: str, owner: str, name: str) -> Optional[str]:

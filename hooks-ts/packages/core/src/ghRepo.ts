@@ -172,6 +172,25 @@ function callRepo(args: readonly string[], env: EnvReader): [string | undefined,
   return env("GH_REPO");
 }
 
+// `gh repo` actions whose operand is the repository; gh reads one without a slash as the signed-in user's.
+const REPO_OPERAND: ReadonlySet<string> = new Set(["view", "delete", "archive", "unarchive", "edit", "sync", "clone",
+  "fork", "set-default"]);
+
+/** Whether a `gh repo` call names its repository as a bare REPO, whose owner can't be read offline. */
+function bareOperand(args: readonly string[]): boolean {
+  const [group, after] = subcommand(args);
+  const [action, rest] = subcommand(after);
+  if (group !== "repo" || !REPO_OPERAND.has(action)) return false;
+  for (let at = 0; at < rest.length; at++) {
+    const arg = rest[at] as string;
+    const before = at > 0 ? rest[at - 1] as string : "";
+    if (arg === "--") return false;
+    if (arg.startsWith("-") || (before.startsWith("-") && !before.includes("=") && !SWITCHES.has(before))) continue;
+    return !arg.includes("/");
+  }
+  return false;
+}
+
 /** Whether a gh call that names no repository acts on the checkout's: `gh repo list`, `create`, `clone` and the
  *  template lookups act on none. */
 function onCheckout(args: readonly string[]): boolean {
@@ -180,8 +199,8 @@ function onCheckout(args: readonly string[]): boolean {
   return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 
-/** The URL of the remote gh takes as the checkout's repository, from `git remote -v` output. */
-export function checkoutRemote(remotes: string | undefined): string | undefined {
+/** The checkout's [remote, fetch URL] pairs in gh's order, from `git remote -v` output. */
+export function checkoutRemotes(remotes: string | undefined): [string, string][] {
   const urls = new Map<string, string>();
   for (const line of (remotes ?? "").split(/\r?\n/)) {
     const tab = line.indexOf("\t");
@@ -191,19 +210,18 @@ export function checkoutRemote(remotes: string | undefined): string | undefined 
   }
   const named = REMOTE_ORDER.filter((name) => urls.has(name));
   const ordered = [...named, ...[...urls.keys()].filter((name) => !REMOTE_ORDER.includes(name)).sort()];
-  return ordered[0] === undefined ? undefined : urls.get(ordered[0]);
+  return ordered.map((name) => [name, urls.get(name) as string]);
 }
 
-/** [host, whether ssh must map it], and the owner/repo, of a checkout's remote URL; undefined when unreadable. */
-export function remoteParts(url: string): [host: string, ssh: boolean, repo: [string, string]] | undefined {
+/** [host, whether ssh must map it, the owner/repo] of a checkout's remote URL; undefined when it names no host. */
+export function remoteParts(url: string): [host: string, ssh: boolean, repo: [string, string] | undefined] | undefined {
   const host = hostOf(url);
-  const repo = remoteRepoOf(url);
-  if (host === undefined || repo === undefined) return undefined;
-  return [host, !url.includes("://") || url.trim().startsWith("ssh://"), repo];
+  if (host === undefined) return undefined;
+  return [host, !url.includes("://") || url.trim().startsWith("ssh://"), remoteRepoOf(url)];
 }
 
-/** The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields: an endpoint
- *  without placeholders is a path gh sends as it is, which may name a repository or none. */
+/** The repository a `gh api` call names, only through gh's placeholders or a GraphQL call's `owner` and `name`
+ *  fields: an endpoint without placeholders is a path gh sends as it is, which may name a repository or none. */
 async function apiRepo(
   args: readonly string[], after: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
 ): Promise<[string, boolean] | undefined> {
@@ -249,7 +267,7 @@ async function apiRepo(
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint as string, true]), host);
-  else if (owner !== undefined && name !== undefined) repo = repoText([host, fill(owner), fill(name)]);
+  else if (endpoint === "graphql" && owner !== undefined && name !== undefined) repo = repoText([host, fill(owner), fill(name)]);
   return repo === undefined ? undefined : [repo, fromCheckout];
 }
 
@@ -274,6 +292,7 @@ export async function ghRepoOf(
 ): Promise<[string, boolean] | undefined> {
   const [group, after] = subcommand(args);
   if (group === "api") return apiRepo(args, after, env, checkout);
+  if (bareOperand(args)) return undefined;
   const [named, readable] = callRepo(args, env);
   if (!readable) return undefined;
   if (named !== undefined) {

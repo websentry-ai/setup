@@ -12,7 +12,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from "node:path";
 
 import { defaultExecFile, probeToolPath, type ExecFileLike } from "./accountIdentity.ts";
-import { checkoutRemote, ghRepoOf, remoteParts, type EnvReader, type GhRepo } from "./ghRepo.ts";
+import { checkoutRemotes, ghRepoOf, remoteParts, type EnvReader, type GhRepo } from "./ghRepo.ts";
 
 export type AddressKind = "private" | "public" | "loopback" | "link_local" | "cgnat" | "unresolved";
 
@@ -344,7 +344,7 @@ interface State {
   /** Whether each curl or wget default config read this turn names an unsafe setting, wget's keyed wgetrc:<path>. */
   curlrc: Map<string, boolean>;
   resolvConf: string;
-  /** Each folder's `git remote -v` output once read this turn. */
+  /** Each git lookup's output once read this turn: a folder's remotes and their gh-resolved settings. */
   remotes: Map<string, string | undefined>;
   /** The resolver's search suffixes once read, and the full name each name without a dot was completed to. */
   search?: readonly string[];
@@ -370,8 +370,11 @@ async function run(argv: string[], state: State, keepMs = 0): Promise<string | u
     if (remaining <= 0) return undefined;
     let [file, ...args] = argv;
     if (file === undefined) return undefined;
-    // `git -C <folder> remote -v` only: the prefix alone would let any git subcommand through.
-    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v")) return undefined;
+    // `git -C <folder> remote -v` and one remote's gh-resolved only: the prefix alone would let any git subcommand through.
+    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v")
+      && !(args.length === 5 && args[2] === "config" && args[3] === "--get" && /^remote\..+\.gh-resolved$/.test(args[4] ?? ""))) {
+      return undefined;
+    }
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join(tmpdir(), "unbound-ssh-"));
       const end = argv.indexOf("--");
@@ -4506,12 +4509,32 @@ async function ghReposOf(
 /** The checkout's repository as gh reads it from its remotes; undefined when it can't be read. */
 async function checkoutRepo(cwd: string | undefined, state: State): Promise<GhRepo | undefined> {
   if (cwd === undefined) return undefined;
-  if (!state.remotes.has(cwd)) state.remotes.set(cwd, await run(["git", "-C", cwd, "remote", "-v"], state));
-  const url = checkoutRemote(state.remotes.get(cwd));
+  const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
+  let url = remotes[0]?.[1];
+  let resolved: string | undefined;
+  for (const [name, remoteUrl] of remotes) {
+    // `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
+    const found = ((await lookupOnce(["git", "-C", cwd, "config", "--get", `remote.${name}.gh-resolved`], state)) ?? "").trim();
+    // eslint-disable-next-line no-control-regex
+    if (/[\s\x00-\x1f]/.test(found)) return undefined;
+    if (found !== "") {
+      [url, resolved] = [remoteUrl, found];
+      break;
+    }
+  }
   const parts = url === undefined ? undefined : remoteParts(url);
   if (parts === undefined) return undefined;
-  const [host, ssh, [owner, name]] = parts;
+  const [host, ssh, fromUrl] = parts;
   // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
-  return !ssh || mapped.includes(".") ? [mapped, owner, name] : undefined;
+  if (ssh && !mapped.includes(".")) return undefined;
+  const repo = resolved !== undefined && resolved !== "base" ? resolved.split("/") : fromUrl;
+  return repo?.length === 2 ? [mapped, repo[0] as string, repo[1] as string] : undefined;
+}
+
+/** One allowlisted lookup, run once per turn. */
+async function lookupOnce(argv: string[], state: State): Promise<string | undefined> {
+  const key = argv.join("\0");
+  if (!state.remotes.has(key)) state.remotes.set(key, await run(argv, state));
+  return state.remotes.get(key);
 }

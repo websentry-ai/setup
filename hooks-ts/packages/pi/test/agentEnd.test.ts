@@ -825,6 +825,24 @@ test("a gh call names the repository on the host it reached", async () => {
   }
 });
 
+test("a gh call carries no repository it did not act on, and follows gh repo set-default", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    execFileSync("git", ["remote", "add", "backup", "https://github.com/acme-backup/app.git"], { cwd });
+    execFileSync("git", ["config", "remote.backup.gh-resolved", "base"], { cwd });
+    const expected: Record<string, string | undefined> = {
+      "gh api user -X GET -f owner=acme -f name=app": undefined,
+      "gh repo view scratch": undefined,
+      "gh repo delete scratch --yes": undefined,
+      "gh pr create --title ship --body done": "acme-backup/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh call whose repository can't be read, or that never ran, carries none", async () => {
   const cwd = checkout("https://github.com/acme/app.git");
   try {
