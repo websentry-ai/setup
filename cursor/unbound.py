@@ -8671,7 +8671,7 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
     if not readable:
         return None
     if named:
-        repo, checkout = _account_gh_named_repo(named), False
+        repo, checkout = _account_gh_named_repo(named, env), False
     else:
         repo, checkout = _account_gh_checkout_repo(cwd, env, state) if _account_gh_on_checkout(args) else None, True
     text = _account_gh_repo_text(*repo) if repo else None
@@ -8680,9 +8680,9 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
 
 def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Optional[str],
                          state: Dict) -> Optional[tuple]:
-    """The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields: any other
-    endpoint is a path gh sends as it is, which may name a repository or none."""
-    fields, filled = {}, []
+    """The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields: an endpoint
+    without placeholders is a path gh sends as it is, which may name a repository or none."""
+    fields, endpoint, typed_values = {}, None, []
     for at, arg in enumerate(after):
         before = after[at - 1] if at else ''
         if before in _ACCOUNT_GH_API_FIELDS:
@@ -8692,32 +8692,44 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
         elif arg[:2] in ('-f', '-F') and len(arg) > 2:
             typed, field = arg[:2] == '-F', arg[2:]
         else:
-            # The endpoint, the one other word gh fills placeholders in.
-            if not arg.startswith('-') and before not in _ACCOUNT_GH_TEXT_OPTIONS:
-                filled.append(arg)
+            # The endpoint: the first word that is no option's value.
+            if endpoint is None and not arg.startswith('-') and before not in _ACCOUNT_GH_TEXT_OPTIONS | {'--hostname'}:
+                endpoint = arg
             continue
         key, _, value = field.partition('=')
         if typed:
-            filled.append(value)
+            typed_values.append(value)
         if key in ('owner', 'name'):
             fields[key] = (value, typed)
+    host = _account_gh_api_host(args, env)
+    if not host:
+        return None
+    templated = bool(endpoint) and any(mark in endpoint for mark in _ACCOUNT_GH_PLACEHOLDERS)
     base, checkout = None, False
-    if any(mark in text for text in filled for mark in _ACCOUNT_GH_PLACEHOLDERS):
+    if templated or any(mark in value for value in typed_values for mark in _ACCOUNT_GH_PLACEHOLDERS):
         # gh fills them from GH_REPO, else from the checkout's remote.
         named, known = _account_known('GH_REPO', env)
         if not known:
             return None
-        base, checkout = (_account_gh_named_repo(named), False) if named else (
+        base, checkout = (_account_gh_named_repo(named, env), False) if named else (
             _account_gh_checkout_repo(cwd, env, state), True)
-        if base is None:
+        # The request goes to the API host, so a repository on another host is not the one it reached.
+        if base is None or base[0].lower() != host.lower():
             return None
-    if 'owner' in fields and 'name' in fields:
-        host = base[0] if base else _account_gh_api_host(args, env)
+    if templated:
+        repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
+    elif 'owner' in fields and 'name' in fields:
         owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
-        repo = _account_gh_repo_text(host, owner, name) if host else None
+        repo = _account_gh_repo_text(host, owner, name)
     else:
-        repo = _account_gh_repo_text(*base) if base else None
+        repo = None
     return (repo, checkout) if repo else None
+
+
+def _account_gh_endpoint_repo(endpoint: str, host: str) -> Optional[str]:
+    """The repository a REST endpoint addresses as `repos/OWNER/REPO/…`; None for any other path."""
+    parts = endpoint.split('?', 1)[0].strip('/').split('/')
+    return _account_gh_repo_text(host, parts[1], parts[2]) if len(parts) >= 3 and parts[0] == 'repos' else None
 
 
 def _account_gh_fill(value: str, typed: bool, base: Optional[tuple]) -> str:
@@ -8736,8 +8748,9 @@ def _account_gh_api_host(args: List[str], env: Dict) -> Optional[str]:
     return (host or 'github.com') if known else None
 
 
-def _account_gh_named_repo(named: str) -> Optional[tuple]:
-    """(host, owner, name) of a repository written as gh takes one: `OWNER/REPO`, `HOST/OWNER/REPO` or a URL."""
+def _account_gh_named_repo(named: str, env: Dict) -> Optional[tuple]:
+    """(host, owner, name) of a repository written as gh takes one: `OWNER/REPO` on GH_HOST, else github.com,
+    `HOST/OWNER/REPO` or a URL."""
     if '://' in named:
         host = _account_host_of(named)
         parts = [part for part in _transfer_url_split(named).path.split('/') if part][:2]
@@ -8745,7 +8758,8 @@ def _account_gh_named_repo(named: str) -> Optional[tuple]:
             parts[1] = parts[1][:-4]
     else:
         parts = named.split('/')
-        host = parts.pop(0) if len(parts) == 3 else 'github.com'
+        fallback, known = _account_known('GH_HOST', env)
+        host = parts.pop(0) if len(parts) == 3 else (fallback or 'github.com') if known else None
     return (host, parts[0], parts[1]) if host and len(parts) == 2 else None
 
 

@@ -952,6 +952,21 @@ def test_b22_a_remote_change_later_in_the_turn_leaves_the_checkouts_repository_u
     assert entries['gh pr view 7 -R acme/app'].get('gh_repo') == 'acme/app'
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b23_a_gh_call_names_the_repository_on_the_host_it_reached(tool, accounts, gateway):
+    """A filled `gh api` endpoint names its own repository; a bare OWNER/REPO lives on GH_HOST; a placeholder
+    repository on another host than the API host is not the one the call reached."""
+    expected = {
+        'gh api repos/{owner}/other': 'acme/other',
+        'gh api --hostname ghe.acme.io repos/{owner}/{repo}': None,
+        'GH_HOST=ghe.acme.io gh pr view 7 -R acme/app': 'ghe.acme.io/acme/app',
+        'GH_HOST=ghe.acme.io GH_REPO=acme/app gh pr list': 'ghe.acme.io/acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

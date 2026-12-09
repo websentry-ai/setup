@@ -809,6 +809,22 @@ test("a gh call's tool_use entry carries the repository it acted on", async () =
   }
 });
 
+test("a gh call names the repository on the host it reached", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh api repos/{owner}/other": "acme/other",
+      "gh api --hostname ghe.acme.io repos/{owner}/{repo}": undefined,
+      "GH_HOST=ghe.acme.io gh pr view 7 -R acme/app": "ghe.acme.io/acme/app",
+      "GH_HOST=ghe.acme.io GH_REPO=acme/app gh pr list": "ghe.acme.io/acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh call whose repository can't be read, or that never ran, carries none", async () => {
   const cwd = checkout("https://github.com/acme/app.git");
   try {

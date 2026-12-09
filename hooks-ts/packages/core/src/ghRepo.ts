@@ -120,8 +120,8 @@ function remoteRepoOf(url: string): [string, string] | undefined {
   return word(`${owner}/${name}`) === undefined ? undefined : [owner, name];
 }
 
-/** A repository written as gh takes one: `OWNER/REPO`, `HOST/OWNER/REPO` or a URL. */
-function namedRepo(named: string): GhRepo | undefined {
+/** A repository written as gh takes one: `OWNER/REPO` on GH_HOST, else github.com, `HOST/OWNER/REPO` or a URL. */
+function namedRepo(named: string, env: EnvReader): GhRepo | undefined {
   let host: string | undefined;
   let parts: string[];
   if (named.includes("://")) {
@@ -130,7 +130,8 @@ function namedRepo(named: string): GhRepo | undefined {
     if (parts.length === 2) parts[1] = (parts[1] as string).replace(/\.git$/, "");
   } else {
     parts = named.split("/");
-    host = parts.length === 3 ? parts.shift() : "github.com";
+    const [fallback, known] = env("GH_HOST");
+    host = parts.length === 3 ? parts.shift() : known ? fallback || "github.com" : undefined;
   }
   return host && parts.length === 2 ? [host, parts[0] as string, parts[1] as string] : undefined;
 }
@@ -201,12 +202,14 @@ export function remoteParts(url: string): [host: string, ssh: boolean, repo: [st
   return [host, !url.includes("://") || url.trim().startsWith("ssh://"), repo];
 }
 
-/** The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields. */
+/** The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields: an endpoint
+ *  without placeholders is a path gh sends as it is, which may name a repository or none. */
 async function apiRepo(
   args: readonly string[], after: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
 ): Promise<[string, boolean] | undefined> {
   const fields = new Map<string, [string, boolean]>();
-  const filled: string[] = [];
+  const typedValues: string[] = [];
+  let endpoint: string | undefined;
   for (let at = 0; at < after.length; at++) {
     const arg = after[at] as string;
     const before = at > 0 ? after[at - 1] as string : "";
@@ -217,34 +220,43 @@ async function apiRepo(
       [typed, field] = [arg.startsWith("--field"), arg.slice(arg.indexOf("=") + 1)];
     } else if (["-f", "-F"].includes(arg.slice(0, 2)) && arg.length > 2) [typed, field] = [arg[1] === "F", arg.slice(2)];
     else {
-      // The endpoint, the one other word gh fills placeholders in.
-      if (!arg.startsWith("-") && !TEXT_OPTIONS.has(before)) filled.push(arg);
+      // The endpoint: the first word that is no option's value.
+      if (endpoint === undefined && !arg.startsWith("-") && !TEXT_OPTIONS.has(before) && before !== "--hostname") endpoint = arg;
       continue;
     }
     const eq = field.indexOf("=");
     const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
-    if (typed) filled.push(value);
+    if (typed) typedValues.push(value);
     if (key === "owner" || key === "name") fields.set(key, [value, typed]);
   }
+  const host = apiHost(args, env);
+  if (!host) return undefined;
+  const hasMark = (text: string): boolean => PLACEHOLDERS.some((mark) => text.includes(mark));
+  const templated = endpoint !== undefined && hasMark(endpoint);
   let base: GhRepo | undefined;
   let fromCheckout = false;
-  if (filled.some((text) => PLACEHOLDERS.some((mark) => text.includes(mark)))) {
+  if (templated || typedValues.some(hasMark)) {
     // gh fills them from GH_REPO, else from the checkout's remote.
     const [named, known] = env("GH_REPO");
     if (!known) return undefined;
-    [base, fromCheckout] = named ? [namedRepo(named), false] : [await checkout(), true];
-    if (base === undefined) return undefined;
+    [base, fromCheckout] = named ? [namedRepo(named, env), false] : [await checkout(), true];
+    // The request goes to the API host, so a repository on another host is not the one it reached.
+    if (base === undefined || base[0].toLowerCase() !== host.toLowerCase()) return undefined;
   }
+  const fill = ([value, typed]: [string, boolean]): string =>
+    typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
   let repo: string | undefined;
   const owner = fields.get("owner");
   const name = fields.get("name");
-  if (owner !== undefined && name !== undefined) {
-    const host = base?.[0] ?? apiHost(args, env);
-    const fill = ([value, typed]: [string, boolean]): string =>
-      typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
-    repo = host === undefined ? undefined : repoText([host, fill(owner), fill(name)]);
-  } else if (base !== undefined) repo = repoText(base);
+  if (templated) repo = endpointRepo(fill([endpoint as string, true]), host);
+  else if (owner !== undefined && name !== undefined) repo = repoText([host, fill(owner), fill(name)]);
   return repo === undefined ? undefined : [repo, fromCheckout];
+}
+
+/** The repository a REST endpoint addresses as `repos/OWNER/REPO/…`; undefined for any other path. */
+function endpointRepo(endpoint: string, host: string): string | undefined {
+  const parts = (endpoint.split("?")[0] as string).replace(/^\/+|\/+$/g, "").split("/");
+  return parts.length >= 3 && parts[0] === "repos" ? repoText([host, parts[1] as string, parts[2] as string]) : undefined;
 }
 
 /** The host a `gh api` call talks to: `--hostname`, else GH_HOST, else github.com. */
@@ -265,7 +277,7 @@ export async function ghRepoOf(
   const [named, readable] = callRepo(args, env);
   if (!readable) return undefined;
   if (named !== undefined) {
-    const repo = namedRepo(named);
+    const repo = namedRepo(named, env);
     const text = repo === undefined ? undefined : repoText(repo);
     return text === undefined ? undefined : [text, false];
   }

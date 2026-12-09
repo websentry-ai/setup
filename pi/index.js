@@ -2109,7 +2109,7 @@ function remoteRepoOf(url) {
   const name = parts.at(-1).replace(/\.git$/, "");
   return word(`${owner}/${name}`) === void 0 ? void 0 : [owner, name];
 }
-function namedRepo(named) {
+function namedRepo(named, env) {
   let host;
   let parts;
   if (named.includes("://")) {
@@ -2118,7 +2118,8 @@ function namedRepo(named) {
     if (parts.length === 2) parts[1] = parts[1].replace(/\.git$/, "");
   } else {
     parts = named.split("/");
-    host = parts.length === 3 ? parts.shift() : "github.com";
+    const [fallback, known] = env("GH_HOST");
+    host = parts.length === 3 ? parts.shift() : known ? fallback || "github.com" : void 0;
   }
   return host && parts.length === 2 ? [host, parts[0], parts[1]] : void 0;
 }
@@ -2176,7 +2177,8 @@ function remoteParts(url) {
 }
 async function apiRepo(args, after, env, checkout) {
   const fields = /* @__PURE__ */ new Map();
-  const filled = [];
+  const typedValues = [];
+  let endpoint2;
   for (let at = 0; at < after.length; at++) {
     const arg = after[at];
     const before = at > 0 ? after[at - 1] : "";
@@ -2187,31 +2189,37 @@ async function apiRepo(args, after, env, checkout) {
       [typed, field] = [arg.startsWith("--field"), arg.slice(arg.indexOf("=") + 1)];
     } else if (["-f", "-F"].includes(arg.slice(0, 2)) && arg.length > 2) [typed, field] = [arg[1] === "F", arg.slice(2)];
     else {
-      if (!arg.startsWith("-") && !TEXT_OPTIONS.has(before)) filled.push(arg);
+      if (endpoint2 === void 0 && !arg.startsWith("-") && !TEXT_OPTIONS.has(before) && before !== "--hostname") endpoint2 = arg;
       continue;
     }
     const eq = field.indexOf("=");
     const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
-    if (typed) filled.push(value);
+    if (typed) typedValues.push(value);
     if (key === "owner" || key === "name") fields.set(key, [value, typed]);
   }
+  const host = apiHost(args, env);
+  if (!host) return void 0;
+  const hasMark = (text) => PLACEHOLDERS2.some((mark) => text.includes(mark));
+  const templated = endpoint2 !== void 0 && hasMark(endpoint2);
   let base;
   let fromCheckout = false;
-  if (filled.some((text) => PLACEHOLDERS2.some((mark) => text.includes(mark)))) {
+  if (templated || typedValues.some(hasMark)) {
     const [named, known] = env("GH_REPO");
     if (!known) return void 0;
-    [base, fromCheckout] = named ? [namedRepo(named), false] : [await checkout(), true];
-    if (base === void 0) return void 0;
+    [base, fromCheckout] = named ? [namedRepo(named, env), false] : [await checkout(), true];
+    if (base === void 0 || base[0].toLowerCase() !== host.toLowerCase()) return void 0;
   }
+  const fill = ([value, typed]) => typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
   let repo;
   const owner = fields.get("owner");
   const name = fields.get("name");
-  if (owner !== void 0 && name !== void 0) {
-    const host = base?.[0] ?? apiHost(args, env);
-    const fill = ([value, typed]) => typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
-    repo = host === void 0 ? void 0 : repoText([host, fill(owner), fill(name)]);
-  } else if (base !== void 0) repo = repoText(base);
+  if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
+  else if (owner !== void 0 && name !== void 0) repo = repoText([host, fill(owner), fill(name)]);
   return repo === void 0 ? void 0 : [repo, fromCheckout];
+}
+function endpointRepo(endpoint2, host) {
+  const parts = endpoint2.split("?")[0].replace(/^\/+|\/+$/g, "").split("/");
+  return parts.length >= 3 && parts[0] === "repos" ? repoText([host, parts[1], parts[2]]) : void 0;
 }
 function apiHost(args, env) {
   const [host, known] = option(args, ["--hostname"], false);
@@ -2225,7 +2233,7 @@ async function ghRepoOf(args, env, checkout) {
   const [named, readable] = callRepo(args, env);
   if (!readable) return void 0;
   if (named !== void 0) {
-    const repo2 = namedRepo(named);
+    const repo2 = namedRepo(named, env);
     const text2 = repo2 === void 0 ? void 0 : repoText(repo2);
     return text2 === void 0 ? void 0 : [text2, false];
   }
