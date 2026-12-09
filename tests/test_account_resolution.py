@@ -23,7 +23,7 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = 'a4bd3c1348e4902b1b5af459035534fec315eb6f725f44e12b19ca262fae4beb'
+BLOCK_SHA256 = '3472ff806cfc88a249180932806d43417ed06a79b463ae95d3e79baf7db56f47'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -964,6 +964,16 @@ class AccountResolutionTests(unittest.TestCase):
         with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
             for path, resolved in self.each('gh pr list'):
                 self.assertNotIn('gh_repo', resolved or {}, path)
+
+    def test_a_failed_gh_resolved_lookup_leaves_the_login_on_gh_name_order(self):
+        """A gh-resolved that can't be read sends no repository, and the login keeps the first remote's host."""
+        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
+        answers['remote.origin.url'] = 'https://github.acme.com/jdoe/app.git'
+        answers['remote.origin.gh-resolved'] = None
+        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
+            for path, resolved in self.each('gh pr list'):
+                self.assertEqual(resolved['accounts'][0]['host'], 'github.acme.com', path)
+                self.assertNotIn('gh_repo', resolved, path)
 
     def test_config_parameters_set_on_the_command_decide_the_push_remote(self):
         """`GIT_CONFIG_PARAMETERS` is how `git -c` reaches git, so it reaches the lookup too."""

@@ -862,6 +862,21 @@ test("a gh repo operand after a flag stays the operand, and later set-default or
   }
 });
 
+test("GH_REPO steers only a gh command that reads the checkout", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "GH_REPO=acme-backup/app gh repo list": undefined,
+      "GH_REPO=acme-backup/app gh repo create acme/new --private": "acme/new",
+      "GH_REPO=acme-backup/app gh pr list": "acme-backup/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";

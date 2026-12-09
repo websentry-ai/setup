@@ -311,7 +311,10 @@ export async function ghRepoOf(
   const [action, rest] = subcommand(after);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [undefined, true];
   if (!known) return undefined;
-  const [named, readable] = operand !== undefined ? [operand, true] : callRepo(args, env);
+  // GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.
+  let [named, readable] = operand !== undefined ? [operand, true]
+    : callRepo(args, (name) => name === "GH_REPO" ? [undefined, true] : env(name));
+  if (readable && named === undefined && onCheckout(args)) [named, readable] = env("GH_REPO");
   if (!readable) return undefined;
   if (named !== undefined) {
     const repo = namedRepo(named, env);

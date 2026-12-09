@@ -8753,7 +8753,9 @@ def _account_gh_remotes(cwd: Optional[str], env: Dict, state: Dict) -> List[tupl
 
 def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
     """The host of the remote gh takes as the checkout's repository, which it reads before falling back to dotcom."""
-    url = (_account_gh_remote(cwd, env, state) or (None,))[0]
+    # A gh-resolved that can't be read leaves the name order, as before set-default was read.
+    remotes = _account_gh_remotes(cwd, env, state)
+    url = (_account_gh_remote(cwd, env, state) or (remotes[0][1] if remotes else None,))[0]
     host = _account_host_of(url) if url else None
     if host and ('://' not in url or url.startswith('ssh://')):
         # gh maps an SSH host alias through the SSH config — `git@github-personal:…` to github.com — so the
@@ -8831,9 +8833,14 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
         group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND) else (None, True)
     if not readable:
         return None
-    named, readable = (operand, True) if operand else _account_gh_repo(args, env)
+    # GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.
+    named, readable = (operand, True) if operand else _account_gh_repo(args, {**(env or {}), 'GH_REPO': ''})
     if not readable:
         return None
+    if not named and _account_gh_on_checkout(args):
+        named, readable = _account_known('GH_REPO', env)
+        if not readable:
+            return None
     if named:
         repo, checkout = _account_gh_named_repo(named, env), False
     else:

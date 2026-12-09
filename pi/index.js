@@ -2300,7 +2300,8 @@ async function ghRepoOf(args, env, checkout) {
   const [action, rest] = subcommand(after);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
   if (!known) return void 0;
-  const [named, readable] = operand !== void 0 ? [operand, true] : callRepo(args, env);
+  let [named, readable] = operand !== void 0 ? [operand, true] : callRepo(args, (name) => name === "GH_REPO" ? [void 0, true] : env(name));
+  if (readable && named === void 0 && onCheckout(args)) [named, readable] = env("GH_REPO");
   if (!readable) return void 0;
   if (named !== void 0) {
     const repo2 = namedRepo(named, env);
