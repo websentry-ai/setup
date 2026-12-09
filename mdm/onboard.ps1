@@ -54,6 +54,10 @@
     Deprecated and ignored: Cowork content capture is on by default. Still accepted so
     existing MDM policies keep working.
 
+.PARAMETER IncludeBrowserExtension
+    Also force-install the Unbound extension in Chrome and its native host (off by default).
+    With -Clear it removes them; a clear without it leaves them
+
 .PARAMETER Clear
     Remove MDM configuration for all four tools (no discovery scan, no backfill)
 
@@ -95,6 +99,7 @@ param(
     [switch]$SkipManagedSettings,
     [switch]$SkipCowork,
     [switch]$IncludeCowork,
+    [switch]$IncludeBrowserExtension,
     [switch]$Clear,
     [switch]$SetCron
 )
@@ -234,6 +239,11 @@ function Main {
         # Claude Code's installer reads it; the other tools ignore it
         if ($SkipCowork -and -not $Clear) {
             $pythonArgs += "--skip-cowork"
+        }
+
+        # Sent with -Clear too: onboard.py removes the extension only when asked
+        if ($IncludeBrowserExtension) {
+            $pythonArgs += "--include-browser-extension"
         }
 
         # Execute the Python script and capture exit code.

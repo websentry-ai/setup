@@ -165,6 +165,49 @@ def test_skip_cowork_passes_through_to_every_tool():
     assert onboard.tool_arguments(mdm_args, False, False, False) == mdm_args
 
 
+def _run_with_extension(monkeypatch, argv, extension_ok=True):
+    calls = {}
+    name, url = onboard.BROWSER_EXTENSION
+    monkeypatch.setenv("UNBOUND_API_KEY", "AMBIENT")
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda tool, tool_url, args, env=None: (
+        calls.setdefault(tool, (tool_url, args, env)) and (tool != name or extension_ok)))
+    monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, backend: None)
+    monkeypatch.setattr(onboard.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py"] + argv)
+    return onboard.main(), calls, name, url
+
+
+@pytest.mark.parametrize("argv, extension_args", [
+    (["--api-key", "MDM-KEY", "--include-browser-extension"], []),
+    (["--include-browser-extension", "--api-key", "MDM-KEY", "--backfill"], []),
+    (["--clear", "--include-browser-extension"], ["--clear"]),
+])
+def test_the_flag_runs_the_extension_installer_with_no_key(monkeypatch, argv, extension_args):
+    code, calls, name, url = _run_with_extension(monkeypatch, argv)
+    assert code == 0
+    ext_url, ext_args, ext_env = calls.pop(name)
+    # The installer writes any key it is given as every user's device token.
+    assert (ext_url, ext_args) == (url, extension_args)
+    assert "UNBOUND_API_KEY" not in ext_env and "UNBOUND_MDM_KEY" not in ext_env
+    assert all("--include-browser-extension" not in args for _url, args, _env in calls.values()), calls
+
+
+@pytest.mark.parametrize("argv", [["--api-key", "MDM-KEY"], ["--clear"]])
+def test_without_the_flag_the_extension_installer_never_runs(monkeypatch, argv, capsys):
+    code, calls, name, _url = _run_with_extension(monkeypatch, argv)
+    assert code == 0
+    assert name not in calls
+    assert name not in capsys.readouterr().out
+
+
+def test_a_failed_extension_step_fails_the_run(monkeypatch, capsys):
+    code, _calls, name, _url = _run_with_extension(
+        monkeypatch, ["--api-key", "K", "--include-browser-extension"], extension_ok=False)
+    assert code == 1
+    assert f"failure(s): {name}" in capsys.readouterr().out
+
+
 def test_skip_managed_settings_is_still_appended_only_where_declared():
     """Same builder now decides both flags, so the other one has to keep working."""
     base = ["--api-key", "K"]

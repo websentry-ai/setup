@@ -49,6 +49,11 @@ Claude Code only:
                             default onboarding turns it on in Claude
                             Desktop's managed config.
 
+Browser extension (off unless asked for):
+  --include-browser-extension   also force-install the Unbound extension in
+                                Chrome and its native host. With --clear it
+                                removes them; a clear without it leaves them.
+
 To clear MDM setup for the four tools (no discovery — it's a one-shot scan,
 nothing to clear; backfill is also skipped because there's nothing to seed):
   sudo python3 -c "$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)" --clear
@@ -132,6 +137,9 @@ TOOLS = [
 # pi is present, because pi/mdm/setup.py installs into every user home without
 # checking. Same tuple shape as a TOOLS row.
 PI_TOOL = ("Pi Coding Agent", f"{_RAW_SETUP}/pi/mdm/setup.py", False, False)
+# Not a row in TOOLS either: it runs only with the flag, and it takes no key.
+BROWSER_EXTENSION_FLAG = "--include-browser-extension"
+BROWSER_EXTENSION = ("Browser Extension", f"{_RAW_SETUP}/unbound-browser-extension/setup.py")
 PI_BIN_NAME = "pi"
 # Files only pi itself writes. Never `.pi/agent/extensions/unbound/`: Unbound's own
 # installer creates that, so it would make every onboarded device look like it has pi.
@@ -228,7 +236,7 @@ USAGE = (
     "  sudo python3 -c \"$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)\" \\\n"
     "      --api-key YOUR_ADMIN_API_KEY \\\n"
     "      [--backend-url <url>] [--gateway-url <url>] [--skip-managed-settings]\n"
-    "      [--skip-cowork]\n"
+    "      [--skip-cowork] [--include-browser-extension]\n"
     "\n"
     "  sudo python3 -c \"$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)\" --clear\n"
 )
@@ -906,6 +914,10 @@ def main() -> int:
         print(USAGE, file=sys.stderr)
         return 1
 
+    # Taken out before parsing: no per-tool installer knows this flag.
+    include_browser_extension = BROWSER_EXTENSION_FLAG in args
+    args = [arg for arg in args if arg != BROWSER_EXTENSION_FLAG]
+
     api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings = parse_args(args)
     # onboard.ps1 hands the admin key over in env; it leaves env before anything runs.
     mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None) or api_key
@@ -974,6 +986,15 @@ def main() -> int:
         print(f"\n[{pi_name}] pi was not detected on this device; skipping its setup. "
               "This is not a failure.")
 
+    # After the tools, which write the device token the extension's host reads from config.json.
+    ext_name, ext_url = BROWSER_EXTENSION
+    if include_browser_extension:
+        print(f"\n{'=' * 60}\n[{ext_name}] setup\n{'=' * 60}\n")
+        # No key on argv or in env: the installer would write it as every user's device token.
+        ext_env = {k: v for k, v in os.environ.items() if k != "UNBOUND_API_KEY"}
+        if not run_tool(ext_name, ext_url, ["--clear"] if is_clear else [], env=ext_env):
+            failures.append(ext_name)
+
     # WSL distros are per user and SYSTEM cannot reach them; a failure here leaves Windows set up.
     if platform.system().lower() == "windows":
         print(f"\n{'=' * 60}\n[WSL] per-user logon task\n{'=' * 60}\n")
@@ -1004,6 +1025,8 @@ def main() -> int:
         return 1
     steps = [name for name, *_ in TOOLS]
     steps.append(f"{pi_name} (skipped)" if pi_skipped else pi_name)
+    if include_browser_extension:
+        steps.append(ext_name)
     if not is_clear:
         steps.append("Discovery (skipped)" if discovery_skipped else "Discovery")
     print(f"✅ MDM onboarding complete: {', '.join(steps)}")
