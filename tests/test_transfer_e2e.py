@@ -145,8 +145,7 @@ def hook_env(sandbox, gateway):
     }
     for name in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy'):
         env[name] = DEAD
-    for name in ('UNBOUND_CLAUDE_API_KEY', 'UNBOUND_CURSOR_API_KEY', 'UNBOUND_COPILOT_API_KEY',
-                 'UNBOUND_CODEX_API_KEY', 'UNBOUND_AUGMENT_API_KEY', 'UNBOUND_PI_API_KEY'):
+    for name in ('UNBOUND_DEVICE_TOKEN', 'UNBOUND_PI_API_KEY'):
         env[name] = KEY
     return env
 

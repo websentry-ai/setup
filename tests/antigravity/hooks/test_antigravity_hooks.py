@@ -67,7 +67,7 @@ class HookRun(unittest.TestCase):
             "HOME": str(self.home),
             "PATH": "%s:/usr/bin:/bin" % bin_dir,
             "UNBOUND_GATEWAY_URL": "http://gateway.test",
-            "UNBOUND_ANTIGRAVITY_API_KEY": "key-1",
+            "UNBOUND_DEVICE_TOKEN": "key-1",
             "FAKE_CURL_LOG": str(self.log),
         }
 

@@ -235,6 +235,23 @@ class TestPreToolDecisionMapping(_HomeTmp):
         self.assertEqual(data["tool_name"], "Read")
         self.assertEqual(data["metadata"]["file_path"], "C:\\proj\\test.env")
 
+    def test_bash_is_sent_as_launch_process_with_its_command(self):
+        captured = {}
+
+        def _capture(body, key):
+            captured["body"] = body
+            return {"decision": "allow"}
+
+        event = {
+            "hook_event_name": "PreToolUse", "session_id": "c",
+            "tool_name": "bash", "tool_input": {"command": "cat .env"},
+            "is_mcp_tool": False,
+        }
+        with patch.object(unbound, "send_to_hook_api", side_effect=_capture):
+            unbound.process_pre_tool_use(event, "sk-test")
+        data = captured["body"]["pre_tool_use_data"]
+        self.assertEqual((data["tool_name"], data["command"]), ("launch-process", "cat .env"))
+
     def test_apply_patch_skipped_without_edit_policy(self):
         event = {
             "hook_event_name": "PreToolUse", "session_id": "c",
@@ -580,6 +597,17 @@ class TestStopExchange(_HomeTmp):
         self.assertEqual(tu["tool_response"], {"stdout": "file1\nfile2"})
         self.assertEqual(tu["tool_use_id"], "tuid-9")
 
+    def test_augment_bash_is_reported_as_a_terminal_command(self):
+        # Augment 1.x names its shell tool `bash`; it is gated and reported like launch-process.
+        self.assertIn("bash", unbound.ALLOWED_NON_MCP_HOOK_NAMES)
+        tu = unbound._augment_posttooluse_to_exchange({
+            "tool_name": "bash", "tool_input": {"command": "cat .env", "timeout": 30},
+            "tool_output": "TOKEN=abc", "tool_use_id": "t-bash",
+        })
+        self.assertEqual(tu["tool_name"], "Bash")
+        self.assertEqual(tu["tool_input"], {"command": "cat .env"})
+        self.assertEqual(tu["tool_response"], {"stdout": "TOKEN=abc"})
+
     def test_posttooluse_canonicalization(self):
         # view -> Read (output in tool_response.content); save-file -> Write
         # (content in tool_input); MCP -> mcp__<server>__<tool>.
@@ -844,7 +872,7 @@ class TestSettingsMerge(_HomeTmp):
         self.assertNotIn("matcher", data["hooks"]["SessionEnd"][0])
         # toolPermissions seeded.
         names = {r["toolName"] for r in data["toolPermissions"]}
-        self.assertEqual(names, {"launch-process", "mcp:.*"})
+        self.assertEqual(names, {"launch-process", "bash", "mcp:.*"})
         for r in data["toolPermissions"]:
             self.assertEqual(r["permission"], {"type": "ask-user"})
 
@@ -864,7 +892,7 @@ class TestSettingsMerge(_HomeTmp):
         # Exactly one of each of our rules.
         ids = [(r.get("toolName"), r.get("shellInputRegex")) for r in data["toolPermissions"]]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(data["toolPermissions"]), 2)
+        self.assertEqual(len(data["toolPermissions"]), 3)
 
     def test_preserves_foreign_hooks_and_permissions(self):
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1113,7 +1141,7 @@ class TestMdmManagedSettings(unittest.TestCase):
         self.assertEqual(data["hooks"]["PostToolUse"][0]["matcher"], ".*")
         self.assertNotIn("matcher", data["hooks"]["Stop"][0])
         names = {r["toolName"] for r in data["toolPermissions"]}
-        self.assertEqual(names, {"launch-process", "mcp:.*"})
+        self.assertEqual(names, {"launch-process", "bash", "mcp:.*"})
 
     def test_managed_merges_hooks_preserves_foreign(self):
         """FIX 1: settings.json is shared with the org's own Augment config, so
@@ -1147,7 +1175,7 @@ class TestMdmManagedSettings(unittest.TestCase):
         data = self._settings()
         # Single hook per event, single set of rules.
         self.assertEqual(len(data["hooks"]["PreToolUse"]), 1)
-        self.assertEqual(len(data["toolPermissions"]), 2)
+        self.assertEqual(len(data["toolPermissions"]), 3)
 
     def _write_settings(self, settings):
         (self.managed / "hooks").mkdir(parents=True, exist_ok=True)
@@ -1304,6 +1332,9 @@ class TestMdmRemoveUserLevelHooks(unittest.TestCase):
                 {"toolName": "launch-process",
                  "shellInputRegex": self.mdm._HIGH_RISK_SHELL_REGEX,
                  "eventType": "tool-call", "permission": {"type": "ask-user"}},
+                {"toolName": "bash",
+                 "shellInputRegex": self.mdm._HIGH_RISK_SHELL_REGEX,
+                 "eventType": "tool-call", "permission": {"type": "ask-user"}},
                 {"toolName": "keep", "permission": {"type": "allow"}},
             ],
         }))
@@ -1316,6 +1347,7 @@ class TestMdmRemoveUserLevelHooks(unittest.TestCase):
         self.assertIn("/usr/bin/foreign", cmds)
         perm_names = {r["toolName"] for r in data["toolPermissions"]}
         self.assertNotIn("launch-process", perm_names)
+        self.assertNotIn("bash", perm_names)
         self.assertIn("keep", perm_names)
         # Our hook script removed (JSON no longer references it).
         self.assertFalse(script_path.exists())

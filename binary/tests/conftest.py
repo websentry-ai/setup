@@ -98,5 +98,5 @@ def discovery_enabled_home(sandbox_home):
     SessionStart dispatches a discovery run."""
     (sandbox_home / ".unbound").mkdir()
     (sandbox_home / ".unbound" / "config.json").write_text(json.dumps(
-        {"api_key": "test-key", "base_url": "https://backend.example"}))
+        {"device_token": "test-key", "base_url": "https://backend.example"}))
     return sandbox_home

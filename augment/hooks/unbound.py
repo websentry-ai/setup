@@ -33,6 +33,7 @@ LAST_REPORT_FILE = Path.home() / ".augment" / "hooks" / ".last_error_report"
 # unmapped Augment tool still reaches policy evaluation.
 AUGMENT_TOOL_FAMILY = {
     'launch-process': 'Bash',
+    'bash': 'Bash',
     'str-replace-editor': 'Edit',
     'save-file': 'Write',
     'view': 'Read',
@@ -57,7 +58,7 @@ _SKILL_BODY_SCAN_LIMIT = 400
 _SKILL_BODY_MATCH_CHARS = 400
 # Non-MCP Augment tools we always evaluate (the rest fall through to the cache
 # fast path). MCP tools are detected via the is_mcp_tool flag, not a name prefix.
-ALLOWED_NON_MCP_HOOK_NAMES = ['launch-process', 'str-replace-editor', 'save-file', 'view', 'read-file', 'remove-files', 'apply_patch']
+ALLOWED_NON_MCP_HOOK_NAMES = ['launch-process', 'bash', 'str-replace-editor', 'save-file', 'view', 'read-file', 'remove-files', 'apply_patch']
 CLAUDE_PLUGIN_CACHE_DIR = Path.home() / ".claude" / "plugins" / "cache"
 POLICY_CACHE_FILE = Path.home() / ".augment" / "hooks" / ".policy_cache.json"
 CACHE_TTL_SECONDS = 300
@@ -2878,6 +2879,9 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     # The gateway knows these two only by their canonical name.
     if tool_name in ('read-file', 'apply_patch'):
         tool_name = AUGMENT_TOOL_FAMILY[tool_name]
+    # The gateway accepts `bash` only from another tool, so Augment's is sent as its launch-process.
+    if tool_name == 'bash':
+        tool_name = 'launch-process'
 
     command = extract_command_for_pretool(event)
 
@@ -3449,7 +3453,7 @@ def _is_shell_write_command(command):
 # Write tools, git write subcommands and shell writes only; the read tools (view, read-file) are ungated, remove-files is a write, and every other shell command (ls, cat, npm test) is ungated.
 _REPO_GATE_WRITE_TOOLS = frozenset({'str-replace-editor', 'save-file',
                                     'remove-files', 'apply_patch'})
-_REPO_GATE_SHELL_TOOLS = frozenset({'launch-process'})
+_REPO_GATE_SHELL_TOOLS = frozenset({'launch-process', 'bash'})
 _REPO_GATE_TOOLS = _REPO_GATE_WRITE_TOOLS | _REPO_GATE_SHELL_TOOLS
 REPO_GATE_BLOCK_CONTEXT = (
     'This action was blocked by an organization repository-scope policy. Do not '
@@ -9860,15 +9864,14 @@ def get_api_key():
     GUI launchers spawn the hook without inheriting shell-profile env vars, so
     setup.py also writes the key to ~/.unbound/config.json as a tier-2 lookup
     (shared with unbound-cli)."""
-    key = os.getenv('UNBOUND_DEVICE_TOKEN') or os.getenv('UNBOUND_AUGMENT_API_KEY')
+    key = os.getenv('UNBOUND_DEVICE_TOKEN')
     if key:
         return key
     try:
         config_file = Path.home() / ".unbound" / "config.json"
         with open(config_file, 'r', encoding='utf-8') as f:
             cfg = json.loads(f.read())
-            # api_key first: every writer still sets it, and older writers set only it.
-            return cfg.get('api_key') or cfg.get('device_token')
+            return cfg.get('device_token')
     except FileNotFoundError:
         return None
     except json.JSONDecodeError as e:
@@ -9981,17 +9984,16 @@ def _dispatch_mcp_server_scan(server_name: str, server_config: Dict) -> None:
                       % (type(e).__name__, getattr(e, "errno", None)), 'mcp_server')
         if not isinstance(unbound_config, dict):
             unbound_config = {}
-        # api_key first: every writer still sets it, and older writers set only it.
-        api_key = unbound_config.get("api_key") or unbound_config.get("device_token")
+        api_key = unbound_config.get("device_token")
         backend_url = unbound_config.get("base_url")
         if not (api_key and backend_url):
-            api_key = _machine_env('UNBOUND_DEVICE_TOKEN') or _machine_env('UNBOUND_AUGMENT_API_KEY')
+            api_key = _machine_env('UNBOUND_DEVICE_TOKEN')
             backend_url = _machine_env('UNBOUND_BACKEND_URL')
             if backend_url and not backend_url.startswith("https://"):
                 log_error("mcp scan dispatch: env base_url is not https, ignoring", 'mcp_server')
                 backend_url = None
         if not api_key or not backend_url:
-            log_error("mcp scan dispatch: api_key/base_url missing in config", 'mcp_server')
+            log_error("mcp scan dispatch: device_token/base_url missing in config", 'mcp_server')
             return
 
         if RUNNING_FROZEN:
@@ -10192,18 +10194,17 @@ def _dispatch_discovery() -> None:
                           % (type(e).__name__, getattr(e, "errno", None)), 'discovery_gate')
             if not isinstance(unbound_config, dict):
                 unbound_config = {}
-            # api_key first: every writer still sets it, and older writers set only it.
-            api_key = unbound_config.get("api_key") or unbound_config.get("device_token")
+            api_key = unbound_config.get("device_token")
             backend_url = unbound_config.get("base_url")
             if not (api_key and backend_url):
                 # Resolve as a unit -- never pair a config field with an env field.
-                api_key = _machine_env('UNBOUND_DEVICE_TOKEN') or _machine_env('UNBOUND_AUGMENT_API_KEY')
+                api_key = _machine_env('UNBOUND_DEVICE_TOKEN')
                 backend_url = _machine_env('UNBOUND_BACKEND_URL')
                 if backend_url and not backend_url.startswith("https://"):
                     log_error("discovery gate: env base_url is not https, ignoring", 'discovery_gate')
                     backend_url = None
             if not api_key:
-                log_error("discovery gate: no api_key in env or config", 'discovery_gate')
+                log_error("discovery gate: no device token in env or config", 'discovery_gate')
                 return
             if not backend_url:
                 log_error("discovery gate: no base_url in config or env", 'discovery_gate')
