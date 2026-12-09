@@ -2044,6 +2044,7 @@ var OFF_REPO = {
   attestation: ["--owner", "-o"]
 };
 var REPOSITORY_QUERY = /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
+var GRAPHQL_TEXT = /"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*/g;
 var NAME = /^[A-Za-z0-9_.-]+$/;
 var URL_SCHEMES = /* @__PURE__ */ new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
 var REMOTE_ORDER = ["upstream", "github", "origin"];
@@ -2207,14 +2208,23 @@ var REPO_VALUES = /* @__PURE__ */ new Set([
   "--default-branch",
   "--visibility"
 ]);
+function looksUpRepository(query) {
+  const selected = query.replace(GRAPHQL_TEXT, " ");
+  return !selected.includes('"') && REPOSITORY_QUERY.test(selected);
+}
 function repoOperand(rest) {
   let unplaced = false;
+  let literal = false;
   for (let at = 0; at < rest.length; at++) {
     const arg = rest[at];
     const before = at > 0 ? rest[at - 1] : "";
-    if (arg === "--") break;
-    if (arg.startsWith("-")) continue;
-    if (before.startsWith("-") && !before.includes("=") && !REPO_SWITCHES.has(before)) {
+    if (literal) {
+    } else if (arg === "--") {
+      literal = true;
+      continue;
+    } else if (arg.startsWith("-")) {
+      continue;
+    } else if (before.startsWith("-") && !before.includes("=") && !REPO_SWITCHES.has(before)) {
       unplaced ||= !REPO_VALUES.has(before);
       continue;
     }
@@ -2289,7 +2299,7 @@ async function apiRepo(args, after, env, checkout) {
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
-  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && REPOSITORY_QUERY.test((fields.get("query")?.[0] ?? "").replace(/#[^\n]*/g, ""))) {
+  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && looksUpRepository(fields.get("query")?.[0] ?? "")) {
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === void 0 ? void 0 : [repo, fromCheckout];

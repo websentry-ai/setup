@@ -910,6 +910,21 @@ test("a gh call sends no repository gh may not have picked", async () => {
   }
 });
 
+test("a gh repo operand after the option delimiter and GraphQL string text", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh repo view -- acme/other": "acme/other",
+      "gh api graphql -f owner=acme -f name=app -f query='query{search(query:\"repository(owner:$owner,name:$name)\",type:REPOSITORY,first:1){repositoryCount}}'": undefined,
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){a:search(query:\"#1\",type:ISSUE,first:1){issueCount} repository(owner:$owner,name:$name){id}}'": "acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";

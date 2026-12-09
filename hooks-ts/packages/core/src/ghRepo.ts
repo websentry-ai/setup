@@ -34,10 +34,11 @@ const PLACEHOLDERS = ["{owner}", "{repo}"];
 const OFF_REPO: Record<string, readonly string[]> = {
   secret: ["--org", "-o", "--user", "-u"], variable: ["--org", "-o"], ruleset: ["--org", "-o"], attestation: ["--owner", "-o"],
 };
-// A GraphQL query that looks up `repository(owner: $owner, name: $name)` outside a `#` comment, so the two fields
-// name that repository.
+// A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
 const REPOSITORY_QUERY =
   /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
+// GraphQL's strings, block strings and `#` comments: text in them selects no field.
+const GRAPHQL_TEXT = /"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*/g;
 // GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
 const NAME = /^[A-Za-z0-9_.-]+$/;
 const URL_SCHEMES: ReadonlySet<string> = new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
@@ -190,16 +191,29 @@ const REPO_VALUES: ReadonlySet<string> = new Set(["-b", "--branch", "--json", "-
   "--source", "--remote-name", "--org", "--fork-name", "--upstream-remote-name", "-d", "--description", "-h",
   "--homepage", "--add-topic", "--remove-topic", "--default-branch", "--visibility"]);
 
+/** Whether a GraphQL query selects `repository(owner: $owner, name: $name)` outside its strings and comments; an
+ *  unclosed string leaves the rest unreadable, so it selects none. */
+function looksUpRepository(query: string): boolean {
+  const selected = query.replace(GRAPHQL_TEXT, " ");
+  return !selected.includes('"') && REPOSITORY_QUERY.test(selected);
+}
+
 /** [the repository a `gh repo` action names as its operand, whether it can be told]; a bare REPO is the signed-in
  *  user's, which can't be read offline. */
 function repoOperand(rest: readonly string[]): [string | undefined, boolean] {
   let unplaced = false;
+  let literal = false;
   for (let at = 0; at < rest.length; at++) {
     const arg = rest[at] as string;
     const before = at > 0 ? rest[at - 1] as string : "";
-    if (arg === "--") break;
-    if (arg.startsWith("-")) continue;
-    if (before.startsWith("-") && !before.includes("=") && !REPO_SWITCHES.has(before)) {
+    if (literal) {
+      // Every word after `--` is an operand, an option's spelling included.
+    } else if (arg === "--") {
+      literal = true;
+      continue;
+    } else if (arg.startsWith("-")) {
+      continue;
+    } else if (before.startsWith("-") && !before.includes("=") && !REPO_SWITCHES.has(before)) {
       unplaced ||= !REPO_VALUES.has(before);
       continue;
     }
@@ -294,7 +308,7 @@ async function apiRepo(
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint as string, true]), host);
-  else if (endpoint === "graphql" && owner !== undefined && name !== undefined && REPOSITORY_QUERY.test((fields.get("query")?.[0] ?? "").replace(/#[^\n]*/g, ""))) {
+  else if (endpoint === "graphql" && owner !== undefined && name !== undefined && looksUpRepository(fields.get("query")?.[0] ?? "")) {
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === undefined ? undefined : [repo, fromCheckout];

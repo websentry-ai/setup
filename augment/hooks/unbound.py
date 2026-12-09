@@ -8638,11 +8638,12 @@ def _account_gh_login(args: List[str], env: Dict, cwd: Optional[str], state: Dic
 
 # GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
 _ACCOUNT_GH_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
-# A GraphQL query that looks up `repository(owner: $owner, name: $name)` outside a `#` comment, so the two fields
-# name that repository.
+# A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
 _ACCOUNT_GH_REPOSITORY_QUERY = re.compile(
     r'\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)')
 # `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
+# GraphQL's strings, block strings and `#` comments: text in them selects no field.
+_ACCOUNT_GH_GRAPHQL_TEXT = re.compile(r'"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*')
 _ACCOUNT_GH_API_FIELDS = {'-F': True, '--field': True, '-f': False, '--raw-field': False}
 _ACCOUNT_GH_PLACEHOLDERS = ('{owner}', '{repo}')
 
@@ -8689,14 +8690,18 @@ _ACCOUNT_GH_REPO_VALUES = frozenset({'-b', '--branch', '--json', '-q', '--jq', '
 def _account_gh_repo_operand(rest: List[str]) -> tuple:
     """(the repository a `gh repo` action names as its operand, whether it can be told); a bare REPO is the signed-in
     user's, which can't be read offline."""
-    unplaced = False
+    unplaced, literal = False, False
     for at, arg in enumerate(rest):
         before = rest[at - 1] if at else ''
-        if arg == '--':
-            break
-        if arg.startswith('-'):
+        if literal:
+            pass
+        elif arg == '--':
+            # Every word after it is an operand, an option's spelling included.
+            literal = True
             continue
-        if before.startswith('-') and '=' not in before and before not in _ACCOUNT_GH_REPO_SWITCHES:
+        elif arg.startswith('-'):
+            continue
+        elif before.startswith('-') and '=' not in before and before not in _ACCOUNT_GH_REPO_SWITCHES:
             unplaced = unplaced or before not in _ACCOUNT_GH_REPO_VALUES
             continue
         if _TRANSFER_SUBSTITUTED in arg or '/' not in arg:
@@ -8745,13 +8750,20 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
             return None
     if templated:
         repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
-    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and _ACCOUNT_GH_REPOSITORY_QUERY.search(
-            re.sub(r'#[^\n]*', '', fields.get('query', ('', False))[0])):
+    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and _account_gh_looks_up_repository(
+            fields.get('query', ('', False))[0]):
         owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
         repo = _account_gh_repo_text(host, owner, name)
     else:
         repo = None
     return (repo, checkout) if repo else None
+
+
+def _account_gh_looks_up_repository(query: str) -> bool:
+    """Whether a GraphQL query selects `repository(owner: $owner, name: $name)` outside its strings and comments; an
+    unclosed string leaves the rest unreadable, so it selects none."""
+    selected = _ACCOUNT_GH_GRAPHQL_TEXT.sub(' ', query)
+    return '"' not in selected and bool(_ACCOUNT_GH_REPOSITORY_QUERY.search(selected))
 
 
 def _account_gh_endpoint_repo(endpoint: str, host: str) -> Optional[str]:

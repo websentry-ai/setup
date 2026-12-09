@@ -1042,6 +1042,22 @@ def test_b28_a_gh_call_sends_no_repository_gh_may_not_have_picked(tool, accounts
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b29_a_gh_repo_operand_after_the_option_delimiter_and_graphql_string_text(tool, accounts, gateway):
+    """A `gh repo` operand after `--` is still the one it names; a repository lookup inside a GraphQL string names
+    nothing, and a `#` inside a string starts no comment."""
+    expected = {
+        'gh repo view -- acme/other': 'acme/other',
+        "gh api graphql -f owner=acme -f name=app -f query='query{search(query:\"repository(owner:$owner,name:$name)\","
+        "type:REPOSITORY,first:1){repositoryCount}}'": None,
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){a:search(query:\"#1\","
+        "type:ISSUE,first:1){issueCount} repository(owner:$owner,name:$name){id}}'": 'acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""
