@@ -1,0 +1,275 @@
+// The repository a gh call acted on — the Pi port of the Python hooks' `_account_gh_acted_on`, so every agent
+// sends the same `gh_repo` for the same call. Pure: the checkout's remote is read by the caller, only when asked.
+
+/** A repository as [host, owner, name]. */
+export type GhRepo = [host: string, owner: string, name: string];
+/** [what a variable holds for the call, whether it can be read at all]. */
+export type EnvReader = (name: string) => [string | undefined, boolean];
+
+// The gh commands that act on a repository, and so read the checkout's remote when none is named.
+const REPO_SCOPED: ReadonlySet<string> = new Set(["pr", "issue", "repo", "run", "workflow", "release", "label", "cache",
+  "secret", "variable", "browse", "ruleset", "attestation"]);
+// gh options that take no value where they can come before a subcommand.
+const SWITCH_OPTIONS: ReadonlySet<string> = new Set(["--help", "--version"]);
+// gh options that take no value, so the word after one is still an operand.
+const SWITCHES: ReadonlySet<string> = new Set([
+  "--web", "--draft", "--fill", "--fill-first", "--fill-verbose", "--yes", "--comments", "--approve",
+  "--request-changes", "--squash", "--merge", "--rebase", "--auto", "--disable-auto", "--admin", "--delete-branch",
+  "--detach", "--force", "--undo", "--dry-run", "--editor", "--watch", "--exit-status", "--log", "--log-failed",
+  "--verbose", "--prerelease", "--latest", "--clobber",
+]);
+const SHORT_SWITCHES: Record<string, readonly string[]> = {
+  "pr merge": ["-s", "-m", "-r", "-d"], "pr review": ["-a", "-r", "-c", "--comment"],
+};
+// gh options whose value is text or a payload, so the word after one is never an option or the operand.
+const TEXT_OPTIONS: ReadonlySet<string> = new Set([
+  "--title", "-t", "--body", "-b", "--body-file", "-F", "--notes", "--subject",
+  "-f", "--raw-field", "--field", "-H", "--header", "--input", "-q", "--jq", "--template", "-X", "--method",
+  "-p", "--preview", "--cache",
+]);
+// `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
+const API_FIELDS: Record<string, boolean> = { "-F": true, "--field": true, "-f": false, "--raw-field": false };
+const PLACEHOLDERS = ["{owner}", "{repo}"];
+// GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
+const NAME = /^[A-Za-z0-9_.-]+$/;
+const URL_SCHEMES: ReadonlySet<string> = new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
+// gh's order among a checkout's remotes: these by name, then the rest.
+const REMOTE_ORDER = ["upstream", "github", "origin"];
+// The walk's mark for a word it could not expand, as transfer.ts writes it.
+const SUBSTITUTED = "\0";
+
+/** One word, refused when it holds a `$` the walk left, a blank or a control character (the walk's substitution mark). */
+function word(value: string | undefined): string | undefined {
+  const text = (value ?? "").trim().slice(0, 255);
+  // eslint-disable-next-line no-control-regex
+  return text === "" || text.includes("$") || /[\s\x00-\x1f]/.test(text) ? undefined : text;
+}
+
+/** [the value of the last of `names`, whether it is readable]; [undefined, true] when the call names none. */
+function option(args: readonly string[], names: readonly string[], attached: boolean): [string | undefined, boolean] {
+  let raw: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === "--") break;
+    if (TEXT_OPTIONS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (names.includes(arg) && i + 1 < args.length) {
+      raw = args[++i];
+      continue;
+    }
+    for (const name of names) {
+      if (arg.startsWith(`${name}=`)) {
+        raw = arg.slice(name.length + 1);
+        break;
+      }
+      if (attached && name.length === 2 && arg.startsWith(name) && arg.length > 2) {
+        raw = arg.slice(2);
+        break;
+      }
+    }
+  }
+  if (raw === undefined) return [undefined, true];
+  const value = word(raw);
+  return value === undefined ? [undefined, false] : [value, true];
+}
+
+/** [the subcommand, the words after it], as cobra finds one. */
+function subcommand(args: readonly string[]): [string, string[]] {
+  for (let i = 0; i < args.length;) {
+    const arg = args[i] as string;
+    if (arg === "--") break;
+    if (arg.startsWith("-")) {
+      const takes = !arg.includes("=") && !SWITCH_OPTIONS.has(arg) && (arg.startsWith("--") || arg.length === 2);
+      i += takes ? 2 : 1;
+      continue;
+    }
+    return [arg, args.slice(i + 1)];
+  }
+  return ["", []];
+}
+
+/** [scheme, authority, path] of a URL; undefined when it isn't one. */
+function urlParts(url: string): [string, string, string] | undefined {
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/.exec(url.trim());
+  return match === null ? undefined : [(match[1] as string).toLowerCase(), match[2] as string, match[3] as string];
+}
+
+/** The host a git remote URL names, for an https, ssh or scp-style address. */
+function hostOf(url: string): string | undefined {
+  const text = url.trim().replace(/\/+$/, "");
+  if (text.includes("://")) {
+    const parts = urlParts(text);
+    if (parts === undefined || !URL_SCHEMES.has(parts[0])) return undefined;
+    return word(((parts[1].split("@").pop() ?? "").split(":")[0] ?? "").toLowerCase());
+  }
+  if (text.includes(":") && !text.startsWith("/")) return word((text.split(":")[0] ?? "").split("@").pop());
+  return undefined;
+}
+
+/** The `owner/repo` a git remote URL points at, its `.git` dropped. */
+function remoteRepoOf(url: string): [string, string] | undefined {
+  const text = url.trim().replace(/\/+$/, "");
+  const path = text.includes("://") ? urlParts(text)?.[2] : text.includes(":") && !text.startsWith("/")
+    ? text.slice(text.indexOf(":") + 1) : undefined;
+  const parts = (path ?? "").split("/").filter(Boolean);
+  if (parts.length < 2) return undefined;
+  const owner = parts.at(-2) as string;
+  const name = (parts.at(-1) as string).replace(/\.git$/, "");
+  return word(`${owner}/${name}`) === undefined ? undefined : [owner, name];
+}
+
+/** A repository written as gh takes one: `OWNER/REPO`, `HOST/OWNER/REPO` or a URL. */
+function namedRepo(named: string): GhRepo | undefined {
+  let host: string | undefined;
+  let parts: string[];
+  if (named.includes("://")) {
+    host = hostOf(named);
+    parts = (urlParts(named)?.[2] ?? "").split("/").filter(Boolean).slice(0, 2);
+    if (parts.length === 2) parts[1] = (parts[1] as string).replace(/\.git$/, "");
+  } else {
+    parts = named.split("/");
+    host = parts.length === 3 ? parts.shift() : "github.com";
+  }
+  return host && parts.length === 2 ? [host, parts[0] as string, parts[1] as string] : undefined;
+}
+
+/** A repository as `owner/repo`, or `host/owner/repo` off github.com; undefined when a part isn't a GitHub name. */
+function repoText([host, owner, name]: GhRepo): string | undefined {
+  if (!NAME.test(owner) || !NAME.test(name) || word(host) === undefined) return undefined;
+  return host.toLowerCase() === "github.com" ? `${owner}/${name}` : `${host}/${owner}/${name}`;
+}
+
+/** [the repository a gh call names, whether it is readable]; gh reads `GH_REPO` exactly as it reads `--repo`. */
+function callRepo(args: readonly string[], env: EnvReader): [string | undefined, boolean] {
+  const [repo, known] = option(args, ["-R", "--repo"], true);
+  if (repo !== undefined || !known) return [repo, known];
+  const group = subcommand(args)[0];
+  if (!REPO_SCOPED.has(group)) return [undefined, true];
+  const switches = new Set([...SWITCHES, ...(SHORT_SWITCHES[args.slice(0, 2).join(" ")] ?? [])]);
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] as string;
+    const before = at > 0 ? args[at - 1] as string : "";
+    if (arg.startsWith("-")) continue;
+    if (before.startsWith("-") && !before.includes("=") && !switches.has(before)) {
+      // An option we cannot place may take no value, making this URL where the call acts.
+      if (arg.includes("://") && !TEXT_OPTIONS.has(before)) return [undefined, false];
+      continue;
+    }
+    // An operand the walk could not read may be a URL or a repository, just not one known here.
+    if (arg.includes(SUBSTITUTED)) return [undefined, false];
+    if (arg.includes("://")) {
+      if (hostOf(arg) !== undefined) return [word(arg), true];
+      continue;
+    }
+    const parts = arg.split("/");
+    const whole = parts.every(Boolean);
+    if (group === "repo" && whole && ((parts.length === 2 && !(parts[0] as string).includes("."))
+      || (parts.length === 3 && (parts[0] as string).includes(".")))) return [word(arg), true];
+  }
+  return env("GH_REPO");
+}
+
+/** Whether a gh call that names no repository acts on the checkout's: `gh repo list`, `create`, `clone` and the
+ *  template lookups act on none. */
+function onCheckout(args: readonly string[]): boolean {
+  const [group, after] = subcommand(args);
+  const action = subcommand(after)[0];
+  return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
+}
+
+/** The URL of the remote gh takes as the checkout's repository, from `git remote -v` output. */
+export function checkoutRemote(remotes: string | undefined): string | undefined {
+  const urls = new Map<string, string>();
+  for (const line of (remotes ?? "").split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab < 0 || !line.endsWith(" (fetch)")) continue;
+    const name = line.slice(0, tab);
+    if (!urls.has(name)) urls.set(name, line.slice(tab + 1, -" (fetch)".length));
+  }
+  const named = REMOTE_ORDER.filter((name) => urls.has(name));
+  const ordered = [...named, ...[...urls.keys()].filter((name) => !REMOTE_ORDER.includes(name)).sort()];
+  return ordered[0] === undefined ? undefined : urls.get(ordered[0]);
+}
+
+/** [host, whether ssh must map it], and the owner/repo, of a checkout's remote URL; undefined when unreadable. */
+export function remoteParts(url: string): [host: string, ssh: boolean, repo: [string, string]] | undefined {
+  const host = hostOf(url);
+  const repo = remoteRepoOf(url);
+  if (host === undefined || repo === undefined) return undefined;
+  return [host, !url.includes("://") || url.trim().startsWith("ssh://"), repo];
+}
+
+/** The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields. */
+async function apiRepo(
+  args: readonly string[], after: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
+): Promise<[string, boolean] | undefined> {
+  const fields = new Map<string, [string, boolean]>();
+  const filled: string[] = [];
+  for (let at = 0; at < after.length; at++) {
+    const arg = after[at] as string;
+    const before = at > 0 ? after[at - 1] as string : "";
+    let typed: boolean;
+    let field: string;
+    if (before in API_FIELDS) [typed, field] = [API_FIELDS[before] as boolean, arg];
+    else if (["--field", "--raw-field"].includes(arg.split("=")[0] as string) && arg.includes("=")) {
+      [typed, field] = [arg.startsWith("--field"), arg.slice(arg.indexOf("=") + 1)];
+    } else if (["-f", "-F"].includes(arg.slice(0, 2)) && arg.length > 2) [typed, field] = [arg[1] === "F", arg.slice(2)];
+    else {
+      // The endpoint, the one other word gh fills placeholders in.
+      if (!arg.startsWith("-") && !TEXT_OPTIONS.has(before)) filled.push(arg);
+      continue;
+    }
+    const eq = field.indexOf("=");
+    const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
+    if (typed) filled.push(value);
+    if (key === "owner" || key === "name") fields.set(key, [value, typed]);
+  }
+  let base: GhRepo | undefined;
+  let fromCheckout = false;
+  if (filled.some((text) => PLACEHOLDERS.some((mark) => text.includes(mark)))) {
+    // gh fills them from GH_REPO, else from the checkout's remote.
+    const [named, known] = env("GH_REPO");
+    if (!known) return undefined;
+    [base, fromCheckout] = named ? [namedRepo(named), false] : [await checkout(), true];
+    if (base === undefined) return undefined;
+  }
+  let repo: string | undefined;
+  const owner = fields.get("owner");
+  const name = fields.get("name");
+  if (owner !== undefined && name !== undefined) {
+    const host = base?.[0] ?? apiHost(args, env);
+    const fill = ([value, typed]: [string, boolean]): string =>
+      typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
+    repo = host === undefined ? undefined : repoText([host, fill(owner), fill(name)]);
+  } else if (base !== undefined) repo = repoText(base);
+  return repo === undefined ? undefined : [repo, fromCheckout];
+}
+
+/** The host a `gh api` call talks to: `--hostname`, else GH_HOST, else github.com. */
+function apiHost(args: readonly string[], env: EnvReader): string | undefined {
+  const [host, known] = option(args, ["--hostname"], false);
+  if (host !== undefined || !known) return host;
+  const [fallback, fallbackKnown] = env("GH_HOST");
+  return fallbackKnown ? fallback || "github.com" : undefined;
+}
+
+/** [the repository a gh call acted on, whether the checkout's remote decided it], in gh's own order: the one it
+ *  names, else the checkout's for a command that acts on it; undefined when it acts on none or can't be told. */
+export async function ghRepoOf(
+  args: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
+): Promise<[string, boolean] | undefined> {
+  const [group, after] = subcommand(args);
+  if (group === "api") return apiRepo(args, after, env, checkout);
+  const [named, readable] = callRepo(args, env);
+  if (!readable) return undefined;
+  if (named !== undefined) {
+    const repo = namedRepo(named);
+    const text = repo === undefined ? undefined : repoText(repo);
+    return text === undefined ? undefined : [text, false];
+  }
+  const repo = onCheckout(args) ? await checkout() : undefined;
+  const text = repo === undefined ? undefined : repoText(repo);
+  return text === undefined ? undefined : [text, true];
+}

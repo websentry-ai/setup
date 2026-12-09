@@ -8677,6 +8677,9 @@ def _account_gh_repo(args: List[str], env: Dict) -> tuple:
                 # An option we cannot place may take no value, making this URL where the call acts.
                 return None, False
             continue
+        if _TRANSFER_SUBSTITUTED in arg:
+            # An operand the walk could not read may be a URL or a repository, just not one known here.
+            return None, False
         if '://' in arg:
             if _account_host_of(arg):
                 return _account_value(arg), True
@@ -8713,8 +8716,8 @@ def _account_gh_host(args: List[str], env: Dict) -> tuple:
 _ACCOUNT_GH_REMOTE_ORDER = ('upstream', 'github', 'origin')
 
 
-def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
-    """The host of the remote gh takes as the checkout's repository, which it reads before falling back to dotcom."""
+def _account_gh_remote_url(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
+    """The URL of the remote gh takes as the checkout's repository; None when the checkout has none or can't be read."""
     out = _account_once(state, ('gh-remotes', cwd, _account_env_key(env)),
                         lambda: _account_run(['git', 'remote', '-v'], cwd, env, state))
     urls = {}
@@ -8724,7 +8727,12 @@ def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optio
             urls.setdefault(name, rest[:-len(' (fetch)')])
     named = [name for name in _ACCOUNT_GH_REMOTE_ORDER if name in urls]
     ordered = named + sorted(name for name in urls if name not in _ACCOUNT_GH_REMOTE_ORDER)
-    url = urls[ordered[0]] if ordered else None
+    return urls[ordered[0]] if ordered else None
+
+
+def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
+    """The host of the remote gh takes as the checkout's repository, which it reads before falling back to dotcom."""
+    url = _account_gh_remote_url(cwd, env, state)
     host = _account_host_of(url) if url else None
     if host and ('://' not in url or url.startswith('ssh://')):
         # gh maps an SSH host alias through the SSH config — `git@github-personal:…` to github.com — so the
@@ -8734,45 +8742,168 @@ def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optio
     return host
 
 
+def _account_gh_on_checkout(args: List[str]) -> bool:
+    """Whether a gh call that names no repository acts on the checkout's: `gh repo list`, `create`, `clone` and the
+    template lookups act on none, so its remote decides nothing."""
+    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+    action = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
+    return group in _ACCOUNT_GH_REPO_SCOPED and not (
+        group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
+
+
 def _account_gh(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
-    """(the GitHub account a gh call acted as, no repository); empty when a token in the environment signs it in."""
+    """(the GitHub account a gh call acted as, the repository it acted on with whether the checkout decided it)."""
+    return _account_gh_login(args, env, cwd, state), _account_gh_acted_on(args, env, cwd, state)
+
+
+def _account_gh_login(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> list:
+    """The GitHub account a gh call acted as; empty when a token in the environment signs it in."""
     # A repository the command names is resolved against gh's own host, not against whatever this folder
     # happens to point at; only a call that names none falls back to the checkout's remote.
     repo_named, readable = _account_gh_repo(args, env)
     named, known = _account_gh_host(args, env)
     if not readable or not known:
-        return [], None
-    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
-    action = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
-    # `gh repo list`, `create`, `clone` and the template lookups act on no checkout, so its remote decides nothing.
-    checkout = repo_named is None and group in _ACCOUNT_GH_REPO_SCOPED and not (
-        group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
+        return []
+    checkout = repo_named is None and _account_gh_on_checkout(args)
     if named is None and checkout and not isinstance(cwd, str):
         # gh reads the checkout's remote before GH_HOST, and an unknown folder cannot be read, so every
         # remaining answer would be a guess at an enterprise host.
-        return [], None
+        return []
     fallback, fallback_known = _account_known('GH_HOST', env)
     if not fallback_known:
-        return [], None
+        return []
     remote_host = None if named else (_account_gh_remote_host(cwd, env, state) if checkout else None)
     host = named or remote_host or fallback or 'github.com'
     if not host:
-        return [], None
+        return []
     lowered = host.lower()
     dotcom = lowered in ('github.com', 'github.localhost') or lowered.endswith(('.github.com', '.ghe.com'))
     for name in (_ACCOUNT_GH_TOKENS if dotcom else _ACCOUNT_GHE_TOKENS):
         # A value the walk could not read is not an absent one: it still signs the call in as whoever owns it.
         value, known = _account_known(name, env)
         if value or not known:
-            return [], None
+            return []
     # Keyed by folder too: a relative GH_CONFIG_DIR or XDG_CONFIG_HOME names a different config in each.
     login = _account_first_line(['gh', 'config', 'get', '-h', host, 'user'], cwd, env, state,
                                 ('gh-user', host, cwd, _account_env_key(env)))
     # The login gh holds for the host, which `gh auth switch` changes for every later call; a host the checkout's
     # remotes decide, found or not, also moves with a later remote change.
     active = ('github', 'git-remote') if checkout and not named else True
-    return ([{'platform': 'github', 'host': host, 'login': login, 'source': 'command', '_active': active}]
-            if login else []), None
+    return [{'platform': 'github', 'host': host, 'login': login, 'source': 'command', '_active': active}] if login else []
+
+
+# GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
+_ACCOUNT_GH_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
+# `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
+_ACCOUNT_GH_API_FIELDS = {'-F': True, '--field': True, '-f': False, '--raw-field': False}
+_ACCOUNT_GH_PLACEHOLDERS = ('{owner}', '{repo}')
+
+
+def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> Optional[tuple]:
+    """(the repository a gh call acted on, whether the checkout's remote decided it), in gh's own order: the one it
+    names, else the checkout's for a command that acts on it; None when it acts on none or can't be told."""
+    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+    if group == 'api':
+        return _account_gh_api_repo(args, after, env, cwd, state)
+    named, readable = _account_gh_repo(args, env)
+    if not readable:
+        return None
+    if named:
+        repo, checkout = _account_gh_named_repo(named), False
+    else:
+        repo, checkout = _account_gh_checkout_repo(cwd, env, state) if _account_gh_on_checkout(args) else None, True
+    text = _account_gh_repo_text(*repo) if repo else None
+    return (text, checkout) if text else None
+
+
+def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Optional[str],
+                         state: Dict) -> Optional[tuple]:
+    """The repository a `gh api` call names, only through gh's placeholders or `owner` and `name` fields: any other
+    endpoint is a path gh sends as it is, which may name a repository or none."""
+    fields, filled = {}, []
+    for at, arg in enumerate(after):
+        before = after[at - 1] if at else ''
+        if before in _ACCOUNT_GH_API_FIELDS:
+            typed, field = _ACCOUNT_GH_API_FIELDS[before], arg
+        elif arg.split('=', 1)[0] in ('--field', '--raw-field') and '=' in arg:
+            typed, field = arg.startswith('--field'), arg.split('=', 1)[1]
+        elif arg[:2] in ('-f', '-F') and len(arg) > 2:
+            typed, field = arg[:2] == '-F', arg[2:]
+        else:
+            # The endpoint, the one other word gh fills placeholders in.
+            if not arg.startswith('-') and before not in _ACCOUNT_GH_TEXT_OPTIONS:
+                filled.append(arg)
+            continue
+        key, _, value = field.partition('=')
+        if typed:
+            filled.append(value)
+        if key in ('owner', 'name'):
+            fields[key] = (value, typed)
+    base, checkout = None, False
+    if any(mark in text for text in filled for mark in _ACCOUNT_GH_PLACEHOLDERS):
+        # gh fills them from GH_REPO, else from the checkout's remote.
+        named, known = _account_known('GH_REPO', env)
+        if not known:
+            return None
+        base, checkout = (_account_gh_named_repo(named), False) if named else (
+            _account_gh_checkout_repo(cwd, env, state), True)
+        if base is None:
+            return None
+    if 'owner' in fields and 'name' in fields:
+        host = base[0] if base else _account_gh_api_host(args, env)
+        owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
+        repo = _account_gh_repo_text(host, owner, name) if host else None
+    else:
+        repo = _account_gh_repo_text(*base) if base else None
+    return (repo, checkout) if repo else None
+
+
+def _account_gh_fill(value: str, typed: bool, base: Optional[tuple]) -> str:
+    """A `gh api` field's value with gh's placeholders filled from the repository they stand for."""
+    if not typed or not base:
+        return value
+    return value.replace('{owner}', base[1]).replace('{repo}', base[2])
+
+
+def _account_gh_api_host(args: List[str], env: Dict) -> Optional[str]:
+    """The host a `gh api` call talks to: `--hostname`, else GH_HOST, else github.com; None when unreadable."""
+    host, known = _account_option(args, ('--hostname',), skip=_ACCOUNT_GH_TEXT_OPTIONS)
+    if host or not known:
+        return host
+    host, known = _account_known('GH_HOST', env)
+    return (host or 'github.com') if known else None
+
+
+def _account_gh_named_repo(named: str) -> Optional[tuple]:
+    """(host, owner, name) of a repository written as gh takes one: `OWNER/REPO`, `HOST/OWNER/REPO` or a URL."""
+    if '://' in named:
+        host = _account_host_of(named)
+        parts = [part for part in _transfer_url_split(named).path.split('/') if part][:2]
+        if len(parts) == 2 and parts[1].endswith('.git'):
+            parts[1] = parts[1][:-4]
+    else:
+        parts = named.split('/')
+        host = parts.pop(0) if len(parts) == 3 else 'github.com'
+    return (host, parts[0], parts[1]) if host and len(parts) == 2 else None
+
+
+def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
+    """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read."""
+    url = _account_gh_remote_url(cwd, env, state)
+    host = _account_host_of(url) if url else None
+    if host and ('://' not in url or url.startswith('ssh://')):
+        # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
+        host = _transfer_ssh_hostname(host, [], cwd, state)[0]
+        host = host if '.' in host else None
+    repo = _account_repo_of(url) if host else None
+    return (host,) + tuple(repo.split('/', 1)) if repo else None
+
+
+def _account_gh_repo_text(host: str, owner: str, name: str) -> Optional[str]:
+    """A repository as `owner/repo`, or `host/owner/repo` off github.com; None when a part isn't a GitHub name."""
+    if not all(_ACCOUNT_GH_NAME.match(part) for part in (owner, name)) or not _account_value(host):
+        return None
+    return '%s/%s' % (owner, name) if host.lower() == 'github.com' else '%s/%s/%s' % (host, owner, name)
 
 
 def _account_aws_env_profile(env: Dict) -> Optional[str]:
@@ -9487,7 +9618,7 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
         # and the hook's ambient environment decide who ran it.
         items = _TransferLexer(command).read() or []
         shell = _transfer_shell(_account_chain_ran(items) if succeeded and sure else items, cwd, {}, 0)
-        found, pushes, named = [], [], []
+        found, pushes, named, gh_repos = [], [], [], []
         state['account_implicit_call'] = []
         # Accounts are read when the turn ends, so one an earlier call took from the active configuration is the
         # switched one if a later call switched it. Those earlier accounts are dropped then, in place.
@@ -9526,6 +9657,9 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                     if account in accounts:
                         accounts.remove(account)
                 taken[:] = [item for item in taken if item not in hit]
+                if moving:
+                    gh_repos[:] = [repo for repo in gh_repos if not repo[1]]
+                    _account_withdraw_gh_repos(state)
             elif switched:
                 # `gh auth switch -h <host>` changes that host's login only, and `aws configure … --profile p` that
                 # profile only; with neither named, or one unreadable, any.
@@ -9550,6 +9684,10 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             implicit_call = state['account_implicit_call']
             before = len(implicit_call)
             accounts, reached = handler(args, env, call_cwd, state)
+            if program == 'gh':
+                # The repository a gh call acted on is no push, so it rides under its own key.
+                gh_repos.extend([reached] if reached else [])
+                reached = None
             # A push named outright stays known whatever branch a bare push to the same place in this call followed.
             named.extend(push for push in reached or [] if push not in implicit_call[before:])
             implicit_call[:] = [push for push in implicit_call if push not in named]
@@ -9571,6 +9709,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             _account_switch_all(edited, state)
             if 'git' in edited:
                 pushes = []
+            if edited & {'git', 'git-remote'}:
+                gh_repos = [repo for repo in gh_repos if not repo[1]]
         resolved = {}
         if found:
             resolved['accounts'] = found
@@ -9582,6 +9722,10 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 resolved['pushed_remote'] = pushed_remote
             if len(pushes) > 1:
                 resolved['pushed'] = [{'repo': repo, 'remote': remote} for repo, remote in pushes]
+        if gh_repos:
+            resolved['gh_repo'] = gh_repos[0][0]
+            # Popped by _with_accounts, which remembers the entry so a later remote change can withdraw it.
+            resolved['_gh_repo_checkout'] = gh_repos[0][1]
         return resolved or None
     except Exception:
         return None
@@ -9591,11 +9735,21 @@ def _with_accounts(entry: Dict, resolved: Optional[Dict], state: Optional[Dict] 
     """The tool_use entry with the accounts its call acted as, and the repository a push reached; given the turn's
     state, a push is remembered so a later remote change in the turn can withdraw it."""
     if resolved:
+        checkout = resolved.pop('_gh_repo_checkout', False)
         entry.update(resolved)
+        if state is not None and checkout:
+            # Read from the checkout's remote when the turn ends, so a later remote change leaves it unknown.
+            state.setdefault('account_gh_checkout', []).append(entry)
         if state is not None and resolved.get('pushed_repo'):
             # With the pushes its branch's config chose, which only a later branch change moves.
             state.setdefault('account_pushes', []).append((entry, list(state.get('account_implicit_call') or [])))
     return entry
+
+
+def _account_withdraw_gh_repos(state: Dict) -> None:
+    """Drop every repository an earlier gh call in the turn took from the checkout's remote, which has since moved."""
+    for entry in state.pop('account_gh_checkout', []):
+        entry.pop('gh_repo', None)
 
 
 def _account_withdraw(entry: Dict, moved) -> None:
@@ -9725,6 +9879,8 @@ def _account_switch_all(keys: set, state: Dict) -> None:
         for entry, _implicit in held:
             _account_withdraw(entry, lambda _repo, _remote: True)
         held[:] = [(entry, implicit) for entry, implicit in held if entry.get('pushed_repo')]
+    if 'git-remote' in keys:
+        _account_withdraw_gh_repos(state)
     hit = [item for item in taken if item[0] in keys]
     for _key, accounts, account in hit:
         if account in accounts:

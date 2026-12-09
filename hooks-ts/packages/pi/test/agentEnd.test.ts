@@ -11,6 +11,10 @@
 // cleared on POST and an empty turn is never sent.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { createApiClient } from "../../core/src/client.ts";
@@ -754,3 +758,93 @@ test("a declined call and a !cmd still awaiting its confirm carry no transfer", 
     await api.close();
   }
 });
+
+/** A git checkout of `remote` as origin, or a plain folder when `remote` is undefined. */
+function checkout(remote: string | undefined): string {
+  const folder = mkdtempSync(join(tmpdir(), "gh-repo-"));
+  if (remote !== undefined) {
+    execFileSync("git", ["init", "-q"], { cwd: folder });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: folder });
+  }
+  return folder;
+}
+
+/** One turn of `commands` run in `cwd`, each with its decision, through agent_end; its tool_use entries by command. */
+async function ghTurn(cwd: string, commands: [string, string][]): Promise<Map<string, Record<string, unknown>>> {
+  const api = await startMockApi();
+  try {
+    const store = createTurnStore();
+    store.recordPrompt("ship it", "sess-gh", 1_000);
+    commands.forEach(([command, decision], at) =>
+      store.recordToolCall({ tool_name: "bash", tool_use_id: `call_${at}`, decision, tool_input: { command } }, "sess-gh", 1_001 + at));
+    handleAgentEnd(createFakeAgentEndEvent([]), createFakeCtx({ cwd }), { client: client(api), store, now: () => 5_000 });
+    for (let waited = 0; turnLogs(api).length === 0 && waited < 8_000; waited += 50) await sleep(50);
+    const entries = (turnLogs(api)[0]?.body as { messages?: { tool_use?: Record<string, unknown>[] }[] } | undefined)
+      ?.messages?.flatMap((m) => m.tool_use ?? []) ?? [];
+    return new Map(entries.map((entry) => [(entry.tool_input as { command: string }).command, entry]));
+  } finally {
+    await api.close();
+  }
+}
+
+test("a gh call's tool_use entry carries the repository it acted on", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh pr create --title ship --body done": "acme/app",
+      "gh api graphql -F owner={owner} -F name={repo} -f query=q": "acme/app",
+      "gh api graphql -f owner=acme -f name=app -f query=q": "acme/app",
+      "gh pr view 7 -R acme-backup/app": "acme-backup/app",
+      "gh pr list -R ghe.acme.io/acme/app": "ghe.acme.io/acme/app",
+      "gh repo list": undefined,
+      "gh search repos app": undefined,
+      "gh api user": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    for (const [command, repo] of Object.entries(expected)) {
+      assert.equal(entries.get(command)?.gh_repo, repo, `${command}: ${JSON.stringify(entries.get(command))}`);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh call whose repository can't be read, or that never ran, carries none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const entries = await ghTurn(cwd, [
+      ['gh pr list -R "$(cat repo.txt)"', "allow"],
+      ['gh repo view "$(cat owner.txt)/app"', "allow"],
+      ['gh pr view "$(cat pr.txt)"', "allow"],
+      ["gh api graphql -f owner={owner} -f name=app -f query=q", "allow"],
+      ["gh pr merge 7", "deny"],
+      ["gh pr view 7", "allow"],
+      ["gh pr view 8 -R acme/app", "allow"],
+      ["git remote set-url origin https://github.com/other/app.git", "allow"],
+    ]);
+    for (const command of ['gh pr list -R "$(cat repo.txt)"', 'gh repo view "$(cat owner.txt)/app"', 'gh pr view "$(cat pr.txt)"',
+      "gh api graphql -f owner={owner} -f name=app -f query=q", "gh pr merge 7"]) {
+      assert.equal(entries.get(command)?.gh_repo, undefined, `${command}: ${JSON.stringify(entries.get(command))}`);
+    }
+    // The checkout's remote is read now, after the later change; a repository named outright stays.
+    assert.equal(entries.get("gh pr view 7")?.gh_repo, undefined);
+    assert.equal(entries.get("gh pr view 8 -R acme/app")?.gh_repo, "acme/app");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+for (const [label, remote] of [["no checkout", undefined], ["an unreadable remote", "/srv/git/app.git"],
+  ["an SSH alias nothing resolves", "git@github-personal-nowhere:acme/app.git"]] as const) {
+  test(`a gh call in ${label} carries no repository`, async () => {
+    const cwd = checkout(remote);
+    try {
+      const entries = await ghTurn(cwd, [["gh pr create --title ship --body done", "allow"],
+        ["gh api repos/{owner}/{repo}/pulls", "allow"]]);
+      for (const [command, entry] of entries) assert.equal(entry.gh_repo, undefined, `${command}: ${JSON.stringify(entry)}`);
+      assert.equal(entries.size, 2);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+}

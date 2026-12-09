@@ -31,7 +31,7 @@ from tests.test_transfer_e2e import (  # noqa: F401  (gateway and sandbox are fi
 
 TOOLS = sorted(HOOKS)
 # The keys account resolution adds to a shell call's turn-log entry; nothing else may differ from the old hook.
-NEW_KEYS = frozenset({'accounts', 'pushed_repo', 'pushed_remote', 'pushed'})
+NEW_KEYS = frozenset({'accounts', 'pushed_repo', 'pushed_remote', 'pushed', 'gh_repo'})
 # What the older hook still sends on each tool call and this one no longer does: the shell rides on the policy check only.
 DROPPED_KEYS = frozenset({'shell', 'shell_source'})
 # The hook's own per-turn lookup budget (_ACCOUNT_TURN_BUDGET).
@@ -889,6 +889,67 @@ def test_b18_a_commit_and_push_sends_the_repository_and_github_login_and_no_comm
     assert entry.get('accounts') == [GH_ACCOUNT], json.dumps(entry, indent=2)
     assert EMAIL not in json.dumps(entry), json.dumps(entry, indent=2)
     assert_no_secret(gateway)
+
+
+# --- B19–B22: the repository a gh call acted on -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b19_a_gh_call_sends_the_repository_it_acted_on(tool, accounts, gateway):
+    """gh reads the checkout's remote for a repo command and for `gh api`'s placeholders; `owner`/`name` fields
+    name one outright. A call that acts on no repository sends none, and the login is sent as before."""
+    expected = {
+        'gh pr create --title ship --body done': 'acme/app',
+        'gh api graphql -F owner={owner} -F name={repo} -f query=q': 'acme/app',
+        'gh api graphql -f owner=acme -f name=app -f query=q': 'acme/app',
+        'gh pr view 7 -R acme-backup/app': 'acme-backup/app',
+        'gh repo list': None,
+        'gh search repos app': None,
+        'gh api user': None,
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    keep('b19', tool, body)
+    entries = calls_by_command(body, list(expected))
+    for command, repo in expected.items():
+        assert entries[command].get('gh_repo') == repo, '%s: %s' % (command, json.dumps(entries[command], indent=2))
+        assert 'pushed_repo' not in entries[command], json.dumps(entries[command], indent=2)
+    assert entries['gh pr create --title ship --body done'].get('accounts') == [GH_ACCOUNT]
+    assert_no_secret(gateway)
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b20_a_gh_repository_option_that_cannot_be_read_sends_no_repository(tool, accounts, gateway):
+    commands = ['gh pr list -R "$(cat repo.txt)"', 'gh repo view "$(cat owner.txt)/app"', 'gh pr view "$(cat pr.txt)"',
+                'gh api graphql -f owner={owner} -f name=app -f query=q']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    for command, entry in calls_by_command(body, commands).items():
+        assert 'gh_repo' not in entry, '%s: %s' % (command, json.dumps(entry, indent=2))
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+@pytest.mark.parametrize('remote', [None, '/srv/git/app.git'], ids=['no-checkout', 'unreadable-remote'])
+def test_b21_a_gh_call_with_no_readable_checkout_sends_no_repository(tool, remote, sandbox, warm_tools, gateway):
+    home, project = sandbox['home'], sandbox['project']
+    _write_accounts(home)
+    _add_tools(sandbox['bin'])
+    if remote:
+        _git(project, home, 'init', '-q', '-b', 'main')
+        _git(project, home, 'remote', 'add', 'origin', remote)
+    commands = ['gh pr create --title ship --body done', 'gh api repos/{owner}/{repo}/pulls']
+    body, _ = run_turn(tool, sandbox, gateway, commands)
+    for command, entry in calls_by_command(body, commands).items():
+        assert 'gh_repo' not in entry, '%s: %s' % (command, json.dumps(entry, indent=2))
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b22_a_remote_change_later_in_the_turn_leaves_the_checkouts_repository_unknown(tool, accounts, gateway):
+    """The checkout's remote is read when the turn ends, after the change; a repository named outright stays."""
+    commands = ['gh pr view 7', 'gh pr view 7 -R acme/app',
+                'git remote set-url origin https://github.com/other/app.git']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert 'gh_repo' not in entries['gh pr view 7'], json.dumps(entries['gh pr view 7'], indent=2)
+    assert entries['gh pr view 7 -R acme/app'].get('gh_repo') == 'acme/app'
 
 
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):

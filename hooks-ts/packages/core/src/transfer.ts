@@ -12,6 +12,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from "node:path";
 
 import { defaultExecFile, probeToolPath, type ExecFileLike } from "./accountIdentity.ts";
+import { checkoutRemote, ghRepoOf, remoteParts, type EnvReader, type GhRepo } from "./ghRepo.ts";
 
 export type AddressKind = "private" | "public" | "loopback" | "link_local" | "cgnat" | "unresolved";
 
@@ -32,7 +33,7 @@ export interface Transfer {
 
 /** Only these lookups are ever run; anything else is refused before it starts. DNS is a resolver call. */
 const ALLOWED_RUNS: readonly (readonly string[])[] = [
-  ["ssh", "-G"],
+  ["ssh", "-G"], ["git", "-C"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"], ["scutil", "--dns"],
 ];
 const RUN_TIMEOUT_MS = 5_000;
@@ -343,6 +344,8 @@ interface State {
   /** Whether each curl or wget default config read this turn names an unsafe setting, wget's keyed wgetrc:<path>. */
   curlrc: Map<string, boolean>;
   resolvConf: string;
+  /** Each folder's `git remote -v` output once read this turn. */
+  remotes: Map<string, string | undefined>;
   /** The resolver's search suffixes once read, and the full name each name without a dot was completed to. */
   search?: readonly string[];
   completed: Map<string, string>;
@@ -367,6 +370,8 @@ async function run(argv: string[], state: State, keepMs = 0): Promise<string | u
     if (remaining <= 0) return undefined;
     let [file, ...args] = argv;
     if (file === undefined) return undefined;
+    // `git -C <folder> remote -v` only: the prefix alone would let any git subcommand through.
+    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v")) return undefined;
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join(tmpdir(), "unbound-ssh-"));
       const end = argv.indexOf("--");
@@ -4381,7 +4386,17 @@ export function transferCommand(command: string): string {
 export async function resolveTransfers(
   calls: readonly ShellCall[], cwd: string | undefined, opts: ResolveOptions = {},
 ): Promise<Map<string, Transfer>> {
+  return (await resolveShellFacts(calls, cwd, opts)).transfers;
+}
+
+/** Each shell call's transfer, and the repository each gh call acted on, keyed by `tool_use_id`. Never rejects. */
+export async function resolveShellFacts(
+  calls: readonly ShellCall[], cwd: string | undefined, opts: ResolveOptions = {},
+): Promise<{ transfers: Map<string, Transfer>; ghRepos: Map<string, string> }> {
   const transfers = new Map<string, Transfer>();
+  const ghRepos = new Map<string, string>();
+  // The calls whose repository came from the checkout's remote, read now, so a later remote change unsettles it.
+  const fromCheckout: string[] = [];
   try {
     const now = opts.now ?? Date.now;
     const state: State = {
@@ -4407,8 +4422,13 @@ export async function resolveTransfers(
       curlrc: new Map(),
       resolvConf: opts.resolvConf ?? "/etc/resolv.conf",
       completed: new Map(),
+      remotes: new Map(),
     };
     for (const call of calls) {
+      if (call.ran !== false && !(typeof call.decision === "string" && NEVER_RAN.has(call.decision))
+        && typeof call.tool_name === "string" && FILE_WRITERS.has(call.tool_name) && writesGitConfig(call.tool_input)) {
+        for (const id of fromCheckout.splice(0)) ghRepos.delete(id);
+      }
       const input = call.tool_input;
       const command = typeof call.transfer_command === "string"
         ? call.transfer_command
@@ -4420,9 +4440,78 @@ export async function resolveTransfers(
       const script = call.tool_name === "powershell" ? powershellText(command) : command;
       const transfer = await transferOf(script, cwd, state, call.ran !== "maybe");
       if (transfer !== undefined) transfers.set(call.tool_use_id, transfer);
+      if (/\b(?:gh|git)\b/i.test(script)) await ghReposOf(script, call.tool_use_id, cwd, state, call.ran !== "maybe", [ghRepos, fromCheckout]);
     }
   } catch {
     // Telemetry enrichment: whatever resolved before the failure is still returned.
   }
-  return transfers;
+  return { transfers, ghRepos };
+}
+
+/** The file tools that write, and the git config files a write to moves the checkout's remotes. */
+const FILE_WRITERS: ReadonlySet<string> = new Set(["edit", "write"]);
+const GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.git[\\/]config|\.gitconfig)$/i;
+// The variables that decide where git or gh read their configuration; one set by the command is not read here.
+const GH_STEERING = /^(?:GIT_DIR|GIT_WORK_TREE|GIT_CONFIG_.*|GIT_CEILING_DIRECTORIES|HOME|XDG_CONFIG_HOME|GH_CONFIG_DIR)$/;
+const REMOTE_EDITS: ReadonlySet<string> = new Set(["add", "set-url", "rename", "remove", "rm"]);
+const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace",
+  "--exec-path", "--config-env", "--super-prefix"]);
+
+function writesGitConfig(input: unknown): boolean {
+  const path = input !== null && typeof input === "object" ? (input as Record<string, unknown>).path : undefined;
+  return typeof path === "string" && GIT_CONFIG_FILE.test(path);
+}
+
+/** Whether a git call changes which remote, or which URL, a checkout's repository is read from. */
+function movesRemote(args: readonly string[]): boolean {
+  let at = 0;
+  while (at < args.length && (args[at] as string).startsWith("-")) at += GIT_VALUE_OPTIONS.has(args[at] as string) ? 2 : 1;
+  const rest = args.slice(at + 1);
+  if (args[at] === "remote") return REMOTE_EDITS.has(rest.find((arg) => !arg.startsWith("-")) ?? "");
+  if (args[at] !== "config") return false;
+  const reads = ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "get", "list"];
+  return !rest.some((arg) => reads.includes(arg)) && rest.some((arg) => /^(?:remote|url|branch|include)/i.test(arg));
+}
+
+/** The repository each gh call in a command acted on, first kept; a later remote change drops the checkout's. */
+async function ghReposOf(
+  command: string, id: string, cwd: string | undefined, state: State, sure: boolean,
+  [ghRepos, fromCheckout]: [Map<string, string>, string[]],
+): Promise<void> {
+  let calls: Call[];
+  try {
+    calls = walk(new Lexer(command).read() ?? [], cwd, {}, state.env, 0);
+  } catch {
+    return;
+  }
+  for (const call of calls) {
+    const args = call.args.map(unmark);
+    if (call.name === "git" && movesRemote(args)) {
+      for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
+      continue;
+    }
+    if (call.name !== "gh" || ghRepos.has(id) || !sure || call.unsure === true || call.otherUser) continue;
+    if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
+    const read: EnvReader = (name) => {
+      const value = envValue(call.env, state.env, name).trim();
+      return /[\s$\x00-\x1f]/.test(value) ? [undefined, false] : [value || undefined, true];
+    };
+    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state));
+    if (found === undefined) continue;
+    ghRepos.set(id, found[0]);
+    if (found[1]) fromCheckout.push(id);
+  }
+}
+
+/** The checkout's repository as gh reads it from its remotes; undefined when it can't be read. */
+async function checkoutRepo(cwd: string | undefined, state: State): Promise<GhRepo | undefined> {
+  if (cwd === undefined) return undefined;
+  if (!state.remotes.has(cwd)) state.remotes.set(cwd, await run(["git", "-C", cwd, "remote", "-v"], state));
+  const url = checkoutRemote(state.remotes.get(cwd));
+  const parts = url === undefined ? undefined : remoteParts(url);
+  if (parts === undefined) return undefined;
+  const [host, ssh, [owner, name]] = parts;
+  // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
+  const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
+  return !ssh || mapped.includes(".") ? [mapped, owner, name] : undefined;
 }
