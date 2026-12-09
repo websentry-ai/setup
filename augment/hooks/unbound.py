@@ -8534,7 +8534,7 @@ _ACCOUNT_GH_UNSET = '-'
 
 def _account_gh_remote(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
     """(the URL of the remote gh takes as the checkout's repository, the repository `gh repo set-default` named on it
-    or None); None when the checkout has none or can't be read."""
+    or None, whether set-default chose it); None when the checkout has none or can't be read."""
     remotes = _account_gh_remotes(cwd, env, state)
     for name, url in remotes:
         # `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
@@ -8545,8 +8545,8 @@ def _account_gh_remote(cwd: Optional[str], env: Dict, state: Dict) -> Optional[t
         if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
             return None
         if value != _ACCOUNT_GH_UNSET:
-            return url, None if value == 'base' else value
-    return (remotes[0][1], None) if remotes else None
+            return url, None if value == 'base' else value, True
+    return (remotes[0][1], None, False) if remotes else None
 
 
 def _account_gh_remotes(cwd: Optional[str], env: Dict, state: Dict) -> List[tuple]:
@@ -8638,7 +8638,8 @@ def _account_gh_login(args: List[str], env: Dict, cwd: Optional[str], state: Dic
 
 # GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
 _ACCOUNT_GH_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
-# A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
+# A GraphQL query that looks up `repository(owner: $owner, name: $name)` outside a `#` comment, so the two fields
+# name that repository.
 _ACCOUNT_GH_REPOSITORY_QUERY = re.compile(
     r'\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)')
 # `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
@@ -8745,7 +8746,7 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
     if templated:
         repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
     elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and _ACCOUNT_GH_REPOSITORY_QUERY.search(
-            fields.get('query', ('', False))[0]):
+            re.sub(r'#[^\n]*', '', fields.get('query', ('', False))[0])):
         owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
         repo = _account_gh_repo_text(host, owner, name)
     else:
@@ -8792,8 +8793,14 @@ def _account_gh_named_repo(named: str, env: Dict) -> Optional[tuple]:
 
 def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
     """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read."""
-    url, resolved = _account_gh_remote(cwd, env, state) or (None, None)
+    url, resolved, chosen = _account_gh_remote(cwd, env, state) or (None, None, False)
     host = _account_host_of(url) if url else None
+    fallback, known = _account_known('GH_HOST', env)
+    # gh drops the remotes on hosts it isn't signed in to, or not on GH_HOST, before its name order; which those
+    # are can't be read here, so a name-order pick across hosts is left unknown.
+    hosts = {_account_host_of(remote) for _name, remote in _account_gh_remotes(cwd, env, state)}
+    if not chosen and (not known or len(hosts) > 1 or (fallback and (host or '').lower() != fallback.lower())):
+        return None
     if host and ('://' not in url or url.startswith('ssh://')):
         # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
         host = _transfer_ssh_hostname(host, [], cwd, state)[0]

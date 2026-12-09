@@ -894,6 +894,22 @@ test("a gh call off any repository carries none", async () => {
   }
 });
 
+test("a gh call sends no repository gh may not have picked", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    execFileSync("git", ["remote", "add", "upstream", "git@gitlab.com:x/y.git"], { cwd });
+    const expected: Record<string, string | undefined> = {
+      "gh pr create --title ship --body done": undefined,
+      "gh api graphql -f owner=acme -f name=app -f query='# repository(owner:$owner,name:$name)\n{viewer{login}}'": undefined,
+      "gh pr view 7 -R acme/app": "acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";

@@ -4503,7 +4503,7 @@ async function ghReposOf(
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [undefined, false] : [value || undefined, true];
     };
-    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state));
+    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read));
     if (found === undefined) continue;
     ghRepos.set(id, found[0]);
     if (found[1]) fromCheckout.push(id);
@@ -4513,11 +4513,12 @@ async function ghReposOf(
 }
 
 /** The checkout's repository as gh reads it from its remotes; undefined when it can't be read. */
-async function checkoutRepo(cwd: string | undefined, state: State): Promise<GhRepo | undefined> {
+async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReader): Promise<GhRepo | undefined> {
   if (cwd === undefined) return undefined;
   const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
   let url = remotes[0]?.[1];
   let resolved: string | undefined;
+  let chosen = false;
   for (const [name, remoteUrl] of remotes) {
     // `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
     const found = ((await lookupOnce(["git", "-C", cwd, "config", "--get", `--default=${GH_UNSET}`,
@@ -4526,13 +4527,20 @@ async function checkoutRepo(cwd: string | undefined, state: State): Promise<GhRe
     // eslint-disable-next-line no-control-regex
     if (found === "" || /[\s\x00-\x1f]/.test(found)) return undefined;
     if (found !== GH_UNSET) {
-      [url, resolved] = [remoteUrl, found];
+      [url, resolved, chosen] = [remoteUrl, found, true];
       break;
     }
   }
   const parts = url === undefined ? undefined : remoteParts(url);
   if (parts === undefined) return undefined;
   const [host, ssh, fromUrl] = parts;
+  // gh drops the remotes on hosts it isn't signed in to, or not on GH_HOST, before its name order; which those are
+  // can't be read here, so a name-order pick across hosts is left unknown.
+  const [ghHost, known] = env("GH_HOST");
+  const hosts = new Set(remotes.map(([, remote]) => remoteParts(remote)?.[0]));
+  if (!chosen && (!known || hosts.size > 1 || (ghHost !== undefined && host.toLowerCase() !== ghHost.toLowerCase()))) {
+    return undefined;
+  }
   // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
   if (ssh && !mapped.includes(".")) return undefined;

@@ -1027,6 +1027,21 @@ def test_b27_a_gh_call_off_any_repository_sends_none(tool, accounts, gateway):
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b28_a_gh_call_sends_no_repository_gh_may_not_have_picked(tool, accounts, gateway):
+    """gh skips remotes on hosts it isn't signed in to, which can't be read here, so a checkout whose remotes span
+    hosts sends nothing; a repository lookup inside a GraphQL comment names nothing."""
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'upstream', 'git@gitlab.com:x/y.git')
+    expected = {
+        'gh pr create --title ship --body done': None,
+        "gh api graphql -f owner=acme -f name=app -f query='# repository(owner:$owner,name:$name)\n{viewer{login}}'": None,
+        'gh pr view 7 -R acme/app': 'acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

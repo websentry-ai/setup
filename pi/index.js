@@ -2289,7 +2289,7 @@ async function apiRepo(args, after, env, checkout) {
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
-  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && REPOSITORY_QUERY.test(fields.get("query")?.[0] ?? "")) {
+  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && REPOSITORY_QUERY.test((fields.get("query")?.[0] ?? "").replace(/#[^\n]*/g, ""))) {
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === void 0 ? void 0 : [repo, fromCheckout];
@@ -5960,18 +5960,19 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [void 0, false] : [value || void 0, true];
     };
-    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state));
+    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read));
     if (found === void 0) continue;
     ghRepos.set(id, found[0]);
     if (found[1]) fromCheckout.push(id);
   }
   if (GIT_CONFIG_NAMED.test(command2)) fromCheckout.splice(0).forEach((moved) => ghRepos.delete(moved));
 }
-async function checkoutRepo(cwd, state) {
+async function checkoutRepo(cwd, state, env) {
   if (cwd === void 0) return void 0;
   const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
   let url = remotes[0]?.[1];
   let resolved;
+  let chosen = false;
   for (const [name, remoteUrl] of remotes) {
     const found = (await lookupOnce([
       "git",
@@ -5984,13 +5985,18 @@ async function checkoutRepo(cwd, state) {
     ], state) ?? "").trim();
     if (found === "" || /[\s\x00-\x1f]/.test(found)) return void 0;
     if (found !== GH_UNSET) {
-      [url, resolved] = [remoteUrl, found];
+      [url, resolved, chosen] = [remoteUrl, found, true];
       break;
     }
   }
   const parts = url === void 0 ? void 0 : remoteParts(url);
   if (parts === void 0) return void 0;
   const [host, ssh, fromUrl] = parts;
+  const [ghHost, known] = env("GH_HOST");
+  const hosts = new Set(remotes.map(([, remote2]) => remoteParts(remote2)?.[0]));
+  if (!chosen && (!known || hosts.size > 1 || ghHost !== void 0 && host.toLowerCase() !== ghHost.toLowerCase())) {
+    return void 0;
+  }
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
   if (ssh && !mapped.includes(".")) return void 0;
   const repo = resolved !== void 0 && resolved !== "base" ? resolved.split("/") : fromUrl;

@@ -34,7 +34,8 @@ const PLACEHOLDERS = ["{owner}", "{repo}"];
 const OFF_REPO: Record<string, readonly string[]> = {
   secret: ["--org", "-o", "--user", "-u"], variable: ["--org", "-o"], ruleset: ["--org", "-o"], attestation: ["--owner", "-o"],
 };
-// A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
+// A GraphQL query that looks up `repository(owner: $owner, name: $name)` outside a `#` comment, so the two fields
+// name that repository.
 const REPOSITORY_QUERY =
   /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
 // GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
@@ -293,7 +294,7 @@ async function apiRepo(
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint as string, true]), host);
-  else if (endpoint === "graphql" && owner !== undefined && name !== undefined && REPOSITORY_QUERY.test(fields.get("query")?.[0] ?? "")) {
+  else if (endpoint === "graphql" && owner !== undefined && name !== undefined && REPOSITORY_QUERY.test((fields.get("query")?.[0] ?? "").replace(/#[^\n]*/g, ""))) {
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === undefined ? undefined : [repo, fromCheckout];
