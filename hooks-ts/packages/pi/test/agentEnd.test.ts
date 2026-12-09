@@ -28,7 +28,8 @@ import { capCommand } from "../../core/src/payload.ts";
 import { createPolicyChecker } from "../../core/src/policy.ts";
 import { createPolicyState } from "../../core/src/policyState.ts";
 import { createTelemetry } from "../../core/src/telemetry.ts";
-import { resolveTransfers } from "../../core/src/transfer.ts";
+import { resolveShellFacts, resolveTransfers } from "../../core/src/transfer.ts";
+import type { ExecFileLike } from "../../core/src/accountIdentity.ts";
 import { createTurnStore } from "../../core/src/turn.ts";
 import type { TurnStore } from "../../core/src/turn.ts";
 import { startMockApi } from "../../core/test/helpers/mockApi.ts";
@@ -841,6 +842,38 @@ test("a gh call carries no repository it did not act on, and follows gh repo set
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+test("a gh repo operand after a flag stays the operand, and later set-default or config edits withdraw", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh pr view 7": undefined,
+      "gh repo view -w acme-backup/app": "acme-backup/app",
+      "gh repo archive -y scratch": undefined,
+      "gh repo set-default acme-backup/app": "acme-backup/app",
+      "gh pr view 8": undefined,
+      "sed -i 's/acme/other/' .git/config": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh-resolved lookup that fails sends no repository", async () => {
+  const run: ExecFileLike = async (file, args) => {
+    if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";
+    return undefined; // the gh-resolved lookup timed out or failed
+  };
+  const { ghRepos } = await resolveShellFacts(
+    [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command: "gh pr view 7" } }], "/w", { execFile: run });
+  assert.equal(ghRepos.get("c1"), undefined);
+  const answered: ExecFileLike = async (file, args) => file === "git" && args[2] === "config" ? "-\n" : run(file, args, { timeoutMs: 1, maxBytes: 1 });
+  const unset = await resolveShellFacts(
+    [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command: "gh pr view 7" } }], "/w", { execFile: answered });
+  assert.equal(unset.ghRepos.get("c1"), "acme/app");
 });
 
 test("a gh call whose repository can't be read, or that never ran, carries none", async () => {

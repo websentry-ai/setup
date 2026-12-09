@@ -10374,10 +10374,25 @@ def _account_gh_host(args: List[str], env: Dict) -> tuple:
 _ACCOUNT_GH_REMOTE_ORDER = ('upstream', 'github', 'origin')
 
 
-def _account_gh_remote_url(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
-    """The URL of the remote gh takes as the checkout's repository; None when the checkout has none or can't be read."""
+# What `git config --get` prints for a gh-resolved that is not set, so a lookup that failed is not read as unset.
+_ACCOUNT_GH_UNSET = '-'
+
+
+def _account_gh_remote(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
+    """(the URL of the remote gh takes as the checkout's repository, the repository `gh repo set-default` named on it
+    or None); None when the checkout has none or can't be read."""
     remotes = _account_gh_remotes(cwd, env, state)
-    return remotes[0][1] if remotes else None
+    for name, url in remotes:
+        # `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
+        key = 'remote.%s.gh-resolved' % name
+        line = _account_first_line(['git', 'config', '--get', '--default=' + _ACCOUNT_GH_UNSET, key], cwd, env, state,
+                                   ('gh-resolved', key, cwd, _account_env_key(env)), raw=True)
+        value = (line or '').strip()
+        if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+            return None
+        if value != _ACCOUNT_GH_UNSET:
+            return url, None if value == 'base' else value
+    return (remotes[0][1], None) if remotes else None
 
 
 def _account_gh_remotes(cwd: Optional[str], env: Dict, state: Dict) -> List[tuple]:
@@ -10396,7 +10411,7 @@ def _account_gh_remotes(cwd: Optional[str], env: Dict, state: Dict) -> List[tupl
 
 def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
     """The host of the remote gh takes as the checkout's repository, which it reads before falling back to dotcom."""
-    url = _account_gh_remote_url(cwd, env, state)
+    url = (_account_gh_remote(cwd, env, state) or (None,))[0]
     host = _account_host_of(url) if url else None
     if host and ('://' not in url or url.startswith('ssh://')):
         # gh maps an SSH host alias through the SSH config — `git@github-personal:…` to github.com — so the
@@ -10469,9 +10484,12 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
     group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
     if group == 'api':
         return _account_gh_api_repo(args, after, env, cwd, state)
-    if _account_gh_bare_operand(args):
+    action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
+    operand, readable = _account_gh_repo_operand(rest) if (
+        group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND) else (None, True)
+    if not readable:
         return None
-    named, readable = _account_gh_repo(args, env)
+    named, readable = (operand, True) if operand else _account_gh_repo(args, env)
     if not readable:
         return None
     if named:
@@ -10485,22 +10503,32 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
 # `gh repo` actions whose operand is the repository; gh reads one without a slash as the signed-in user's.
 _ACCOUNT_GH_REPO_OPERAND = frozenset({'view', 'delete', 'archive', 'unarchive', 'edit', 'sync', 'clone', 'fork',
                                       'set-default'})
+# Their options that take no value, and those that take one; after any other, the next word can't be placed.
+_ACCOUNT_GH_REPO_SWITCHES = frozenset({'-w', '--web', '-y', '--yes', '--clone', '--remote', '--default-branch-only',
+                                       '--force', '-v', '--view', '--unset', '--confirm'})
+_ACCOUNT_GH_REPO_VALUES = frozenset({'-b', '--branch', '--json', '-q', '--jq', '-t', '--template', '-s', '--source',
+                                     '--remote-name', '--org', '--fork-name', '--upstream-remote-name', '-d',
+                                     '--description', '-h', '--homepage', '--add-topic', '--remove-topic',
+                                     '--default-branch', '--visibility'})
 
 
-def _account_gh_bare_operand(args: List[str]) -> bool:
-    """Whether a `gh repo` call names its repository as a bare REPO, whose owner can't be read offline."""
-    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
-    action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
-    if group != 'repo' or action not in _ACCOUNT_GH_REPO_OPERAND:
-        return False
+def _account_gh_repo_operand(rest: List[str]) -> tuple:
+    """(the repository a `gh repo` action names as its operand, whether it can be told); a bare REPO is the signed-in
+    user's, which can't be read offline."""
+    unplaced = False
     for at, arg in enumerate(rest):
         before = rest[at - 1] if at else ''
         if arg == '--':
-            return False
-        if arg.startswith('-') or (before.startswith('-') and '=' not in before and before not in _ACCOUNT_GH_SWITCHES):
+            break
+        if arg.startswith('-'):
             continue
-        return '/' not in arg
-    return False
+        if before.startswith('-') and '=' not in before and before not in _ACCOUNT_GH_REPO_SWITCHES:
+            unplaced = unplaced or before not in _ACCOUNT_GH_REPO_VALUES
+            continue
+        if _TRANSFER_SUBSTITUTED in arg or '/' not in arg:
+            return None, False
+        return _account_value(arg), _account_value(arg) is not None
+    return None, not unplaced
 
 
 def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Optional[str],
@@ -10590,16 +10618,7 @@ def _account_gh_named_repo(named: str, env: Dict) -> Optional[tuple]:
 
 def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
     """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read."""
-    remotes = _account_gh_remotes(cwd, env, state)
-    url, resolved = (remotes[0][1], None) if remotes else (None, None)
-    for name, remote_url in remotes:
-        # `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
-        found, readable = _account_git_config('remote.%s.gh-resolved' % name, cwd, env, state)
-        if not readable:
-            return None
-        if found:
-            url, resolved = remote_url, found
-            break
+    url, resolved = _account_gh_remote(cwd, env, state) or (None, None)
     host = _account_host_of(url) if url else None
     if host and ('://' not in url or url.startswith('ssh://')):
         # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
@@ -11096,6 +11115,10 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
         if group == 'auth' and _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0] in (
                 'switch', 'login', 'logout'):
             return 'github'
+        # Writes the checkout remote gh resolves to; `--view` only prints it.
+        if group == 'repo' and _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0] == 'set-default' and not (
+                {'-v', '--view'} & set(args)):
+            return 'gh-default'
     if program == 'git':
         subcommand, after = _account_subcommand(args, _ACCOUNT_GIT_VALUE_OPTIONS)
         edit = _account_subcommand(after, _ACCOUNT_GIT_VALUE_OPTIONS)[0] if subcommand == 'remote' else ''
@@ -11371,6 +11394,15 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 if moving:
                     gh_repos[:] = [repo for repo in gh_repos if not repo[1]]
                     _account_withdraw_gh_repos(state)
+            elif switched == 'gh-default':
+                # Moves what the checkout resolves to, like a remote change, and nothing a push reached.
+                gh_repos[:] = [repo for repo in gh_repos if not repo[1]]
+                _account_withdraw_gh_repos(state)
+                hit = [item for item in taken if item[0] == 'git-remote']
+                for _key, accounts, account in hit:
+                    if account in accounts:
+                        accounts.remove(account)
+                taken[:] = [item for item in taken if item not in hit]
             elif switched:
                 # `gh auth switch -h <host>` changes that host's login only, and `aws configure … --profile p` that
                 # profile only; with neither named, or one unreadable, any.

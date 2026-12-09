@@ -12,7 +12,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from "node:path";
 
 import { defaultExecFile, probeToolPath, type ExecFileLike } from "./accountIdentity.ts";
-import { checkoutRemotes, ghRepoOf, remoteParts, type EnvReader, type GhRepo } from "./ghRepo.ts";
+import { checkoutRemotes, ghRepoOf, setsDefault, remoteParts, type EnvReader, type GhRepo } from "./ghRepo.ts";
 
 export type AddressKind = "private" | "public" | "loopback" | "link_local" | "cgnat" | "unresolved";
 
@@ -372,7 +372,8 @@ async function run(argv: string[], state: State, keepMs = 0): Promise<string | u
     if (file === undefined) return undefined;
     // `git -C <folder> remote -v` and one remote's gh-resolved only: the prefix alone would let any git subcommand through.
     if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v")
-      && !(args.length === 5 && args[2] === "config" && args[3] === "--get" && /^remote\..+\.gh-resolved$/.test(args[4] ?? ""))) {
+      && !(args.length === 6 && args[2] === "config" && args[3] === "--get" && args[4] === `--default=${GH_UNSET}`
+        && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
       return undefined;
     }
     if (file === "ssh" && args[0] === "-G") {
@@ -4451,8 +4452,11 @@ export async function resolveShellFacts(
   return { transfers, ghRepos };
 }
 
+/** What `git config --get` prints for a gh-resolved that is not set. */
+const GH_UNSET = "-";
 /** The file tools that write, and the git config files a write to moves the checkout's remotes. */
 const FILE_WRITERS: ReadonlySet<string> = new Set(["edit", "write"]);
+const GIT_CONFIG_NAMED = /(?:^|[^\w.-])(?:\.git[\\/]config|\.gitconfig)(?![\w.-])/i;
 const GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.git[\\/]config|\.gitconfig)$/i;
 // The variables that decide where git or gh read their configuration; one set by the command is not read here.
 const GH_STEERING = /^(?:GIT_DIR|GIT_WORK_TREE|GIT_CONFIG_.*|GIT_CEILING_DIRECTORIES|HOME|XDG_CONFIG_HOME|GH_CONFIG_DIR)$/;
@@ -4489,9 +4493,9 @@ async function ghReposOf(
   }
   for (const call of calls) {
     const args = call.args.map(unmark);
-    if (call.name === "git" && movesRemote(args)) {
+    if ((call.name === "git" && movesRemote(args)) || (call.name === "gh" && setsDefault(args))) {
       for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
-      continue;
+      if (call.name === "git") continue;
     }
     if (call.name !== "gh" || ghRepos.has(id) || !sure || call.unsure === true || call.otherUser) continue;
     if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
@@ -4504,6 +4508,8 @@ async function ghReposOf(
     ghRepos.set(id, found[0]);
     if (found[1]) fromCheckout.push(id);
   }
+  // A shell edit of a git config file can move any remote, so a command naming one unsettles them, its own included.
+  if (GIT_CONFIG_NAMED.test(command)) fromCheckout.splice(0).forEach((moved) => ghRepos.delete(moved));
 }
 
 /** The checkout's repository as gh reads it from its remotes; undefined when it can't be read. */
@@ -4514,10 +4520,12 @@ async function checkoutRepo(cwd: string | undefined, state: State): Promise<GhRe
   let resolved: string | undefined;
   for (const [name, remoteUrl] of remotes) {
     // `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
-    const found = ((await lookupOnce(["git", "-C", cwd, "config", "--get", `remote.${name}.gh-resolved`], state)) ?? "").trim();
+    const found = ((await lookupOnce(["git", "-C", cwd, "config", "--get", `--default=${GH_UNSET}`,
+      `remote.${name}.gh-resolved`], state)) ?? "").trim();
+    // A lookup that failed printed nothing, which is not the same as unset.
     // eslint-disable-next-line no-control-regex
-    if (/[\s\x00-\x1f]/.test(found)) return undefined;
-    if (found !== "") {
+    if (found === "" || /[\s\x00-\x1f]/.test(found)) return undefined;
+    if (found !== GH_UNSET) {
       [url, resolved] = [remoteUrl, found];
       break;
     }

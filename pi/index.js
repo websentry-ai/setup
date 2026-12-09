@@ -2163,18 +2163,62 @@ var REPO_OPERAND = /* @__PURE__ */ new Set([
   "fork",
   "set-default"
 ]);
-function bareOperand(args) {
-  const [group, after] = subcommand(args);
-  const [action, rest] = subcommand(after);
-  if (group !== "repo" || !REPO_OPERAND.has(action)) return false;
+var REPO_SWITCHES = /* @__PURE__ */ new Set([
+  "-w",
+  "--web",
+  "-y",
+  "--yes",
+  "--clone",
+  "--remote",
+  "--default-branch-only",
+  "--force",
+  "-v",
+  "--view",
+  "--unset",
+  "--confirm"
+]);
+var REPO_VALUES = /* @__PURE__ */ new Set([
+  "-b",
+  "--branch",
+  "--json",
+  "-q",
+  "--jq",
+  "-t",
+  "--template",
+  "-s",
+  "--source",
+  "--remote-name",
+  "--org",
+  "--fork-name",
+  "--upstream-remote-name",
+  "-d",
+  "--description",
+  "-h",
+  "--homepage",
+  "--add-topic",
+  "--remove-topic",
+  "--default-branch",
+  "--visibility"
+]);
+function repoOperand(rest) {
+  let unplaced = false;
   for (let at = 0; at < rest.length; at++) {
     const arg = rest[at];
     const before = at > 0 ? rest[at - 1] : "";
-    if (arg === "--") return false;
-    if (arg.startsWith("-") || before.startsWith("-") && !before.includes("=") && !SWITCHES.has(before)) continue;
-    return !arg.includes("/");
+    if (arg === "--") break;
+    if (arg.startsWith("-")) continue;
+    if (before.startsWith("-") && !before.includes("=") && !REPO_SWITCHES.has(before)) {
+      unplaced ||= !REPO_VALUES.has(before);
+      continue;
+    }
+    if (arg.includes(SUBSTITUTED) || !arg.includes("/")) return [void 0, false];
+    return [word(arg), word(arg) !== void 0];
   }
-  return false;
+  return [void 0, !unplaced];
+}
+function setsDefault(args) {
+  const [group, after] = subcommand(args);
+  return group === "repo" && subcommand(after)[0] === "set-default" && !args.includes("-v") && !args.includes("--view");
 }
 function onCheckout(args) {
   const [group, after] = subcommand(args);
@@ -2253,8 +2297,10 @@ function apiHost(args, env) {
 async function ghRepoOf(args, env, checkout) {
   const [group, after] = subcommand(args);
   if (group === "api") return apiRepo(args, after, env, checkout);
-  if (bareOperand(args)) return void 0;
-  const [named, readable] = callRepo(args, env);
+  const [action, rest] = subcommand(after);
+  const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
+  if (!known) return void 0;
+  const [named, readable] = operand !== void 0 ? [operand, true] : callRepo(args, env);
   if (!readable) return void 0;
   if (named !== void 0) {
     const repo2 = namedRepo(named, env);
@@ -2573,7 +2619,7 @@ async function run(argv, state, keepMs = 0) {
     if (remaining <= 0) return void 0;
     let [file, ...args] = argv;
     if (file === void 0) return void 0;
-    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 5 && args[2] === "config" && args[3] === "--get" && /^remote\..+\.gh-resolved$/.test(args[4] ?? ""))) {
+    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 6 && args[2] === "config" && args[3] === "--get" && args[4] === `--default=${GH_UNSET}` && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
       return void 0;
     }
     if (file === "ssh" && args[0] === "-G") {
@@ -5855,7 +5901,9 @@ async function resolveShellFacts(calls, cwd, opts = {}) {
   }
   return { transfers, ghRepos };
 }
+var GH_UNSET = "-";
 var FILE_WRITERS = /* @__PURE__ */ new Set(["edit", "write"]);
+var GIT_CONFIG_NAMED = /(?:^|[^\w.-])(?:\.git[\\/]config|\.gitconfig)(?![\w.-])/i;
 var GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.git[\\/]config|\.gitconfig)$/i;
 var GH_STEERING = /^(?:GIT_DIR|GIT_WORK_TREE|GIT_CONFIG_.*|GIT_CEILING_DIRECTORIES|HOME|XDG_CONFIG_HOME|GH_CONFIG_DIR)$/;
 var REMOTE_EDITS = /* @__PURE__ */ new Set(["add", "set-url", "rename", "remove", "rm"]);
@@ -5891,9 +5939,9 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
   }
   for (const call of calls) {
     const args = call.args.map(unmark);
-    if (call.name === "git" && movesRemote(args)) {
+    if (call.name === "git" && movesRemote(args) || call.name === "gh" && setsDefault(args)) {
       for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
-      continue;
+      if (call.name === "git") continue;
     }
     if (call.name !== "gh" || ghRepos.has(id) || !sure || call.unsure === true || call.otherUser) continue;
     if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
@@ -5906,6 +5954,7 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
     ghRepos.set(id, found[0]);
     if (found[1]) fromCheckout.push(id);
   }
+  if (GIT_CONFIG_NAMED.test(command2)) fromCheckout.splice(0).forEach((moved) => ghRepos.delete(moved));
 }
 async function checkoutRepo(cwd, state) {
   if (cwd === void 0) return void 0;
@@ -5913,9 +5962,17 @@ async function checkoutRepo(cwd, state) {
   let url = remotes[0]?.[1];
   let resolved;
   for (const [name, remoteUrl] of remotes) {
-    const found = (await lookupOnce(["git", "-C", cwd, "config", "--get", `remote.${name}.gh-resolved`], state) ?? "").trim();
-    if (/[\s\x00-\x1f]/.test(found)) return void 0;
-    if (found !== "") {
+    const found = (await lookupOnce([
+      "git",
+      "-C",
+      cwd,
+      "config",
+      "--get",
+      `--default=${GH_UNSET}`,
+      `remote.${name}.gh-resolved`
+    ], state) ?? "").trim();
+    if (found === "" || /[\s\x00-\x1f]/.test(found)) return void 0;
+    if (found !== GH_UNSET) {
       [url, resolved] = [remoteUrl, found];
       break;
     }

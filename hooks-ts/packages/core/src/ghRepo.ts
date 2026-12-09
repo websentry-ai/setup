@@ -175,20 +175,36 @@ function callRepo(args: readonly string[], env: EnvReader): [string | undefined,
 // `gh repo` actions whose operand is the repository; gh reads one without a slash as the signed-in user's.
 const REPO_OPERAND: ReadonlySet<string> = new Set(["view", "delete", "archive", "unarchive", "edit", "sync", "clone",
   "fork", "set-default"]);
+// Their options that take no value, and those that take one; after any other, the next word can't be placed.
+const REPO_SWITCHES: ReadonlySet<string> = new Set(["-w", "--web", "-y", "--yes", "--clone", "--remote",
+  "--default-branch-only", "--force", "-v", "--view", "--unset", "--confirm"]);
+const REPO_VALUES: ReadonlySet<string> = new Set(["-b", "--branch", "--json", "-q", "--jq", "-t", "--template", "-s",
+  "--source", "--remote-name", "--org", "--fork-name", "--upstream-remote-name", "-d", "--description", "-h",
+  "--homepage", "--add-topic", "--remove-topic", "--default-branch", "--visibility"]);
 
-/** Whether a `gh repo` call names its repository as a bare REPO, whose owner can't be read offline. */
-function bareOperand(args: readonly string[]): boolean {
-  const [group, after] = subcommand(args);
-  const [action, rest] = subcommand(after);
-  if (group !== "repo" || !REPO_OPERAND.has(action)) return false;
+/** [the repository a `gh repo` action names as its operand, whether it can be told]; a bare REPO is the signed-in
+ *  user's, which can't be read offline. */
+function repoOperand(rest: readonly string[]): [string | undefined, boolean] {
+  let unplaced = false;
   for (let at = 0; at < rest.length; at++) {
     const arg = rest[at] as string;
     const before = at > 0 ? rest[at - 1] as string : "";
-    if (arg === "--") return false;
-    if (arg.startsWith("-") || (before.startsWith("-") && !before.includes("=") && !SWITCHES.has(before))) continue;
-    return !arg.includes("/");
+    if (arg === "--") break;
+    if (arg.startsWith("-")) continue;
+    if (before.startsWith("-") && !before.includes("=") && !REPO_SWITCHES.has(before)) {
+      unplaced ||= !REPO_VALUES.has(before);
+      continue;
+    }
+    if (arg.includes(SUBSTITUTED) || !arg.includes("/")) return [undefined, false];
+    return [word(arg), word(arg) !== undefined];
   }
-  return false;
+  return [undefined, !unplaced];
+}
+
+/** Whether a gh call writes the checkout remote gh resolves to: `gh repo set-default`, unless it only prints it. */
+export function setsDefault(args: readonly string[]): boolean {
+  const [group, after] = subcommand(args);
+  return group === "repo" && subcommand(after)[0] === "set-default" && !args.includes("-v") && !args.includes("--view");
 }
 
 /** Whether a gh call that names no repository acts on the checkout's: `gh repo list`, `create`, `clone` and the
@@ -292,8 +308,10 @@ export async function ghRepoOf(
 ): Promise<[string, boolean] | undefined> {
   const [group, after] = subcommand(args);
   if (group === "api") return apiRepo(args, after, env, checkout);
-  if (bareOperand(args)) return undefined;
-  const [named, readable] = callRepo(args, env);
+  const [action, rest] = subcommand(after);
+  const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [undefined, true];
+  if (!known) return undefined;
+  const [named, readable] = operand !== undefined ? [operand, true] : callRepo(args, env);
   if (!readable) return undefined;
   if (named !== undefined) {
     const repo = namedRepo(named, env);

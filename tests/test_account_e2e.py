@@ -983,6 +983,21 @@ def test_b24_a_gh_call_names_no_repository_it_did_not_act_on(tool, accounts, gat
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b25_a_gh_repo_operand_after_a_flag_and_a_later_set_default(tool, accounts, gateway):
+    """A no-value flag before a `gh repo` operand leaves it the operand; `gh repo set-default` later in the turn moves
+    what an earlier call read from the checkout."""
+    expected = {
+        'gh pr view 7': None,
+        'gh repo view -w acme-backup/app': 'acme-backup/app',
+        'gh repo archive -y scratch': None,
+        'gh repo set-default acme-backup/app': 'acme-backup/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

@@ -23,7 +23,7 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = '09ccba6b97599f425c294f723b757522db6773dbbd6e51eb950bd959b9a5e634'
+BLOCK_SHA256 = 'a4bd3c1348e4902b1b5af459035534fec315eb6f725f44e12b19ca262fae4beb'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -37,6 +37,9 @@ with open(os.environ['FAKE_RUN_LOG'], 'a') as log:
                            'env': {{k: v for k, v in os.environ.items() if k.startswith('GIT_')}}}}) + '\\n')
 answers = json.loads(os.environ.get('FAKE_GIT_ANSWERS') or '{{}}')
 if args[:2] == ['config', '--get']:
+    # git's `--default=<value>`: printed, with exit 0, when the key is not set.
+    default = next((a.split('=', 1)[1] for a in args[2:] if a.startswith('--default=')), None)
+    args = [a for a in args if not a.startswith('--default=')]
     name = args[2]
     # Command-level configuration, as `git -c` hands it on, wins over every file.
     for key, value in re.findall(r"'([^']*)'='([^']*)'", os.environ.get('GIT_CONFIG_PARAMETERS', '')):
@@ -62,8 +65,14 @@ if args[:2] == ['config', '--get']:
             if line.strip().startswith(name.split('.')[-1] + ' ='):
                 print(line.split('=', 1)[1].strip())
                 sys.exit(0)
+    if name in answers and answers[name] is None:
+        # A lookup that fails, as a corrupt or unreadable config does.
+        sys.exit(2)
     if name in answers:
         print(answers[name])
+        sys.exit(0)
+    if default is not None:
+        print(default)
         sys.exit(0)
     sys.exit(1)
 if args[:2] == ['remote', '-v']:
@@ -939,6 +948,22 @@ class AccountResolutionTests(unittest.TestCase):
         with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
             for path, resolved in self.each('gh pr list'):
                 self.assertEqual(resolved['accounts'][0]['host'], 'github.acme.com', path)
+
+    def test_gh_set_default_picks_the_remote_for_the_login_and_the_repository(self):
+        """`gh repo set-default` marks a remote with gh-resolved, which gh takes ahead of its name order for both the
+        host it signs in to and the repository it acts on; a lookup that fails sends no repository."""
+        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
+        answers['remote.origin.url'] = 'https://github.com/jdoe/app.git'
+        answers['remote.backup.url'] = 'https://github.acme.com/acme/app.git'
+        answers['remote.backup.gh-resolved'] = 'base'
+        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
+            for path, resolved in self.each('gh pr list'):
+                self.assertEqual(resolved['accounts'][0]['host'], 'github.acme.com', path)
+                self.assertEqual(resolved['gh_repo'], 'github.acme.com/acme/app', path)
+        answers['remote.origin.gh-resolved'] = None
+        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
+            for path, resolved in self.each('gh pr list'):
+                self.assertNotIn('gh_repo', resolved or {}, path)
 
     def test_config_parameters_set_on_the_command_decide_the_push_remote(self):
         """`GIT_CONFIG_PARAMETERS` is how `git -c` reaches git, so it reaches the lookup too."""
