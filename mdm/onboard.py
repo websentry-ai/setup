@@ -51,8 +51,8 @@ Claude Code only:
 
 Browser extension (off unless asked for):
   --include-browser-extension   also force-install the Unbound extension in
-                                Chrome and its native host. With --clear it
-                                removes them; a clear without it leaves them.
+                                Chrome and its native host. Every --clear
+                                removes them, with or without the flag.
 
 To clear MDM setup for the four tools (no discovery — it's a one-shot scan,
 nothing to clear; backfill is also skipped because there's nothing to seed):
@@ -137,7 +137,7 @@ TOOLS = [
 # pi is present, because pi/mdm/setup.py installs into every user home without
 # checking. Same tuple shape as a TOOLS row.
 PI_TOOL = ("Pi Coding Agent", f"{_RAW_SETUP}/pi/mdm/setup.py", False, False)
-# Not a row in TOOLS either: it runs only with the flag, and it takes no key.
+# Not a row in TOOLS either: it installs only with the flag, and it takes no key.
 BROWSER_EXTENSION_FLAG = "--include-browser-extension"
 BROWSER_EXTENSION = ("Browser Extension", f"{_RAW_SETUP}/unbound-browser-extension/setup.py")
 PI_BIN_NAME = "pi"
@@ -987,9 +987,9 @@ def main() -> int:
               "This is not a failure.")
 
     # After the tools, which write the device token the extension's host reads from config.json.
+    # A clear always removes it, flag or not, so no clear leaves a force-installed extension behind.
     ext_name, ext_url = BROWSER_EXTENSION
-    if include_browser_extension:
-        print(f"\n{'=' * 60}\n[{ext_name}] setup\n{'=' * 60}\n")
+    if include_browser_extension or is_clear:
         # No key on argv or in env: the installer would write it as every user's device token.
         ext_env = {k: v for k, v in os.environ.items() if k != "UNBOUND_API_KEY"}
         if not run_tool(ext_name, ext_url, ["--clear"] if is_clear else [], env=ext_env):
@@ -1025,7 +1025,7 @@ def main() -> int:
         return 1
     steps = [name for name, *_ in TOOLS]
     steps.append(f"{pi_name} (skipped)" if pi_skipped else pi_name)
-    if include_browser_extension:
+    if include_browser_extension and not is_clear:
         steps.append(ext_name)
     if not is_clear:
         steps.append("Discovery (skipped)" if discovery_skipped else "Discovery")

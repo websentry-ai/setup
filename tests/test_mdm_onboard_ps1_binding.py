@@ -77,7 +77,7 @@ def test_unknown_argument_fails_before_anything_runs(tmp_path, args, error_id, a
     ("-Clear -SkipCowork", "--clear --initiated-by mdm"),
     ("-ApiKey test-key -IncludeCowork", "--api-key test-key"),
     ("-ApiKey test-key -IncludeBrowserExtension", "--api-key test-key --include-browser-extension"),
-    ("-Clear -IncludeBrowserExtension", "--clear --initiated-by mdm --include-browser-extension"),
+    ("-Clear -IncludeBrowserExtension", "--clear --initiated-by mdm"),
     ("-Clear", "--clear --initiated-by mdm"),
     (f"-Clear -BackendUrl {_B}", f"--clear --initiated-by mdm --backend-url {_B}"),
     ("-ApiKey test-key -DiscoveryKey STALE", "--api-key test-key"),

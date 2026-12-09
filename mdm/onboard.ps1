@@ -56,7 +56,7 @@
 
 .PARAMETER IncludeBrowserExtension
     Also force-install the Unbound extension in Chrome and its native host (off by default).
-    With -Clear it removes them; a clear without it leaves them
+    Every -Clear removes them, with or without this switch
 
 .PARAMETER Clear
     Remove MDM configuration for all four tools (no discovery scan, no backfill)
@@ -241,8 +241,8 @@ function Main {
             $pythonArgs += "--skip-cowork"
         }
 
-        # Sent with -Clear too: onboard.py removes the extension only when asked
-        if ($IncludeBrowserExtension) {
+        # Not sent with -Clear: every clear removes the extension
+        if ($IncludeBrowserExtension -and -not $Clear) {
             $pythonArgs += "--include-browser-extension"
         }
 
