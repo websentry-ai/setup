@@ -8770,8 +8770,17 @@ def _account_gh_on_checkout(args: List[str]) -> bool:
     template lookups act on none, so its remote decides nothing."""
     group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
     action = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
+    # An org, user or owner option moves the call off any repository, so gh resolves none.
+    if any(arg == option or arg.startswith(option + '=' if option.startswith('--') else option)
+           for option in _ACCOUNT_GH_OFF_REPO.get(group, ()) for arg in args):
+        return False
     return group in _ACCOUNT_GH_REPO_SCOPED and not (
         group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
+
+
+# The options that make a repository command act on an org, a user or an owner instead.
+_ACCOUNT_GH_OFF_REPO = {'secret': ('--org', '-o', '--user', '-u'), 'variable': ('--org', '-o'),
+                        'ruleset': ('--org', '-o'), 'attestation': ('--owner', '-o')}
 
 
 def _account_gh(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
@@ -8817,6 +8826,9 @@ def _account_gh_login(args: List[str], env: Dict, cwd: Optional[str], state: Dic
 
 # GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
 _ACCOUNT_GH_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
+# A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
+_ACCOUNT_GH_REPOSITORY_QUERY = re.compile(
+    r'\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)')
 # `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
 _ACCOUNT_GH_API_FIELDS = {'-F': True, '--field': True, '-f': False, '--raw-field': False}
 _ACCOUNT_GH_PLACEHOLDERS = ('{owner}', '{repo}')
@@ -8901,7 +8913,7 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
         key, _, value = field.partition('=')
         if typed:
             typed_values.append(value)
-        if key in ('owner', 'name'):
+        if key in ('owner', 'name', 'query'):
             fields[key] = (value, typed)
     host = _account_gh_api_host(args, env)
     if not host:
@@ -8920,7 +8932,8 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
             return None
     if templated:
         repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
-    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields:
+    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and _ACCOUNT_GH_REPOSITORY_QUERY.search(
+            fields.get('query', ('', False))[0]):
         owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
         repo = _account_gh_repo_text(host, owner, name)
     else:

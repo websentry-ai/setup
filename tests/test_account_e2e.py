@@ -900,8 +900,8 @@ def test_b19_a_gh_call_sends_the_repository_it_acted_on(tool, accounts, gateway)
     name one outright. A call that acts on no repository sends none, and the login is sent as before."""
     expected = {
         'gh pr create --title ship --body done': 'acme/app',
-        'gh api graphql -F owner={owner} -F name={repo} -f query=q': 'acme/app',
-        'gh api graphql -f owner=acme -f name=app -f query=q': 'acme/app',
+        "gh api graphql -F owner={owner} -F name={repo} -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": 'acme/app',
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": 'acme/app',
         'gh pr view 7 -R acme-backup/app': 'acme-backup/app',
         'gh repo list': None,
         'gh search repos app': None,
@@ -1004,6 +1004,23 @@ def test_b26_gh_repo_steers_only_a_command_that_reads_the_checkout(tool, account
         'GH_REPO=acme-backup/app gh repo list': None,
         'GH_REPO=acme-backup/app gh repo create acme/new --private': 'acme/new',
         'GH_REPO=acme-backup/app gh pr list': 'acme-backup/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b27_a_gh_call_off_any_repository_sends_none(tool, accounts, gateway):
+    """GraphQL `owner`/`name` fields name a repository only when the query looks one up with them; an org, user or
+    owner option moves a repository command off the checkout."""
+    expected = {
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){search(query:$owner,"
+        "type:USER,first:1){issueCount} user(login:$name){id}}'": None,
+        'gh secret set NPM_TOKEN --org acme-corp': None,
+        'gh variable list -o acme-corp': None,
+        'gh attestation verify build.tgz --owner other': None,
+        'gh secret set NPM_TOKEN': 'acme/app',
     }
     body, _ = run_turn(tool, accounts, gateway, list(expected))
     entries = calls_by_command(body, list(expected))

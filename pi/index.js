@@ -2037,6 +2037,13 @@ var TEXT_OPTIONS = /* @__PURE__ */ new Set([
 ]);
 var API_FIELDS = { "-F": true, "--field": true, "-f": false, "--raw-field": false };
 var PLACEHOLDERS2 = ["{owner}", "{repo}"];
+var OFF_REPO = {
+  secret: ["--org", "-o", "--user", "-u"],
+  variable: ["--org", "-o"],
+  ruleset: ["--org", "-o"],
+  attestation: ["--owner", "-o"]
+};
+var REPOSITORY_QUERY = /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
 var NAME = /^[A-Za-z0-9_.-]+$/;
 var URL_SCHEMES = /* @__PURE__ */ new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
 var REMOTE_ORDER = ["upstream", "github", "origin"];
@@ -2223,6 +2230,7 @@ function setsDefault(args) {
 function onCheckout(args) {
   const [group, after] = subcommand(args);
   const action = subcommand(after)[0];
+  if ((OFF_REPO[group] ?? []).some((option2) => args.some((arg) => arg === option2 || arg.startsWith(option2.startsWith("--") ? `${option2}=` : option2)))) return false;
   return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 function checkoutRemotes(remotes) {
@@ -2262,7 +2270,7 @@ async function apiRepo(args, after, env, checkout) {
     const eq = field.indexOf("=");
     const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
     if (typed) typedValues.push(value);
-    if (key === "owner" || key === "name") fields.set(key, [value, typed]);
+    if (key === "owner" || key === "name" || key === "query") fields.set(key, [value, typed]);
   }
   const host = apiHost(args, env);
   if (!host) return void 0;
@@ -2281,7 +2289,9 @@ async function apiRepo(args, after, env, checkout) {
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
-  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0) repo = repoText([host, fill(owner), fill(name)]);
+  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && REPOSITORY_QUERY.test(fields.get("query")?.[0] ?? "")) {
+    repo = repoText([host, fill(owner), fill(name)]);
+  }
   return repo === void 0 ? void 0 : [repo, fromCheckout];
 }
 function endpointRepo(endpoint2, host) {

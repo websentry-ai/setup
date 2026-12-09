@@ -793,8 +793,8 @@ test("a gh call's tool_use entry carries the repository it acted on", async () =
   try {
     const expected: Record<string, string | undefined> = {
       "gh pr create --title ship --body done": "acme/app",
-      "gh api graphql -F owner={owner} -F name={repo} -f query=q": "acme/app",
-      "gh api graphql -f owner=acme -f name=app -f query=q": "acme/app",
+      "gh api graphql -F owner={owner} -F name={repo} -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": "acme/app",
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": "acme/app",
       "gh pr view 7 -R acme-backup/app": "acme-backup/app",
       "gh pr list -R ghe.acme.io/acme/app": "ghe.acme.io/acme/app",
       "gh repo list": undefined,
@@ -869,6 +869,23 @@ test("GH_REPO steers only a gh command that reads the checkout", async () => {
       "GH_REPO=acme-backup/app gh repo list": undefined,
       "GH_REPO=acme-backup/app gh repo create acme/new --private": "acme/new",
       "GH_REPO=acme-backup/app gh pr list": "acme-backup/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh call off any repository carries none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){search(query:$owner,type:USER,first:1){issueCount} user(login:$name){id}}'": undefined,
+      "gh secret set NPM_TOKEN --org acme-corp": undefined,
+      "gh variable list -o acme-corp": undefined,
+      "gh attestation verify build.tgz --owner other": undefined,
+      "gh secret set NPM_TOKEN": "acme/app",
     };
     const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
     assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);

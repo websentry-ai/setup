@@ -30,6 +30,13 @@ const TEXT_OPTIONS: ReadonlySet<string> = new Set([
 // `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
 const API_FIELDS: Record<string, boolean> = { "-F": true, "--field": true, "-f": false, "--raw-field": false };
 const PLACEHOLDERS = ["{owner}", "{repo}"];
+// The options that make a repository command act on an org, a user or an owner instead.
+const OFF_REPO: Record<string, readonly string[]> = {
+  secret: ["--org", "-o", "--user", "-u"], variable: ["--org", "-o"], ruleset: ["--org", "-o"], attestation: ["--owner", "-o"],
+};
+// A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
+const REPOSITORY_QUERY =
+  /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
 // GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
 const NAME = /^[A-Za-z0-9_.-]+$/;
 const URL_SCHEMES: ReadonlySet<string> = new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
@@ -212,6 +219,9 @@ export function setsDefault(args: readonly string[]): boolean {
 function onCheckout(args: readonly string[]): boolean {
   const [group, after] = subcommand(args);
   const action = subcommand(after)[0];
+  // An org, user or owner option moves the call off any repository, so gh resolves none.
+  if ((OFF_REPO[group] ?? []).some((option) =>
+    args.some((arg) => arg === option || arg.startsWith(option.startsWith("--") ? `${option}=` : option)))) return false;
   return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 
@@ -261,7 +271,7 @@ async function apiRepo(
     const eq = field.indexOf("=");
     const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
     if (typed) typedValues.push(value);
-    if (key === "owner" || key === "name") fields.set(key, [value, typed]);
+    if (key === "owner" || key === "name" || key === "query") fields.set(key, [value, typed]);
   }
   const host = apiHost(args, env);
   if (!host) return undefined;
@@ -283,7 +293,9 @@ async function apiRepo(
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint as string, true]), host);
-  else if (endpoint === "graphql" && owner !== undefined && name !== undefined) repo = repoText([host, fill(owner), fill(name)]);
+  else if (endpoint === "graphql" && owner !== undefined && name !== undefined && REPOSITORY_QUERY.test(fields.get("query")?.[0] ?? "")) {
+    repo = repoText([host, fill(owner), fill(name)]);
+  }
   return repo === undefined ? undefined : [repo, fromCheckout];
 }
 
