@@ -80,6 +80,8 @@ class _RefreshCase(unittest.TestCase):
             patch.object(unbound, "ERROR_LOG", self.error_log),
             patch.object(unbound, "CLAUDE_AI_CONNECTORS_CACHE_DIR", self.cache_dir),
             patch.object(unbound, "CLAUDE_MCP_CONFIG_PATH", self.config_path),
+            patch.object(unbound, "_CONFIG_DIR", self.root / ".claude"),
+            patch.object(unbound, "MANAGED_SETTINGS_DIRS", [self.root / "managed"]),
             patch.object(unbound, "CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS", 2),
             patch.object(unbound, "get_api_key", lambda: None),
             patch.object(unbound, "report_error_to_gateway",
@@ -267,6 +269,25 @@ class TestRefreshBackoff(_RefreshCase):
         self.run_refresh("disabled")
         self.config_path.write_text(json.dumps({"claudeAiMcpEverConnected": ["claude.ai Linear"],
                                                 "oauthAccount": {"accountUuid": "a-2", "organizationUuid": "o-2"}}))
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_a_new_connector_ends_the_skip(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(3):
+            self.run_refresh("none")
+        self.assertEqual(self.session_start_spawns(), [])
+        self.ever_connected(["claude.ai Linear", "claude.ai Notion"])
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_signing_in_again_to_the_same_account_ends_the_skip(self):
+        self.ever_connected(["claude.ai Linear"])
+        credentials = self.root / ".claude" / ".credentials.json"
+        credentials.parent.mkdir()
+        credentials.write_text("{}")
+        os.utime(credentials, ns=(1, 1))
+        self.run_refresh("disabled")
+        self.assertEqual(self.session_start_spawns(), [])
+        os.utime(credentials, ns=(2, 2))
         self.assertEqual(len(self.session_start_spawns()), 1)
 
     def test_turning_connectors_back_on_in_settings_ends_the_skip(self):

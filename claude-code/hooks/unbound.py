@@ -1769,13 +1769,21 @@ def _read_claude_ai_connectors_backoff_file() -> Dict:
 
 
 def _claude_ai_connectors_availability() -> str:
-    """Hash of the sign-in and settings that turn claude.ai connectors on or off; a change ends a skip."""
-    parts = []
+    """Hash of the sign-in, connectors and settings that turn claude.ai connectors on or off; a change ends a skip."""
     try:
-        oauth = json.loads(CLAUDE_MCP_CONFIG_PATH.read_text(encoding='utf-8')).get('oauthAccount')
+        config = json.loads(CLAUDE_MCP_CONFIG_PATH.read_text(encoding='utf-8'))
     except Exception:
-        oauth = None
-    parts += [str(oauth.get(k, '')) if isinstance(oauth, dict) else '' for k in ('accountUuid', 'organizationUuid')]
+        config = None
+    config = config if isinstance(config, dict) else {}
+    oauth = config.get('oauthAccount')
+    parts = [str(oauth.get(k, '')) if isinstance(oauth, dict) else '' for k in ('accountUuid', 'organizationUuid')]
+    # A connector added on claude.ai shows up here once a session connects it.
+    parts.append(json.dumps(config.get('claudeAiMcpEverConnected'), sort_keys=True))
+    try:
+        # A new sign-in to the same account rewrites this file (Linux and Windows; macOS keeps it in the keychain).
+        parts.append(str((_CONFIG_DIR / '.credentials.json').stat().st_mtime_ns))
+    except OSError:
+        parts.append('')
     for path in [_CONFIG_DIR / 'settings.json', _CONFIG_DIR / 'settings.local.json'] + _managed_settings_files():
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
@@ -1808,8 +1816,12 @@ def _write_claude_ai_connectors_backoff(state: Optional[Dict]) -> None:
         CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         # Written aside and swapped in, so a session reading it at the same time never sees half a file.
         tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
-        tmp.write_text(json.dumps(states), encoding='utf-8')
-        os.replace(tmp, path)
+        try:
+            tmp.write_text(json.dumps(states), encoding='utf-8')
+            os.replace(tmp, path)
+        finally:
+            # Left only when the swap failed, as on Windows while another session reads the file.
+            tmp.unlink(missing_ok=True)
     except OSError as exc:
         log_error(f"claude.ai connector refresh backoff write failed: {exc}", 'mcp_connector')
 
@@ -1891,7 +1903,8 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             }
             off_reason = None if connector_urls else _claude_ai_connectors_off_reason(debug_log)
             if (connector_urls or off_reason) and not finish.acquire(blocking=False):
-                break  # The timeout came first and records the result.
+                timed_out.wait()  # The timeout came first; it sets this right after taking the lock.
+                break
             if connector_urls:
                 _store_claude_ai_connectors(session_id, cache_path, connector_urls)
                 _write_claude_ai_connectors_backoff(None)
