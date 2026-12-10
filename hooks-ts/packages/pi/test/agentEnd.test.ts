@@ -1018,9 +1018,10 @@ test("a GraphQL call that picks an operation or skips the lookup sends no reposi
   try {
     const command = "gh api graphql -f operationName=A -f owner=acme -f name=app -f query='query A{viewer{login}} query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'";
     const skipped = "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name) @skip(if:true) {id} viewer{login}}'";
-    const entries = await ghTurn(cwd, [[command, "allow"], [skipped, "allow"]]);
-    assert.ok(entries.has(command) && entries.has(skipped));
-    assert.deepEqual([entries.get(command)?.gh_repo, entries.get(skipped)?.gh_repo], [undefined, undefined]);
+    const piped = "gh api graphql --input body.json -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'";
+    const entries = await ghTurn(cwd, [[command, "allow"], [skipped, "allow"], [piped, "allow"]]);
+    assert.ok(entries.has(command) && entries.has(skipped) && entries.has(piped));
+    assert.deepEqual([command, skipped, piped].map((c) => entries.get(c)?.gh_repo), [undefined, undefined, undefined]);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

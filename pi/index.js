@@ -2322,7 +2322,7 @@ async function apiRepo(args, after, env, checkout, defaultHost) {
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
-  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && !fields.has("operationName") && looksUpRepository(fields.get("query")?.[0] ?? "")) {
+  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && !fields.has("operationName") && !after.some((arg) => arg === "--input" || arg.startsWith("--input=")) && looksUpRepository(fields.get("query")?.[0] ?? "")) {
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === void 0 ? void 0 : [repo, fromCheckout];

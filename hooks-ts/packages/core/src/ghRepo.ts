@@ -321,8 +321,9 @@ async function apiRepo(
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint as string, true]), host);
   else if (endpoint === "graphql" && owner !== undefined && name !== undefined && !fields.has("operationName")
-    && looksUpRepository(fields.get("query")?.[0] ?? "")) {
-    // An operationName picks one of several operations, which may not be the one that looks the repository up.
+    && !after.some((arg) => arg === "--input" || arg.startsWith("--input=")) && looksUpRepository(fields.get("query")?.[0] ?? "")) {
+    // An operationName picks one of several operations, which may not be the one that looks the repository up;
+    // with `--input` the body is that file, and the fields only go to the query string.
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === undefined ? undefined : [repo, fromCheckout];

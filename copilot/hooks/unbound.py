@@ -10619,9 +10619,11 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
             return None
     if templated:
         repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
-    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and 'operationName' not in fields and (
+    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and 'operationName' not in fields and not any(
+            arg == '--input' or arg.startswith('--input=') for arg in after) and (
             _account_gh_looks_up_repository(fields.get('query', ('', False))[0])):
-        # An operationName picks one of several operations, which may not be the one that looks the repository up.
+        # An operationName picks one of several operations, which may not be the one that looks the repository up;
+        # with `--input` the body is that file, and the fields only go to the query string.
         owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
         repo = _account_gh_repo_text(host, owner, name)
     else:

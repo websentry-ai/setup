@@ -1140,9 +1140,11 @@ def test_b36_a_graphql_call_that_picks_an_operation_or_skips_the_lookup_sends_no
                "query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'")
     skipped = ("gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository("
                "owner:$owner,name:$name) @skip(if:true) {id} viewer{login}}'")
-    body, _ = run_turn(tool, accounts, gateway, [command, skipped])
-    entries = calls_by_command(body, [command, skipped])
-    assert [entries[command].get('gh_repo'), entries[skipped].get('gh_repo')] == [None, None]
+    piped = ("gh api graphql --input body.json -f owner=acme -f name=app -f query='query($owner:String!,$name:String!)"
+             "{repository(owner:$owner,name:$name){id}}'")
+    body, _ = run_turn(tool, accounts, gateway, [command, skipped, piped])
+    entries = calls_by_command(body, [command, skipped, piped])
+    assert [entries[c].get('gh_repo') for c in (command, skipped, piped)] == [None, None, None]
 
 
 @pytest.mark.parametrize('tool', TOOLS)
