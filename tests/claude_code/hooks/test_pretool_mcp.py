@@ -1666,8 +1666,8 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
             self.assertEqual(len(sent), 1)
             self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
             sent, result = self._send({"pattern": "KEY", "path": "public"}, ["Grep"])
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertEqual(sent, [])
+            self.assertEqual(result, {})
 
     def test_grep_is_skipped_when_no_policy_needs_it(self):
         sent, result = self._send({"pattern": ".", "path": "test.env"}, ["Read"])

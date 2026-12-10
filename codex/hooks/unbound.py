@@ -3064,7 +3064,7 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
             result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
             if result == 'approved':
-                request_body['approval_retry'] = {'requestId': request_id, 'policyIds': policy_ids}
+                return transform_response_for_codex({'decision': 'allow'})
             elif result == 'deny':
                 return transform_response_for_codex({
                     'decision': 'deny',
