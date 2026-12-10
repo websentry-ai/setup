@@ -2327,15 +2327,16 @@ async function apiHost(args, defaultHost) {
   if (host !== void 0 || !known) return host;
   return defaultHost();
 }
-async function ghRepoOf(args, env, checkout, signedIn) {
+async function ghRepoOf(args, env, checkout, signedIn2) {
   const defaultHost = async () => {
     const [host, known2] = env("GH_HOST");
     if (!known2 || host !== void 0) return host;
-    return await signedIn() ? "github.com" : void 0;
+    return await signedIn2() ? "github.com" : void 0;
   };
   const [group, after] = subcommand(args);
-  if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [action, rest] = subcommand(after);
+  if (args.includes("--help") || args.includes("-h") && group !== "auth" && !(group === "repo" && ["create", "edit"].includes(action))) return void 0;
+  if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
   if (!known) return void 0;
   let [named, readable] = operand !== void 0 ? [operand, true] : group === "repo" && !REPO_OPERAND.has(action) && action !== "create" ? option(args, ["-R", "--repo"], true) : callRepo(args, (name) => name === "GH_REPO" ? [void 0, true] : env(name));
@@ -2355,7 +2356,7 @@ async function ghRepoOf(args, env, checkout, signedIn) {
 var ALLOWED_RUNS = [
   ["ssh", "-G"],
   ["git", "-C"],
-  ["gh", "config", "get", "-h", "github.com", "user"],
+  ["gh", "config", "get", "-h"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"],
   ["scutil", "--dns"]
 ];
@@ -2662,7 +2663,9 @@ async function run(argv, state, keepMs = 0) {
     if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 6 && args[2] === "config" && args[3] === "--get" && args[4] === `--default=${GH_UNSET}` && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
       return void 0;
     }
-    if (file === "gh" && args.length !== 5) return void 0;
+    if (file === "gh" && !(args.length === 5 && args[4] === "user" && /^[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?$/.test(args[3] ?? ""))) {
+      return void 0;
+    }
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join6(tmpdir2(), "unbound-ssh-"));
       const end2 = argv.indexOf("--");
@@ -5978,29 +5981,34 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
   } catch {
     return;
   }
+  const found = [];
+  const withdraw = () => {
+    for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
+    found.splice(0, found.length, ...found.filter(([, checkout]) => !checkout));
+  };
   for (const call of calls) {
     const args = call.args.map(unmark);
     if (call.name === "git" && movesRemote(args) || call.name === "gh" && setsDefault(args)) {
-      for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
+      withdraw();
       if (call.name === "git") continue;
     }
-    if (call.name !== "gh" || ghRepos.has(id) || !sure || call.unsure === true || call.otherUser) continue;
+    if (call.name !== "gh" || !sure || call.unsure === true || call.otherUser) continue;
     if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
     const read = (name) => {
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [void 0, false] : [value || void 0, true];
     };
-    const found = await ghRepoOf(
-      args,
-      read,
-      () => checkoutRepo(call.cwd, state, read),
-      async () => (await lookupOnce(["gh", "config", "get", "-h", "github.com", "user"], state) ?? "").trim() !== ""
-    );
-    if (found === void 0) continue;
-    ghRepos.set(id, found[0]);
-    if (found[1]) fromCheckout.push(id);
+    const repo = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read), () => signedIn("github.com", state));
+    if (repo !== void 0) found.push(repo);
   }
-  if (GIT_CONFIG_NAMED.test(command2)) fromCheckout.splice(0).forEach((moved) => ghRepos.delete(moved));
+  if (GIT_CONFIG_NAMED.test(command2)) withdraw();
+  const [first] = found;
+  if (first === void 0) return;
+  ghRepos.set(id, first[0]);
+  if (first[1]) fromCheckout.push(id);
+}
+async function signedIn(host, state) {
+  return (await lookupOnce(["gh", "config", "get", "-h", host, "user"], state) ?? "").trim() !== "";
 }
 async function checkoutRepo(cwd, state, env) {
   if (cwd === void 0) return void 0;
@@ -6033,6 +6041,8 @@ async function checkoutRepo(cwd, state, env) {
   }
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
   if (ssh && !mapped.includes(".")) return void 0;
+  const lowered = mapped.toLowerCase();
+  if (lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !await signedIn(mapped, state)) return void 0;
   const repo = resolved !== void 0 && resolved !== "base" ? resolved.split("/") : fromUrl;
   return repo?.length === 2 ? [mapped, repo[0], repo[1]] : void 0;
 }

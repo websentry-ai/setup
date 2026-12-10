@@ -8700,9 +8700,9 @@ _ACCOUNT_GH_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
 # A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
 _ACCOUNT_GH_REPOSITORY_QUERY = re.compile(
     r'\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)')
-# `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
 # GraphQL's strings, block strings and `#` comments: text in them selects no field.
 _ACCOUNT_GH_GRAPHQL_TEXT = re.compile(r'"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*')
+# `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
 _ACCOUNT_GH_API_FIELDS = {'-F': True, '--field': True, '-f': False, '--raw-field': False}
 _ACCOUNT_GH_PLACEHOLDERS = ('{owner}', '{repo}')
 
@@ -8711,9 +8711,13 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
     """(the repository a gh call acted on, whether the checkout's remote decided it), in gh's own order: the one it
     names, else the checkout's for a command that acts on it; None when it acts on none or can't be told."""
     group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+    action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
+    # A help request acts on no repository; `-h` is the host under `gh auth` and the homepage under `gh repo create`
+    # and `edit`.
+    if '--help' in args or ('-h' in args and group != 'auth' and not (group == 'repo' and action in ('create', 'edit'))):
+        return None
     if group == 'api':
         return _account_gh_api_repo(args, after, env, cwd, state)
-    action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
     operand, readable = _account_gh_repo_operand(rest) if (
         group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND) else (None, True)
     if not readable:
@@ -8894,9 +8898,19 @@ def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Opt
         # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
         host = _transfer_ssh_hostname(host, [], cwd, state)[0]
         host = host if '.' in host else None
+    if host and not _account_gh_signs_in(host, cwd, env, state):
+        return None
     repo = (resolved if resolved != 'base' else None) or (_account_repo_of(url) if host else None)
     parts = repo.split('/') if host and repo else []
     return (host, parts[0], parts[1]) if len(parts) == 2 else None
+
+
+def _account_gh_signs_in(host: str, cwd: Optional[str], env: Dict, state: Dict) -> bool:
+    """Whether gh can sign in to a checkout's host, or refuses the call: github.com, a ghe.com tenant, or a host it
+    holds a login for."""
+    lowered = host.lower()
+    return lowered == 'github.com' or lowered.endswith('.ghe.com') or bool(_account_first_line(
+        ['gh', 'config', 'get', '-h', host, 'user'], cwd, env, state, ('gh-user', host, cwd, _account_env_key(env))))
 
 
 def _account_gh_repo_text(host: str, owner: str, name: str) -> Optional[str]:
@@ -9637,8 +9651,9 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             edited |= _account_call_writes(program, args, state)
             switched = _account_switches(program, args)
             # Run as another user, a switch changes that user's configuration, not ours; only a git write to this
-            # repository's config, which both read, still moves our pushes.
-            if switched and other_user and (switched not in ('git-remote', 'git-branch', 'git-include') or any(
+            # repository's config, which both read, still moves our pushes and the repository gh reads.
+            local = ('git-remote', 'git-branch', 'git-include', 'gh-default')
+            if switched and other_user and (switched not in local or any(
                     arg in ('--global', '--system', '-f', '--file', '-C', '--git-dir')
                     or arg.startswith(('--file=', '--git-dir=')) for arg in args)):
                 switched = None

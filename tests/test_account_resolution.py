@@ -23,7 +23,7 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = 'a3377ac28353b0008ef0fddd435ab23e77e757ba20008ef7770d3122c264531f'
+BLOCK_SHA256 = '3b841c7d7c3d0a93f937f6d43161cbbf47fb7fefa7af5f53b8c5905c4c7ce3fd'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 

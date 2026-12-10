@@ -1145,6 +1145,32 @@ def test_b36_a_graphql_call_that_picks_an_operation_or_skips_the_lookup_sends_no
     assert [entries[command].get('gh_repo'), entries[skipped].get('gh_repo')] == [None, None]
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+@pytest.mark.parametrize('remote', ['git@gitlab.com:team/app.git', 'git@github.com-work:acme/app.git'])
+def test_b37_a_checkout_on_a_host_gh_cannot_sign_in_to_sends_no_repository(tool, remote, accounts, gateway):
+    """gh refuses a checkout whose remote is on a host it holds no login for, an unmapped ssh alias included."""
+    for name in ('origin', 'backup'):
+        _git(accounts['project'], accounts['home'], 'remote', 'remove', name)
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'origin', remote)
+    expected = {'gh pr view 1': None, 'gh pr view 2 -R acme/app': 'acme/app'}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b38_withdrawal_keeps_a_named_repository_another_user_withdraws_and_help_acts_on_none(tool, accounts, gateway):
+    """A remote change drops the checkout's repository and keeps a later named one in the same command; another
+    user's write to this checkout's gh-resolved moves it too; a help request acts on no repository."""
+    chained = 'gh pr view 1; gh pr view 2 -R acme/other; git remote set-url origin https://github.com/x/y.git'
+    commands = [chained, 'gh pr view 3', 'sudo -u builder git config remote.upstream.gh-resolved base',
+                'gh pr view --help', 'gh pr view 4 -h']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert {command: entries[command].get('gh_repo') for command in commands if 'git config' not in command} == {
+        chained: 'acme/other', 'gh pr view 3': None, 'gh pr view --help': None, 'gh pr view 4 -h': None}
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

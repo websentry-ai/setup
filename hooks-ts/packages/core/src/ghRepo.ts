@@ -354,8 +354,12 @@ export async function ghRepoOf(
     return await signedIn() ? "github.com" : undefined;
   };
   const [group, after] = subcommand(args);
-  if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [action, rest] = subcommand(after);
+  // A help request acts on no repository; `-h` is the host under `gh auth` and the homepage under `gh repo create`
+  // and `edit`.
+  if (args.includes("--help") || (args.includes("-h") && group !== "auth"
+    && !(group === "repo" && ["create", "edit"].includes(action)))) return undefined;
+  if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [undefined, true];
   if (!known) return undefined;
   // GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.

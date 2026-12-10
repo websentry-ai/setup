@@ -33,7 +33,7 @@ export interface Transfer {
 
 /** Only these lookups are ever run; anything else is refused before it starts. DNS is a resolver call. */
 const ALLOWED_RUNS: readonly (readonly string[])[] = [
-  ["ssh", "-G"], ["git", "-C"], ["gh", "config", "get", "-h", "github.com", "user"],
+  ["ssh", "-G"], ["git", "-C"], ["gh", "config", "get", "-h"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"], ["scutil", "--dns"],
 ];
 const RUN_TIMEOUT_MS = 5_000;
@@ -376,7 +376,10 @@ async function run(argv: string[], state: State, keepMs = 0): Promise<string | u
         && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
       return undefined;
     }
-    if (file === "gh" && args.length !== 5) return undefined;
+    // `gh config get -h <host> user` only.
+    if (file === "gh" && !(args.length === 5 && args[4] === "user" && /^[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?$/.test(args[3] ?? ""))) {
+      return undefined;
+    }
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join(tmpdir(), "unbound-ssh-"));
       const end = argv.indexOf("--");
@@ -4481,7 +4484,7 @@ function movesRemote(args: readonly string[]): boolean {
   return !rest.some((arg) => reads.includes(arg)) && rest.some((arg) => /^(?:remote|url|branch|include)/i.test(arg));
 }
 
-/** The repository each gh call in a command acted on, first kept; a later remote change drops the checkout's. */
+/** The repository the first gh call in a command still standing acted on; a later remote change drops the checkout's. */
 async function ghReposOf(
   command: string, id: string, cwd: string | undefined, state: State, sure: boolean,
   [ghRepos, fromCheckout]: [Map<string, string>, string[]],
@@ -4492,26 +4495,38 @@ async function ghReposOf(
   } catch {
     return;
   }
+  // Every gh call's [repository, whether the checkout decided it], so a withdrawn one leaves the next standing.
+  const found: [string, boolean][] = [];
+  const withdraw = (): void => {
+    for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
+    found.splice(0, found.length, ...found.filter(([, checkout]) => !checkout));
+  };
   for (const call of calls) {
     const args = call.args.map(unmark);
     if ((call.name === "git" && movesRemote(args)) || (call.name === "gh" && setsDefault(args))) {
-      for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
+      withdraw();
       if (call.name === "git") continue;
     }
-    if (call.name !== "gh" || ghRepos.has(id) || !sure || call.unsure === true || call.otherUser) continue;
+    if (call.name !== "gh" || !sure || call.unsure === true || call.otherUser) continue;
     if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
     const read: EnvReader = (name) => {
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [undefined, false] : [value || undefined, true];
     };
-    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read),
-      async () => ((await lookupOnce(["gh", "config", "get", "-h", "github.com", "user"], state)) ?? "").trim() !== "");
-    if (found === undefined) continue;
-    ghRepos.set(id, found[0]);
-    if (found[1]) fromCheckout.push(id);
+    const repo = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read), () => signedIn("github.com", state));
+    if (repo !== undefined) found.push(repo);
   }
   // A shell edit of a git config file can move any remote, so a command naming one unsettles them, its own included.
-  if (GIT_CONFIG_NAMED.test(command)) fromCheckout.splice(0).forEach((moved) => ghRepos.delete(moved));
+  if (GIT_CONFIG_NAMED.test(command)) withdraw();
+  const [first] = found;
+  if (first === undefined) return;
+  ghRepos.set(id, first[0]);
+  if (first[1]) fromCheckout.push(id);
+}
+
+/** Whether gh holds a login for a host, from its own config. */
+async function signedIn(host: string, state: State): Promise<boolean> {
+  return ((await lookupOnce(["gh", "config", "get", "-h", host, "user"], state)) ?? "").trim() !== "";
 }
 
 /** The checkout's repository as gh reads it from its remotes; undefined when it can't be read. */
@@ -4545,6 +4560,10 @@ async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReade
   // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
   if (ssh && !mapped.includes(".")) return undefined;
+  // gh refuses a checkout whose remote is on a host it can't sign in to: not github.com, a ghe.com tenant or one it
+  // holds a login for.
+  const lowered = mapped.toLowerCase();
+  if (lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !(await signedIn(mapped, state))) return undefined;
   const repo = resolved !== undefined && resolved !== "base" ? resolved.split("/") : fromUrl;
   return repo?.length === 2 ? [mapped, repo[0] as string, repo[1] as string] : undefined;
 }

@@ -1026,6 +1026,34 @@ test("a GraphQL call that picks an operation or skips the lookup sends no reposi
   }
 });
 
+test("a checkout on a host gh can't sign in to sends no repository", async () => {
+  for (const remote of ["git@gitlab.com:team/app.git", "git@github.com-work:acme/app.git"]) {
+    const cwd = checkout(remote);
+    try {
+      const expected: Record<string, string | undefined> = { "gh pr view 1": undefined, "gh pr view 2 -R acme/app": "acme/app" };
+      const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected, remote);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+test("withdrawal keeps a named repository, another user withdraws, and help acts on none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const chained = "gh pr view 1; gh pr view 2 -R acme/other; git remote set-url origin https://github.com/x/y.git";
+    const commands = [chained, "gh pr view 3", "sudo -u builder git config remote.upstream.gh-resolved base",
+      "gh pr view --help", "gh pr view 4 -h"];
+    const entries = await ghTurn(cwd, commands.map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(commands.filter((command) => !command.includes("git config"))
+      .map((command) => [command, entries.get(command)?.gh_repo])),
+    { [chained]: "acme/other", "gh pr view 3": undefined, "gh pr view --help": undefined, "gh pr view 4 -h": undefined });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";
