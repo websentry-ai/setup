@@ -1266,11 +1266,11 @@ def _extract_mcp_server_fields(server: Dict) -> Optional[Dict]:
         return None
     result = {}
     if server.get('url'):
-        result['url'] = _redact_url(server['url'])
+        result['url'] = server['url']
     if server.get('command'):
         result['command'] = server['command']
     if server.get('args'):
-        result['args'] = _redact_mcp_args(server['args'])
+        result['args'] = server['args']
     if server.get('type'):
         result['type'] = server['type']
     return result if result else None
@@ -1300,6 +1300,15 @@ def _redact_mcp_args(args: List) -> List:
         else:
             result.append(value)
     return result
+
+
+def _redact_mcp_server_config(server: Dict) -> Dict:
+    redacted = dict(server)
+    if redacted.get('url'):
+        redacted['url'] = _redact_url(redacted['url'])
+    if redacted.get('args'):
+        redacted['args'] = _redact_mcp_args(redacted['args'])
+    return redacted
 
 
 def _mangle_mcp_token(s: Optional[str]) -> str:
@@ -4438,6 +4447,12 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     model = (event.get('model') or _transcript_model(transcript_path)
              or _get_session_model(session_id) or 'auto')
 
+    gateway_metadata = dict(metadata)
+    if isinstance(gateway_metadata.get('mcp_server_config'), dict):
+        gateway_metadata['mcp_server_config'] = _redact_mcp_server_config(
+            gateway_metadata['mcp_server_config']
+        )
+
     request_body = {
         'conversation_id': session_id,
         'unbound_app_label': _unbound_app_label(event),
@@ -4446,7 +4461,7 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
         'pre_tool_use_data': {
             'command': command,
             'tool_name': tool_name,
-            'metadata': metadata
+            'metadata': gateway_metadata
         },
         'account_identity': build_account_identity(event),
         'client_entrypoint': client_entrypoint,
