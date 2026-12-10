@@ -80,6 +80,8 @@ export interface TurnLogToolUse {
   ts?: string;
   /** Where a shell call sent to or fetched from, resolved locally as hosts and address kinds only; absent when none. */
   transfer?: Transfer;
+  /** The repository a gh call acted on, `owner/repo` or `host/owner/repo`; absent when none or not known. */
+  gh_repo?: string;
 }
 
 export interface TurnLogMessage {
@@ -139,6 +141,8 @@ export interface TurnLogOptions {
   accountIdentity?: AccountIdentity;
   /** Each shell call's transfer, keyed by `tool_use_id`. */
   transfers?: ReadonlyMap<string, Transfer>;
+  /** The repository each gh call acted on, keyed by `tool_use_id`. */
+  ghRepos?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -332,6 +336,8 @@ export function buildTurnLogBody(record: TurnRecord, opts: TurnLogOptions): Turn
       if (ts !== undefined) entry.ts = ts;
       const transfer = toolUseId === "" ? undefined : opts?.transfers?.get(toolUseId);
       if (transfer !== undefined) entry.transfer = transfer;
+      const ghRepo = toolUseId === "" ? undefined : opts?.ghRepos?.get(toolUseId);
+      if (ghRepo !== undefined) entry.gh_repo = ghRepo;
       return entry;
     });
   } catch {

@@ -31,7 +31,7 @@ from tests.test_transfer_e2e import (  # noqa: F401  (gateway and sandbox are fi
 
 TOOLS = sorted(HOOKS)
 # The keys account resolution adds to a shell call's turn-log entry; nothing else may differ from the old hook.
-NEW_KEYS = frozenset({'accounts', 'pushed_repo', 'pushed_remote', 'pushed'})
+NEW_KEYS = frozenset({'accounts', 'pushed_repo', 'pushed_remote', 'pushed', 'gh_repo'})
 # What the older hook still sends on each tool call and this one no longer does: the shell rides on the policy check only.
 DROPPED_KEYS = frozenset({'shell', 'shell_source'})
 # The hook's own per-turn lookup budget (_ACCOUNT_TURN_BUDGET).
@@ -889,6 +889,371 @@ def test_b18_a_commit_and_push_sends_the_repository_and_github_login_and_no_comm
     assert entry.get('accounts') == [GH_ACCOUNT], json.dumps(entry, indent=2)
     assert EMAIL not in json.dumps(entry), json.dumps(entry, indent=2)
     assert_no_secret(gateway)
+
+
+# --- B19–B22: the repository a gh call acted on -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b19_a_gh_call_sends_the_repository_it_acted_on(tool, accounts, gateway):
+    """gh reads the checkout's remote for a repo command and for `gh api`'s placeholders; `owner`/`name` fields
+    name one outright. A call that acts on no repository sends none, and the login is sent as before."""
+    expected = {
+        'gh pr create --title ship --body done': 'acme/app',
+        "gh api graphql -F owner={owner} -F name={repo} -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": 'acme/app',
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": 'acme/app',
+        'gh pr view 7 -R acme-backup/app': 'acme-backup/app',
+        'gh repo list': None,
+        'gh search repos app': None,
+        'gh api user': None,
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    keep('b19', tool, body)
+    entries = calls_by_command(body, list(expected))
+    for command, repo in expected.items():
+        assert entries[command].get('gh_repo') == repo, '%s: %s' % (command, json.dumps(entries[command], indent=2))
+        assert 'pushed_repo' not in entries[command], json.dumps(entries[command], indent=2)
+    assert entries['gh pr create --title ship --body done'].get('accounts') == [GH_ACCOUNT]
+    assert_no_secret(gateway)
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b20_a_gh_repository_option_that_cannot_be_read_sends_no_repository(tool, accounts, gateway):
+    commands = ['gh pr list -R "$(cat repo.txt)"', 'gh repo view "$(cat owner.txt)/app"', 'gh pr view "$(cat pr.txt)"',
+                'gh api graphql -f owner={owner} -f name=app -f query=q']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    for command, entry in calls_by_command(body, commands).items():
+        assert 'gh_repo' not in entry, '%s: %s' % (command, json.dumps(entry, indent=2))
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+@pytest.mark.parametrize('remote', [None, '/srv/git/app.git'], ids=['no-checkout', 'unreadable-remote'])
+def test_b21_a_gh_call_with_no_readable_checkout_sends_no_repository(tool, remote, sandbox, warm_tools, gateway):
+    home, project = sandbox['home'], sandbox['project']
+    _write_accounts(home)
+    _add_tools(sandbox['bin'])
+    if remote:
+        _git(project, home, 'init', '-q', '-b', 'main')
+        _git(project, home, 'remote', 'add', 'origin', remote)
+    commands = ['gh pr create --title ship --body done', 'gh api repos/{owner}/{repo}/pulls']
+    body, _ = run_turn(tool, sandbox, gateway, commands)
+    for command, entry in calls_by_command(body, commands).items():
+        assert 'gh_repo' not in entry, '%s: %s' % (command, json.dumps(entry, indent=2))
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b22_a_remote_change_later_in_the_turn_leaves_the_checkouts_repository_unknown(tool, accounts, gateway):
+    """The checkout's remote is read when the turn ends, after the change; a repository named outright stays."""
+    commands = ['gh pr view 7', 'gh pr view 7 -R acme/app',
+                'git remote set-url origin https://github.com/other/app.git']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert 'gh_repo' not in entries['gh pr view 7'], json.dumps(entries['gh pr view 7'], indent=2)
+    assert entries['gh pr view 7 -R acme/app'].get('gh_repo') == 'acme/app'
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b23_a_gh_call_names_the_repository_on_the_host_it_reached(tool, accounts, gateway):
+    """A filled `gh api` endpoint names its own repository; a bare OWNER/REPO lives on GH_HOST; a placeholder
+    repository on another host than the API host is not the one the call reached."""
+    expected = {
+        'gh api repos/{owner}/other': 'acme/other',
+        'gh api --hostname ghe.acme.io repos/{owner}/{repo}': None,
+        'GH_HOST=ghe.acme.io gh pr view 7 -R acme/app': 'ghe.acme.io/acme/app',
+        'GH_HOST=ghe.acme.io GH_REPO=acme/app gh pr list': 'ghe.acme.io/acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b24_a_gh_call_names_no_repository_it_did_not_act_on(tool, accounts, gateway):
+    """`owner`/`name` fields name a repository only in a GraphQL call; a bare REPO is the signed-in user's, which can't
+    be read offline; `gh repo set-default` picks the checkout remote ahead of gh's name order."""
+    _git(accounts['project'], accounts['home'], 'config', 'remote.backup.gh-resolved', 'base')
+    expected = {
+        'gh api user -X GET -f owner=acme -f name=app': None,
+        'gh repo view scratch': None,
+        'gh repo delete scratch --yes': None,
+        'gh pr create --title ship --body done': 'acme-backup/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b25_a_gh_repo_operand_after_a_flag_and_a_later_set_default(tool, accounts, gateway):
+    """A no-value flag before a `gh repo` operand leaves it the operand; `gh repo set-default` later in the turn moves
+    what an earlier call read from the checkout."""
+    expected = {
+        'gh pr view 7': None,
+        'gh repo view -w acme-backup/app': 'acme-backup/app',
+        'gh repo archive -y scratch': None,
+        'gh repo set-default acme-backup/app': 'acme-backup/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b26_gh_repo_steers_only_a_command_that_reads_the_checkout(tool, accounts, gateway):
+    expected = {
+        'GH_REPO=acme-backup/app gh repo list': None,
+        'GH_REPO=acme-backup/app gh repo create acme/new --private': 'acme/new',
+        'GH_REPO=acme-backup/app gh pr list': 'acme-backup/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b27_a_gh_call_off_any_repository_sends_none(tool, accounts, gateway):
+    """GraphQL `owner`/`name` fields name a repository only when the query looks one up with them; an org, user or
+    owner option moves a repository command off the checkout."""
+    # `gh secret` refuses a checkout with more than one remote.
+    _git(accounts['project'], accounts['home'], 'remote', 'remove', 'backup')
+    expected = {
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){search(query:$owner,"
+        "type:USER,first:1){issueCount} user(login:$name){id}}'": None,
+        'gh secret set NPM_TOKEN --org acme-corp': None,
+        'gh variable list -o acme-corp': None,
+        'gh attestation verify build.tgz --owner other': None,
+        'gh secret set NPM_TOKEN': 'acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b28_a_gh_call_sends_no_repository_gh_may_not_have_picked(tool, accounts, gateway):
+    """gh skips remotes on hosts it isn't signed in to, which can't be read here, so a checkout whose remotes span
+    hosts sends nothing; a repository lookup inside a GraphQL comment names nothing."""
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'upstream', 'git@gitlab.com:x/y.git')
+    expected = {
+        'gh pr create --title ship --body done': None,
+        "gh api graphql -f owner=acme -f name=app -f query='# repository(owner:$owner,name:$name)\n{viewer{login}}'": None,
+        'gh pr view 7 -R acme/app': 'acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b29_a_gh_repo_operand_after_the_option_delimiter_and_graphql_string_text(tool, accounts, gateway):
+    """A `gh repo` operand after `--` is still the one it names; a repository lookup inside a GraphQL string names
+    nothing, and a `#` inside a string starts no comment."""
+    expected = {
+        'gh repo view -- acme/other': 'acme/other',
+        "gh api graphql -f owner=acme -f name=app -f query='query{search(query:\"repository(owner:$owner,name:$name)\","
+        "type:REPOSITORY,first:1){repositoryCount}}'": None,
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){a:search(query:\"#1\","
+        "type:ISSUE,first:1){issueCount} repository(owner:$owner,name:$name){id}}'": 'acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b30_a_git_config_write_to_gh_resolved_withdraws_the_checkout_repository(tool, accounts, gateway):
+    """Setting or unsetting `remote.<name>.gh-resolved` moves what gh reads from the checkout, as set-default does."""
+    commands = ['gh pr view 1', 'git config remote.origin.gh-resolved base', 'gh pr view 2',
+                'git config --unset remote.origin.gh-resolved', 'gh pr view 3 -R acme/app']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert {command: entries[command].get('gh_repo') for command in commands if command.startswith('gh')} == {
+        'gh pr view 1': None, 'gh pr view 2': None, 'gh pr view 3 -R acme/app': 'acme/app'}
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b31_an_unread_operand_that_is_no_url_keeps_the_checkout(tool, accounts, gateway):
+    """A tag or a label the walk can't read is no repository, so the call keeps the checkout's login and repository;
+    an unread `gh pr` operand may be a URL, so it sends no repository but keeps the checkout's login."""
+    commands = ['gh release create "$(cat VERSION)"', 'gh label create "$(cat name)"', 'gh pr view "$(cat url)"']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert {command: (entries[command].get('gh_repo'), entries[command].get('accounts')) for command in commands} == {
+        'gh release create "$(cat VERSION)"': ('acme/app', [GH_ACCOUNT]),
+        'gh label create "$(cat name)"': ('acme/app', [GH_ACCOUNT]),
+        'gh pr view "$(cat url)"': (None, [GH_ACCOUNT])}
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b32_a_bare_repository_with_only_an_enterprise_login_sends_none(tool, accounts, gateway):
+    """With GH_HOST unset and hosts.yml holding one enterprise host, gh sends a bare `OWNER/REPO` there, which the
+    hook can't read, so it sends nothing; a repository naming its host is still sent."""
+    _gh_hosts(accounts['home']).write_text(GH_HOSTS.replace('github.com:', 'github.acme.com:'))
+    expected = {
+        'gh pr view 7 -R acme/app': None,
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:"
+        "$owner,name:$name){id}}'": None,
+        'gh pr view 7 -R github.acme.com/acme/app': 'github.acme.com/acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b33_an_option_value_spelled_like_an_org_option_keeps_the_checkout(tool, accounts, gateway):
+    """`--body -oXYZ` is the secret's value, not `-o XYZ`, so the call still acts on the checkout's repository."""
+    # `gh secret` refuses a checkout with more than one remote.
+    _git(accounts['project'], accounts['home'], 'remote', 'remove', 'backup')
+    expected = {'gh secret set KEY --body -oXYZ': 'acme/app', 'gh secret set KEY -b x -oacme-corp': None}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+@pytest.mark.parametrize('default', ['origin', 'ghe'])
+def test_b34_a_saved_default_among_remotes_on_two_hosts_sends_no_repository(tool, default, accounts, gateway):
+    """gh drops remotes off GH_HOST, or on hosts it isn't signed in to, before it reads set-default; which hosts those
+    are can't be read here, so a saved default among remotes on two hosts is sent as no repository."""
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'ghe', 'https://ghe.acme.io/acme/app.git')
+    _git(accounts['project'], accounts['home'], 'config', 'remote.%s.gh-resolved' % default, 'base')
+    expected = {'GH_HOST=ghe.acme.io gh pr view 1': None, 'gh pr view 2': None, 'gh pr view 3 -R acme/app': 'acme/app'}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b35_a_file_a_gh_repo_action_names_is_no_repository(tool, accounts, gateway):
+    """`gh repo deploy-key add keys/id.pub` acts on the checkout's repository, not on `keys/id.pub`."""
+    expected = {
+        'gh repo deploy-key add keys/id.pub': 'acme/app',
+        'gh repo deploy-key add keys/id.pub -R acme/other': 'acme/other',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b36_a_graphql_call_that_picks_an_operation_or_skips_the_lookup_sends_no_repository(tool, accounts, gateway):
+    """An operationName picks one operation of several, which need not be the one that looks the repository up, and a
+    `@skip` or `@include` may drop the lookup."""
+    command = ("gh api graphql -f operationName=A -f owner=acme -f name=app -f query='query A{viewer{login}} "
+               "query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'")
+    skipped = ("gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository("
+               "owner:$owner,name:$name) @skip(if:true) {id} viewer{login}}'")
+    piped = ("gh api graphql --input body.json -f owner=acme -f name=app -f query='query($owner:String!,$name:String!)"
+             "{repository(owner:$owner,name:$name){id}}'")
+    body, _ = run_turn(tool, accounts, gateway, [command, skipped, piped])
+    entries = calls_by_command(body, [command, skipped, piped])
+    assert [entries[c].get('gh_repo') for c in (command, skipped, piped)] == [None, None, None]
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+@pytest.mark.parametrize('remote', ['git@gitlab.com:team/app.git', 'git@github.com-work:acme/app.git',
+                                    'https://acme.ghe.com/acme/app.git'])
+def test_b37_a_checkout_on_a_host_gh_cannot_sign_in_to_sends_no_repository(tool, remote, accounts, gateway):
+    """gh refuses a checkout whose remote is on a host it holds no login for, an unmapped ssh alias and a ghe.com
+    tenant included."""
+    for name in ('origin', 'backup'):
+        _git(accounts['project'], accounts['home'], 'remote', 'remove', name)
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'origin', remote)
+    expected = {'gh pr view 1': None, 'gh pr view 2 -R acme/app': 'acme/app'}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b38_withdrawal_keeps_a_named_repository_another_user_withdraws_and_help_acts_on_none(tool, accounts, gateway):
+    """A remote change drops the checkout's repository and keeps a later named one in the same command; another
+    user's write to this checkout's gh-resolved moves it too; a help request acts on no repository."""
+    chained = 'gh pr view 1; gh pr view 2 -R acme/other; git remote set-url origin https://github.com/x/y.git'
+    commands = [chained, 'gh pr view 3', 'sudo -u builder git config remote.upstream.gh-resolved base',
+                'gh pr view --help', 'gh pr view 4 -h']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert {command: entries[command].get('gh_repo') for command in commands if 'git config' not in command} == {
+        chained: 'acme/other', 'gh pr view 3': None, 'gh pr view --help': None, 'gh pr view 4 -h': None}
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b39_a_help_word_as_an_option_value_is_no_help_request(tool, accounts, gateway):
+    """`--title -h` is the title, so the call still acts on the checkout's repository."""
+    expected = {'gh pr create --title -h --body done': 'acme/app', 'gh pr create --body done -h': None}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b40_a_repo_create_switch_before_the_name_and_a_refused_repo_flag(tool, accounts, gateway):
+    """`--public` takes no value, so the name after it is the repository created; `gh repo view` has no `-R`, so gh
+    refuses a call that gives one and it acts on no repository."""
+    expected = {'gh repo create --public acme/new': 'acme/new', 'gh repo view acme/old -R acme/new': None}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b41_gh_repo_steering_and_attestation(tool, accounts, gateway):
+    """The `gh repo` operand actions take no `-R`, so GH_REPO doesn't steer them; `gh attestation` never reads the
+    checkout."""
+    expected = {'gh attestation verify build.tgz': None,
+                'gh attestation verify build.tgz --repo acme/other': 'acme/other',
+                'GH_REPO=acme/other gh repo view': 'acme/app'}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+@pytest.mark.parametrize('action, withdraws', [('gh repo create acme/x --source . --private', True),
+                                               ('gh repo fork', True), ('gh repo fork acme/app --remote', True),
+                                               ('gh repo set-default -h', False)])
+def test_b43_a_gh_action_that_adds_a_remote_withdraws_the_checkout_repository(tool, action, withdraws, accounts,
+                                                                               gateway):
+    """`create --source` and a fork of the checkout add a remote, as a git remote write does; `set-default -h` is
+    help and changes nothing."""
+    commands = ['gh pr view 1', action, 'gh pr view 2 -R acme/app']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert [entries['gh pr view 1'].get('gh_repo'), entries['gh pr view 2 -R acme/app'].get('gh_repo')] == [
+        None if withdraws else 'acme/app', 'acme/app']
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b42_gh_variable_and_secret_skip_the_saved_default(tool, accounts, gateway):
+    """`gh variable` takes gh's name order without set-default, and `gh secret` refuses more than one remote."""
+    _git(accounts['project'], accounts['home'], 'config', 'remote.backup.gh-resolved', 'base')
+    expected = {'gh variable list': 'acme/app', 'gh secret list': None, 'gh pr list': 'acme-backup/app'}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b44_an_unreadable_or_malformed_repository_url_sends_no_repository(tool, accounts, gateway):
+    """A URL with an unexpanded part, a malformed one or one with an empty owner names no repository, and the call
+    keeps its login; a bare `gh pr` only prints help, so it acts on no repository."""
+    expected = {"gh pr view 'https://github.com/$ORG/r/pull/1'": (None, [GH_ACCOUNT]),
+                "gh pr view 1 -R 'https://[x/o/r'": (None, [GH_ACCOUNT]),
+                'gh pr view https://github.com//r/pull/1': (None, [GH_ACCOUNT]),
+                'gh pr': (None, [GH_ACCOUNT])}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: (entry.get('gh_repo'), entry.get('accounts')) for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b45_gh_ranks_remote_names_without_case(tool, accounts, gateway):
+    """gh lowercases a remote's name before ranking it, so `Upstream` comes before `origin`."""
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'Upstream', 'https://github.com/acme-up/app.git')
+    body, _ = run_turn(tool, accounts, gateway, ['gh pr view 1'])
+    assert calls_by_command(body, ['gh pr view 1'])['gh pr view 1'].get('gh_repo') == 'acme-up/app'
 
 
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
