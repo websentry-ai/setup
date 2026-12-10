@@ -65,7 +65,8 @@ CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS = (3600, 4 * 3600, 24 * 3600)
 # Claude Code's own debug-log line for why it loads no claude.ai connectors, as a whole line.
 _CLAUDE_AI_CONNECTORS_OFF_RE = re.compile(
     r'^\d{4}-\d{2}-\d{2}T\S+ \[DEBUG\] \[claudeai-mcp\] '
-    r'(Disabled: [A-Za-z0-9 ._:/()-]{1,80}|No access token|Missing user:mcp_servers scope)$', re.MULTILINE)
+    r'(Disabled[: ][A-Za-z0-9 ._:/()-]{1,80}|No access token'
+    r'|Missing user:mcp_servers scope(?: \(scopes=[A-Za-z0-9:_., -]{0,200}\))?)$', re.MULTILINE)
 # unbound-<slug> is the skill name, so the slug carries the spec's name rules.
 _SLUG_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
@@ -1805,14 +1806,20 @@ def _write_claude_ai_connectors_backoff(state: Optional[Dict]) -> None:
         else:
             states[key] = dict(state, seen=_claude_ai_connectors_availability())
         CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(states), encoding='utf-8')
+        # Written aside and swapped in, so a session reading it at the same time never sees half a file.
+        tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(states), encoding='utf-8')
+        os.replace(tmp, path)
     except OSError as exc:
         log_error(f"claude.ai connector refresh backoff write failed: {exc}", 'mcp_connector')
 
 
 def _claude_ai_connectors_refresh_skipped() -> bool:
     until = _read_claude_ai_connectors_backoff().get('skip_until')
-    return isinstance(until, (int, float)) and time.time() < until
+    # A skip past the longest one the hook sets (a clock moved back) is ignored.
+    now = time.time()
+    return isinstance(until, (int, float)) and now < until <= now + max(
+        CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS, *CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS)
 
 
 def _claude_ai_connectors_off_reason(debug_log: Path) -> Optional[str]:
@@ -1841,6 +1848,8 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
     proc = timer = None
     # Set before the kill, so a dead pipe after it reads as "no connector appeared", not a failure.
     timed_out = threading.Event()
+    # Taken by whichever comes first, a result or the timeout, so only one of them is recorded.
+    finish = threading.Lock()
     started = time.monotonic()
     init_answered = False
     try:
@@ -1853,8 +1862,9 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
         def stop():
-            timed_out.set()
-            proc.kill()
+            if finish.acquire(blocking=False):
+                timed_out.set()
+                proc.kill()
 
         timer = threading.Timer(CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS, stop)
         timer.start()
@@ -1879,11 +1889,13 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
                 for server in response['response']['mcpServers']
                 if server.get('scope') == 'claudeai' and (server.get('config') or {}).get('type') == 'claudeai-proxy'
             }
+            off_reason = None if connector_urls else _claude_ai_connectors_off_reason(debug_log)
+            if (connector_urls or off_reason) and not finish.acquire(blocking=False):
+                break  # The timeout came first and records the result.
             if connector_urls:
                 _store_claude_ai_connectors(session_id, cache_path, connector_urls)
                 _write_claude_ai_connectors_backoff(None)
                 break
-            off_reason = _claude_ai_connectors_off_reason(debug_log)
             if off_reason:
                 _record_claude_ai_connectors_off(session_id, cache_path, off_reason)
                 break

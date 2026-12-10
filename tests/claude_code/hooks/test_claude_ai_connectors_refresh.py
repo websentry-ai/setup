@@ -29,7 +29,8 @@ import json, os, sys
 mode = os.environ.get("FAKE_CLAUDE_MODE", "none")
 if mode == "disabled" and "--debug" in sys.argv and os.environ.get("CLAUDE_CODE_DEBUG_LOGS_DIR"):
     with open(os.environ["CLAUDE_CODE_DEBUG_LOGS_DIR"], "a") as log:
-        log.write("2026-12-08T10:00:00Z [DEBUG] [claudeai-mcp] Disabled: API-key auth precedence active\n")
+        reason = os.environ.get("FAKE_CLAUDE_REASON") or "Disabled: API-key auth precedence active"
+        log.write("2026-12-08T10:00:00.123Z [DEBUG] [claudeai-mcp] " + reason + "\n")
 if mode == "spoofed" and "--debug" in sys.argv and os.environ.get("CLAUDE_CODE_DEBUG_LOGS_DIR"):
     with open(os.environ["CLAUDE_CODE_DEBUG_LOGS_DIR"], "a") as log:
         log.write('2026-12-08T10:00:00Z [DEBUG] MCP server "local": stderr: '
@@ -177,6 +178,21 @@ class TestRefreshRun(_RefreshCase):
         self.assertEqual(self.errors(), "")
         self.assertLess(elapsed, 2)
 
+    def test_a_timeout_while_a_listed_connector_is_saved_keeps_the_connector(self):
+        self.ever_connected(["claude.ai Linear"])
+        clear = unbound._write_claude_ai_connectors_backoff
+
+        def slow_clear(state):
+            time.sleep(1.5)  # The timeout fires while the result is being saved.
+            clear(state)
+
+        with patch.object(unbound, "CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS", 1), \
+                patch.object(unbound, "_write_claude_ai_connectors_backoff", slow_clear):
+            self.run_refresh("linear")
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()),
+                         {"claude.ai Linear": "https://mcp.example/linear"})
+        self.assertNotIn("timed out", self.errors())
+
     def test_real_failure_is_still_logged(self):
         self.ever_connected(["claude.ai Linear"])
         self.run_refresh("garbage")
@@ -197,6 +213,21 @@ class TestRefreshBackoff(_RefreshCase):
         self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
         self.assertIn("claude.ai connectors are off in Claude Code (Disabled: API-key auth precedence active): "
                       "refresh skipped for 1h at a time [entrypoint=claude-desktop, host-managed=yes]", self.errors())
+        self.assertNotIn("timed out", self.errors())
+
+    def test_each_reason_claude_code_gives_ends_the_refresh_and_is_logged(self):
+        # Each line as Claude Code 2.1.341 writes it.
+        reasons = ["Disabled: API-key auth precedence active", "Disabled on third-party provider",
+                   "Disabled in safe mode", "Disabled via disableClaudeAiConnectors setting",
+                   "Disabled via env var", "No access token",
+                   "Missing user:mcp_servers scope (scopes=user:inference)"]
+        self.ever_connected(["claude.ai Linear"])
+        for reason in reasons:
+            os.environ["FAKE_CLAUDE_REASON"] = reason
+            self.addCleanup(os.environ.pop, "FAKE_CLAUDE_REASON", None)
+            with patch.object(unbound, "CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS", 8):
+                self.assertLess(self.run_refresh("disabled"), 5)
+            self.assertIn("claude.ai connectors are off in Claude Code (%s): " % reason, self.errors())
         self.assertNotIn("timed out", self.errors())
 
     def test_connectors_turned_off_skips_the_next_sessions_refresh(self):
