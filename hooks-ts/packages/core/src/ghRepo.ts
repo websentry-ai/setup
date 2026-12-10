@@ -16,7 +16,8 @@ const SWITCHES: ReadonlySet<string> = new Set([
   "--web", "--draft", "--fill", "--fill-first", "--fill-verbose", "--yes", "--comments", "--approve",
   "--request-changes", "--squash", "--merge", "--rebase", "--auto", "--disable-auto", "--admin", "--delete-branch",
   "--detach", "--force", "--undo", "--dry-run", "--editor", "--watch", "--exit-status", "--log", "--log-failed",
-  "--verbose", "--prerelease", "--latest", "--clobber",
+  "--verbose", "--prerelease", "--latest", "--clobber", "--public", "--private", "--internal", "--push",
+  "--add-readme", "--disable-issues", "--disable-wiki", "--include-all-branches", "--clone",
 ]);
 const SHORT_SWITCHES: Record<string, readonly string[]> = {
   "pr merge": ["-s", "-m", "-r", "-d"], "pr review": ["-a", "-r", "-c", "--comment"],
@@ -361,7 +362,9 @@ export async function ghRepoOf(
   if (args.some((arg, at) => helps.includes(arg) && !(at > 0 && TEXT_OPTIONS.has(args[at - 1] as string)))) return undefined;
   if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [undefined, true];
-  if (!known) return undefined;
+  // These actions have no `-R`, so gh refuses a call that gives one.
+  if (!known || (group === "repo" && REPO_OPERAND.has(action)
+    && rest.some((arg) => arg === "-R" || arg === "--repo" || arg.startsWith("-R") || arg.startsWith("--repo=")))) return undefined;
   // GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.
   let [named, readable] = operand !== undefined ? [operand, true]
     // Other `gh repo` actions' words are names or files (`gh repo deploy-key add keys/id.pub`), never the repository.

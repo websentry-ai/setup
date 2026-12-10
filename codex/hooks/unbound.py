@@ -8168,7 +8168,8 @@ _ACCOUNT_GH_SWITCHES = frozenset({
     '--web', '--draft', '--fill', '--fill-first', '--fill-verbose', '--yes', '--comments', '--approve',
     '--request-changes', '--squash', '--merge', '--rebase', '--auto', '--disable-auto', '--admin', '--delete-branch',
     '--detach', '--force', '--undo', '--dry-run', '--editor', '--watch', '--exit-status', '--log', '--log-failed',
-    '--verbose', '--prerelease', '--latest', '--clobber',
+    '--verbose', '--prerelease', '--latest', '--clobber', '--public', '--private', '--internal', '--push',
+    '--add-readme', '--disable-issues', '--disable-wiki', '--include-all-branches', '--clone',
 })
 # Short no-value flags, which mean different things under different subcommands, so listed per subcommand.
 _ACCOUNT_GH_SHORT_SWITCHES = {('pr', 'merge'): frozenset({'-s', '-m', '-r', '-d'}),
@@ -8859,7 +8860,9 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
         return _account_gh_api_repo(args, after, env, cwd, state)
     operand, readable = _account_gh_repo_operand(rest) if (
         group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND) else (None, True)
-    if not readable:
+    # These actions have no `-R`, so gh refuses a call that gives one.
+    if not readable or (group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND and any(
+            arg in ('-R', '--repo') or arg.startswith(('-R', '--repo=')) for arg in rest)):
         return None
     # GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.
     if operand:

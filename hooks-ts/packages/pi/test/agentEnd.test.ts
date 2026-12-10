@@ -1086,6 +1086,19 @@ test("two ssh aliases for one host are one host, and a checkout on GH_HOST needs
   assert.equal(unset.ghRepos.get("c1"), undefined);
 });
 
+test("a repo create switch before the name, and a refused repo flag", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh repo create --public acme/new": "acme/new", "gh repo view acme/old -R acme/new": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";

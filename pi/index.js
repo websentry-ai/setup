@@ -2005,7 +2005,16 @@ var SWITCHES = /* @__PURE__ */ new Set([
   "--verbose",
   "--prerelease",
   "--latest",
-  "--clobber"
+  "--clobber",
+  "--public",
+  "--private",
+  "--internal",
+  "--push",
+  "--add-readme",
+  "--disable-issues",
+  "--disable-wiki",
+  "--include-all-branches",
+  "--clone"
 ]);
 var SHORT_SWITCHES = {
   "pr merge": ["-s", "-m", "-r", "-d"],
@@ -2339,7 +2348,7 @@ async function ghRepoOf(args, env, checkout, signedIn2) {
   if (args.some((arg, at) => helps.includes(arg) && !(at > 0 && TEXT_OPTIONS.has(args[at - 1])))) return void 0;
   if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
-  if (!known) return void 0;
+  if (!known || group === "repo" && REPO_OPERAND.has(action) && rest.some((arg) => arg === "-R" || arg === "--repo" || arg.startsWith("-R") || arg.startsWith("--repo="))) return void 0;
   let [named, readable] = operand !== void 0 ? [operand, true] : group === "repo" && !REPO_OPERAND.has(action) && action !== "create" ? option(args, ["-R", "--repo"], true) : callRepo(args, (name) => name === "GH_REPO" ? [void 0, true] : env(name));
   if (readable && named === void 0 && onCheckout(args)) [named, readable] = env("GH_REPO");
   if (!readable) return void 0;

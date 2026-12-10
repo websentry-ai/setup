@@ -1180,6 +1180,16 @@ def test_b39_a_help_word_as_an_option_value_is_no_help_request(tool, accounts, g
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b40_a_repo_create_switch_before_the_name_and_a_refused_repo_flag(tool, accounts, gateway):
+    """`--public` takes no value, so the name after it is the repository created; `gh repo view` has no `-R`, so gh
+    refuses a call that gives one and it acts on no repository."""
+    expected = {'gh repo create --public acme/new': 'acme/new', 'gh repo view acme/old -R acme/new': None}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""
