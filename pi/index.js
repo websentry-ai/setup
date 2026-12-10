@@ -2224,7 +2224,7 @@ var REPO_VALUES = /* @__PURE__ */ new Set([
 ]);
 function looksUpRepository(query) {
   const selected = query.replace(GRAPHQL_TEXT, " ");
-  return !selected.includes('"') && REPOSITORY_QUERY.test(selected);
+  return !selected.includes('"') && !/@\s*(?:skip|include)\b/.test(selected) && REPOSITORY_QUERY.test(selected);
 }
 function repoOperand(rest) {
   let unplaced = false;

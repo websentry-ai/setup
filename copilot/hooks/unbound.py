@@ -10623,9 +10623,11 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
 
 def _account_gh_looks_up_repository(query: str) -> bool:
     """Whether a GraphQL query selects `repository(owner: $owner, name: $name)` outside its strings and comments; an
-    unclosed string leaves the rest unreadable, so it selects none."""
+    unclosed string leaves the rest unreadable, and a `@skip` or `@include` may drop the lookup, so neither selects
+    it."""
     selected = _ACCOUNT_GH_GRAPHQL_TEXT.sub(' ', query)
-    return '"' not in selected and bool(_ACCOUNT_GH_REPOSITORY_QUERY.search(selected))
+    return '"' not in selected and not re.search(r'@\s*(?:skip|include)\b', selected) and bool(
+        _ACCOUNT_GH_REPOSITORY_QUERY.search(selected))
 
 
 def _account_gh_endpoint_repo(endpoint: str, host: str) -> Optional[str]:

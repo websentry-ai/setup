@@ -1133,12 +1133,16 @@ def test_b35_a_file_a_gh_repo_action_names_is_no_repository(tool, accounts, gate
 
 
 @pytest.mark.parametrize('tool', TOOLS)
-def test_b36_a_graphql_call_that_picks_an_operation_sends_no_repository(tool, accounts, gateway):
-    """An operationName picks one operation of several, which need not be the one that looks the repository up."""
+def test_b36_a_graphql_call_that_picks_an_operation_or_skips_the_lookup_sends_no_repository(tool, accounts, gateway):
+    """An operationName picks one operation of several, which need not be the one that looks the repository up, and a
+    `@skip` or `@include` may drop the lookup."""
     command = ("gh api graphql -f operationName=A -f owner=acme -f name=app -f query='query A{viewer{login}} "
                "query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'")
-    body, _ = run_turn(tool, accounts, gateway, [command])
-    assert calls_by_command(body, [command])[command].get('gh_repo') is None
+    skipped = ("gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository("
+               "owner:$owner,name:$name) @skip(if:true) {id} viewer{login}}'")
+    body, _ = run_turn(tool, accounts, gateway, [command, skipped])
+    entries = calls_by_command(body, [command, skipped])
+    assert [entries[command].get('gh_repo'), entries[skipped].get('gh_repo')] == [None, None]
 
 
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):

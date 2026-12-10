@@ -1013,13 +1013,14 @@ test("a file a gh repo action names is no repository", async () => {
   }
 });
 
-test("a GraphQL call that picks an operation sends no repository", async () => {
+test("a GraphQL call that picks an operation or skips the lookup sends no repository", async () => {
   const cwd = checkout("https://github.com/acme/app.git");
   try {
     const command = "gh api graphql -f operationName=A -f owner=acme -f name=app -f query='query A{viewer{login}} query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'";
-    const entries = await ghTurn(cwd, [[command, "allow"]]);
-    assert.equal(entries.get(command)?.gh_repo, undefined);
-    assert.ok(entries.has(command));
+    const skipped = "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name) @skip(if:true) {id} viewer{login}}'";
+    const entries = await ghTurn(cwd, [[command, "allow"], [skipped, "allow"]]);
+    assert.ok(entries.has(command) && entries.has(skipped));
+    assert.deepEqual([entries.get(command)?.gh_repo, entries.get(skipped)?.gh_repo], [undefined, undefined]);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

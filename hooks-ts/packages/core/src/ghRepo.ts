@@ -203,7 +203,8 @@ const REPO_VALUES: ReadonlySet<string> = new Set(["-b", "--branch", "--json", "-
  *  unclosed string leaves the rest unreadable, so it selects none. */
 function looksUpRepository(query: string): boolean {
   const selected = query.replace(GRAPHQL_TEXT, " ");
-  return !selected.includes('"') && REPOSITORY_QUERY.test(selected);
+  // A `@skip` or `@include` may drop the lookup.
+  return !selected.includes('"') && !/@\s*(?:skip|include)\b/.test(selected) && REPOSITORY_QUERY.test(selected);
 }
 
 /** [the repository a `gh repo` action names as its operand, whether it can be told]; a bare REPO is the signed-in
