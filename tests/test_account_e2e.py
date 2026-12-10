@@ -1233,6 +1233,19 @@ def test_b42_gh_variable_and_secret_skip_the_saved_default(tool, accounts, gatew
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b44_an_unreadable_or_malformed_repository_url_sends_no_repository(tool, accounts, gateway):
+    """A URL with an unexpanded part, a malformed one or one with an empty owner names no repository, and the call
+    keeps its login; a bare `gh pr` only prints help, so it acts on no repository."""
+    expected = {"gh pr view 'https://github.com/$ORG/r/pull/1'": (None, [GH_ACCOUNT]),
+                "gh pr view 1 -R 'https://[x/o/r'": (None, [GH_ACCOUNT]),
+                'gh pr view https://github.com//r/pull/1': (None, [GH_ACCOUNT]),
+                'gh pr': (None, [GH_ACCOUNT])}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: (entry.get('gh_repo'), entry.get('accounts')) for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

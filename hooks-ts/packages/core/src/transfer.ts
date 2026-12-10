@@ -4509,8 +4509,9 @@ async function ghReposOf(
     }
     if (call.name !== "gh" || !sure || call.unsure === true || call.otherUser) continue;
     if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
+    // GH_HOST and GH_REPO name a host and a repository, not secrets, so the hook's own environment answers for them.
     const read: EnvReader = (name) => {
-      const value = envValue(call.env, state.env, name).trim();
+      const value = (name in call.env ? call.env[name] ?? "" : CLEAN_ENV in call.env ? "" : state.env[name] ?? "").trim();
       return /[\s$\x00-\x1f]/.test(value) ? [undefined, false] : [value || undefined, true];
     };
     const repo = await ghRepoOf(args, read, (pick) => checkoutRepo(call.cwd, state, read, pick), () => signedIn("github.com", state));

@@ -2141,14 +2141,15 @@ async function namedRepo(named, defaultHost) {
   let host;
   let parts;
   if (named.includes("://")) {
+    if (/[[\]]/.test(urlParts(named)?.[1] ?? "")) return void 0;
     host = hostOf(named);
-    parts = (urlParts(named)?.[2] ?? "").split("/").filter(Boolean).slice(0, 2);
+    parts = (urlParts(named)?.[2] ?? "").split("/").slice(1, 3);
     if (parts.length === 2) parts[1] = parts[1].replace(/\.git$/, "");
   } else {
     parts = named.split("/");
     host = parts.length === 3 ? parts.shift() : await defaultHost();
   }
-  return host && parts.length === 2 ? [host, parts[0], parts[1]] : void 0;
+  return host && parts.length === 2 && parts.every(Boolean) ? [host, parts[0], parts[1]] : void 0;
 }
 function repoText([host, owner, name]) {
   if (!NAME.test(owner) || !NAME.test(name) || word(host) === void 0) return void 0;
@@ -2173,7 +2174,7 @@ function callRepo(args, env) {
       continue;
     }
     if (arg.includes("://")) {
-      if (hostOf(arg) !== void 0) return [word(arg), true];
+      if (hostOf(arg) !== void 0) return [word(arg), word(arg) !== void 0];
       continue;
     }
     const parts = arg.split("/");
@@ -2267,7 +2268,7 @@ function onCheckout(args) {
   const [group, after] = subcommand(args);
   const action = subcommand(after)[0];
   if ((OFF_REPO[group] ?? []).some((option2) => args.some((arg, at) => (arg === option2 || arg.startsWith(option2.startsWith("--") ? `${option2}=` : option2)) && !(at > 0 && OFF_REPO_VALUES.has(args[at - 1]))))) return false;
-  return REPO_SCOPED.has(group) && group !== "attestation" && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
+  return REPO_SCOPED.has(group) && group !== "attestation" && (action !== "" || group === "browse") && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 function checkoutRemotes(remotes) {
   const urls = /* @__PURE__ */ new Map();
@@ -6010,7 +6011,7 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
     if (call.name !== "gh" || !sure || call.unsure === true || call.otherUser) continue;
     if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
     const read = (name) => {
-      const value = envValue(call.env, state.env, name).trim();
+      const value = (name in call.env ? call.env[name] ?? "" : CLEAN_ENV in call.env ? "" : state.env[name] ?? "").trim();
       return /[\s$\x00-\x1f]/.test(value) ? [void 0, false] : [value || void 0, true];
     };
     const repo = await ghRepoOf(args, read, (pick) => checkoutRepo(call.cwd, state, read, pick), () => signedIn("github.com", state));

@@ -1114,6 +1114,33 @@ test("gh repo steering and attestation", async () => {
   }
 });
 
+test("an unreadable, malformed or ownerless repository URL and a bare gh group send no repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const commands = ["gh pr view 'https://github.com/$ORG/r/pull/1'", "gh pr view 1 -R 'https://[x/o/r'",
+      "gh pr view https://github.com//r/pull/1", "gh pr", "gh repo"];
+    const entries = await ghTurn(cwd, commands.map((command) => [command, "allow"]));
+    assert.deepEqual(commands.map((command) => entries.get(command)?.gh_repo), commands.map(() => undefined));
+    assert.equal(entries.size, commands.length);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("GH_HOST and GH_REPO exported in the hook's environment steer gh as they steer the command", async () => {
+  const run: ExecFileLike = async (file, args) => {
+    if (file === "git" && args[2] === "remote") return "origin\tgit@github-work:acme/app.git (fetch)\n";
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
+    if (file === "ssh") return "hostname github.acme.com\n";
+    if (file === "gh") return "dev\n";
+    return undefined;
+  };
+  const calls = [{ tool_name: "bash", tool_use_id: "c0", decision: "allow", tool_input: { command: "gh pr list" } }];
+  const host = await resolveShellFacts(calls, "/w", { execFile: run, env: { PATH: "/usr/bin", GH_HOST: "github.acme.com" } });
+  const repo = await resolveShellFacts(calls, "/w", { execFile: run, env: { PATH: "/usr/bin", GH_REPO: "acme/other" } });
+  assert.deepEqual([host.ghRepos.get("c0"), repo.ghRepos.get("c0")], ["github.acme.com/acme/app", "acme/other"]);
+});
+
 test("a gh action that adds a remote withdraws the checkout repository", async () => {
   const cwd = checkout("https://github.com/acme/app.git");
   try {

@@ -143,14 +143,17 @@ async function namedRepo(named: string, defaultHost: () => Promise<string | unde
   let host: string | undefined;
   let parts: string[];
   if (named.includes("://")) {
+    // A bracket in the host is a malformed URL (`https://[x/o/r`) or an IP literal, never a GitHub host.
+    if (/[[\]]/.test(urlParts(named)?.[1] ?? "")) return undefined;
     host = hostOf(named);
-    parts = (urlParts(named)?.[2] ?? "").split("/").filter(Boolean).slice(0, 2);
+    // gh reads the first two path segments as they are, so `//r/pull/1` names no owner.
+    parts = (urlParts(named)?.[2] ?? "").split("/").slice(1, 3);
     if (parts.length === 2) parts[1] = (parts[1] as string).replace(/\.git$/, "");
   } else {
     parts = named.split("/");
     host = parts.length === 3 ? parts.shift() : await defaultHost();
   }
-  return host && parts.length === 2 ? [host, parts[0] as string, parts[1] as string] : undefined;
+  return host && parts.length === 2 && parts.every(Boolean) ? [host, parts[0] as string, parts[1] as string] : undefined;
 }
 
 /** A repository as `owner/repo`, or `host/owner/repo` off github.com; undefined when a part isn't a GitHub name. */
@@ -182,7 +185,8 @@ function callRepo(args: readonly string[], env: EnvReader): [string | undefined,
       continue;
     }
     if (arg.includes("://")) {
-      if (hostOf(arg) !== undefined) return [word(arg), true];
+      // A URL with a part the walk left unexpanded names a repository not known here.
+      if (hostOf(arg) !== undefined) return [word(arg), word(arg) !== undefined];
       continue;
     }
     const parts = arg.split("/");
@@ -257,8 +261,9 @@ function onCheckout(args: readonly string[]): boolean {
   if ((OFF_REPO[group] ?? []).some((option) => args.some((arg, at) =>
     (arg === option || arg.startsWith(option.startsWith("--") ? `${option}=` : option))
     && !(at > 0 && OFF_REPO_VALUES.has(args[at - 1] as string))))) return false;
-  // `gh attestation` needs `--owner` or `--repo`, and never reads the checkout.
-  return REPO_SCOPED.has(group) && group !== "attestation"
+  // `gh attestation` needs `--owner` or `--repo`, and never reads the checkout; a group with no action only prints
+  // help, `gh browse` aside, which is an action itself.
+  return REPO_SCOPED.has(group) && group !== "attestation" && (action !== "" || group === "browse")
     && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 

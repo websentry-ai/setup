@@ -8501,6 +8501,9 @@ def _account_gh_repo(args: List[str], env: Dict, strict: bool = False) -> tuple:
             continue
         if '://' in arg:
             if _account_host_of(arg):
+                # A URL with a part the walk left unexpanded names a repository not known here.
+                if strict and _account_value(arg) is None:
+                    return None, False
                 return _account_value(arg), True
             continue
         parts = arg.split('/')
@@ -8607,8 +8610,9 @@ def _account_gh_on_checkout(args: List[str]) -> bool:
            and (not at or args[at - 1] not in _ACCOUNT_GH_OFF_REPO_VALUES)
            for option in _ACCOUNT_GH_OFF_REPO.get(group, ()) for at, arg in enumerate(args)):
         return False
-    # `gh attestation` needs `--owner` or `--repo`, and never reads the checkout.
-    return group in _ACCOUNT_GH_REPO_SCOPED and group != 'attestation' and not (
+    # `gh attestation` needs `--owner` or `--repo`, and never reads the checkout; a group with no action only prints
+    # help, `gh browse` aside, which is an action itself.
+    return group in _ACCOUNT_GH_REPO_SCOPED and group != 'attestation' and (bool(action) or group == 'browse') and not (
         group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
 
 
@@ -8848,13 +8852,19 @@ def _account_gh_named_repo(named: str, env: Dict, cwd: Optional[str], state: Dic
     `HOST/OWNER/REPO` or a URL."""
     if '://' in named:
         host = _account_host_of(named)
-        parts = [part for part in _transfer_url_split(named).path.split('/') if part][:2]
+        try:
+            path = _transfer_url_split(named).path
+        except ValueError:
+            # A malformed URL (`https://[x/o/r`) names no repository gh could read.
+            return None
+        # gh reads the first two path segments as they are, so `//r/pull/1` names no owner.
+        parts = path.split('/')[1:3]
         if len(parts) == 2 and parts[1].endswith('.git'):
             parts[1] = parts[1][:-4]
     else:
         parts = named.split('/')
         host = parts.pop(0) if len(parts) == 3 else _account_gh_default_host(env, cwd, state)
-    return (host, parts[0], parts[1]) if host and len(parts) == 2 else None
+    return (host, parts[0], parts[1]) if host and len(parts) == 2 and all(parts) else None
 
 
 def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict, group: str = '') -> Optional[tuple]:
