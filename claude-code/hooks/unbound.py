@@ -1852,8 +1852,9 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
     work = os.path.realpath(tempfile.mkdtemp(prefix='unbound-claude-ai-'))
     # --debug writes Claude Code's own reason for loading no connectors here, in the throwaway cwd.
     debug_log = Path(work) / 'debug.log'
+    # The level is set so a user's own raised level doesn't drop the [DEBUG] line with the reason.
     env = {**os.environ, CLAUDE_AI_CONNECTORS_REFRESH_ENV: '1', 'npm_config_logs_dir': work,
-           'CLAUDE_CODE_DEBUG_LOGS_DIR': str(debug_log)}
+           'CLAUDE_CODE_DEBUG_LOGS_DIR': str(debug_log), 'CLAUDE_CODE_DEBUG_LOG_LEVEL': 'debug'}
     if _env_config_dir:
         # Resolved here: the refresh runs elsewhere, where a relative CLAUDE_CONFIG_DIR points to another dir.
         env['CLAUDE_CONFIG_DIR'] = str(_CONFIG_DIR)
