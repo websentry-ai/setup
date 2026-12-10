@@ -6007,7 +6007,6 @@ async function checkoutRepo(cwd, state, env) {
   const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
   let url = remotes[0]?.[1];
   let resolved;
-  let chosen = false;
   for (const [name, remoteUrl] of remotes) {
     const found = (await lookupOnce([
       "git",
@@ -6020,7 +6019,7 @@ async function checkoutRepo(cwd, state, env) {
     ], state) ?? "").trim();
     if (found === "" || /[\s\x00-\x1f]/.test(found)) return void 0;
     if (found !== GH_UNSET) {
-      [url, resolved, chosen] = [remoteUrl, found, true];
+      [url, resolved] = [remoteUrl, found];
       break;
     }
   }
@@ -6029,7 +6028,7 @@ async function checkoutRepo(cwd, state, env) {
   const [host, ssh, fromUrl] = parts;
   const [ghHost, known] = env("GH_HOST");
   const hosts = new Set(remotes.map(([, remote2]) => remoteParts(remote2)?.[0]));
-  if (!known || ghHost !== void 0 && host.toLowerCase() !== ghHost.toLowerCase() || !chosen && hosts.size > 1) {
+  if (!known || ghHost !== void 0 && host.toLowerCase() !== ghHost.toLowerCase() || hosts.size > 1) {
     return void 0;
   }
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;

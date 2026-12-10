@@ -23,7 +23,7 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = '2bd18a46d1b880c9964fb3c93a5e9f79d1d194820fc25f060b43c96371ef2f6f'
+BLOCK_SHA256 = '474763d2cd57f51423b08782a6aa3ebd993cd8c629cf5c3485580c7a361e5cd3'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -953,7 +953,8 @@ class AccountResolutionTests(unittest.TestCase):
         """`gh repo set-default` marks a remote with gh-resolved, which gh takes ahead of its name order for both the
         host it signs in to and the repository it acts on; a lookup that fails sends no repository."""
         answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
-        answers['remote.origin.url'] = 'https://github.com/jdoe/app.git'
+        # One host: across hosts, which remotes gh keeps depends on the hosts it is signed in to.
+        answers['remote.origin.url'] = 'https://github.acme.com/jdoe/app.git'
         answers['remote.backup.url'] = 'https://github.acme.com/acme/app.git'
         answers['remote.backup.gh-resolved'] = 'base'
         with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):

@@ -4520,7 +4520,6 @@ async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReade
   const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
   let url = remotes[0]?.[1];
   let resolved: string | undefined;
-  let chosen = false;
   for (const [name, remoteUrl] of remotes) {
     // `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
     const found = ((await lookupOnce(["git", "-C", cwd, "config", "--get", `--default=${GH_UNSET}`,
@@ -4529,7 +4528,7 @@ async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReade
     // eslint-disable-next-line no-control-regex
     if (found === "" || /[\s\x00-\x1f]/.test(found)) return undefined;
     if (found !== GH_UNSET) {
-      [url, resolved, chosen] = [remoteUrl, found, true];
+      [url, resolved] = [remoteUrl, found];
       break;
     }
   }
@@ -4537,10 +4536,10 @@ async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReade
   if (parts === undefined) return undefined;
   const [host, ssh, fromUrl] = parts;
   // gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
-  // which hosts it is signed in to can't be read here, so a name-order pick across hosts is left unknown.
+  // which hosts it is signed in to can't be read here, so a pick among remotes across hosts is left unknown.
   const [ghHost, known] = env("GH_HOST");
   const hosts = new Set(remotes.map(([, remote]) => remoteParts(remote)?.[0]));
-  if (!known || (ghHost !== undefined && host.toLowerCase() !== ghHost.toLowerCase()) || (!chosen && hosts.size > 1)) {
+  if (!known || (ghHost !== undefined && host.toLowerCase() !== ghHost.toLowerCase()) || hosts.size > 1) {
     return undefined;
   }
   // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.

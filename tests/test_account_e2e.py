@@ -1108,14 +1108,22 @@ def test_b33_an_option_value_spelled_like_an_org_option_keeps_the_checkout(tool,
 
 
 @pytest.mark.parametrize('tool', TOOLS)
-def test_b34_a_saved_default_off_gh_host_and_a_gh_repo_file_operand_send_no_wrong_repository(tool, accounts, gateway):
-    """gh drops remotes off GH_HOST before it reads set-default, so a default on another host is not the repository;
-    a file a `gh repo` action names is no repository either, and the call acts on the checkout's."""
+@pytest.mark.parametrize('default', ['origin', 'ghe'])
+def test_b34_a_saved_default_among_remotes_on_two_hosts_sends_no_repository(tool, default, accounts, gateway):
+    """gh drops remotes off GH_HOST, or on hosts it isn't signed in to, before it reads set-default; which hosts those
+    are can't be read here, so a saved default among remotes on two hosts is sent as no repository."""
     _git(accounts['project'], accounts['home'], 'remote', 'add', 'ghe', 'https://ghe.acme.io/acme/app.git')
-    _git(accounts['project'], accounts['home'], 'config', 'remote.origin.gh-resolved', 'base')
+    _git(accounts['project'], accounts['home'], 'config', 'remote.%s.gh-resolved' % default, 'base')
+    expected = {'GH_HOST=ghe.acme.io gh pr view 1': None, 'gh pr view 2': None, 'gh pr view 3 -R acme/app': 'acme/app'}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b35_a_file_a_gh_repo_action_names_is_no_repository(tool, accounts, gateway):
+    """`gh repo deploy-key add keys/id.pub` acts on the checkout's repository, not on `keys/id.pub`."""
     expected = {
-        'GH_HOST=ghe.acme.io gh pr view 1': None,
-        'gh pr view 2': 'acme/app',
         'gh repo deploy-key add keys/id.pub': 'acme/app',
         'gh repo deploy-key add keys/id.pub -R acme/other': 'acme/other',
     }
