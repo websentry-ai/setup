@@ -323,9 +323,18 @@ class TestRefreshBackoff(_RefreshCase):
         with patch.object(unbound.time, "time", lambda: now + 61 * 60):
             self.assertEqual(len(self.session_start_spawns()), 1)
             self.run_refresh("none")
-        with patch.object(unbound.time, "time", lambda: now + 61 * 60 + 3 * 3600):
+        with patch.object(unbound.time, "time", lambda: now + 61 * 60 + 90 * 60):
             self.assertEqual(self.session_start_spawns(), [])
-        with patch.object(unbound.time, "time", lambda: now + 61 * 60 + 4 * 3600 + 60):
+        with patch.object(unbound.time, "time", lambda: now + 61 * 60 + 2 * 3600 + 60):
+            self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_empty_refreshes_never_skip_for_more_than_four_hours(self):
+        # A claude.ai outage can end at any time, so the connector map is never stale for long.
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(8):
+            self.run_refresh("none")
+        now = time.time()
+        with patch.object(unbound.time, "time", lambda: now + 4 * 3600 + 60):
             self.assertEqual(len(self.session_start_spawns()), 1)
 
     def test_a_reason_inside_another_line_is_not_taken_as_claude_codes(self):

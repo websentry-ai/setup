@@ -60,8 +60,8 @@ CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
 CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS = 3600
 # Refreshes that started but listed nothing before the skip starts.
 CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES = 3
-# Skips after empty refreshes grow with each further empty refresh, since the cause is unknown.
-CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS = (3600, 4 * 3600, 24 * 3600)
+# Skips after empty refreshes grow, capped at 4h so the map comes back soon after a claude.ai outage ends.
+CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS = (3600, 2 * 3600, 4 * 3600)
 # Claude Code's own debug-log line for why it loads no claude.ai connectors, as a whole line.
 _CLAUDE_AI_CONNECTORS_OFF_RE = re.compile(
     r'^\d{4}-\d{2}-\d{2}T\S+ \[DEBUG\] \[claudeai-mcp\] '
