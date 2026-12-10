@@ -8,7 +8,7 @@ source as the python serving path.
 import importlib.util
 import sys
 
-from ._resources import hook_source_path, mdm_setup_source_path
+from ._resources import browser_extension_source_path, hook_source_path, mdm_setup_source_path
 
 _cache = {}
 
@@ -35,3 +35,7 @@ def load_hook_module(tool: str):
 def load_mdm_setup_module(tool: str):
     safe = tool.replace("-", "_")
     return _load(mdm_setup_source_path(tool), f"_unbound_vendored_mdm_{safe}")
+
+
+def load_browser_extension_module():
+    return _load(browser_extension_source_path(), "_unbound_vendored_browser_extension")

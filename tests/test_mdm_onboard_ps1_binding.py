@@ -76,6 +76,8 @@ def test_unknown_argument_fails_before_anything_runs(tmp_path, args, error_id, a
     ("-ApiKey test-key -SkipCowork", "--api-key test-key --skip-cowork"),
     ("-Clear -SkipCowork", "--clear --initiated-by mdm"),
     ("-ApiKey test-key -IncludeCowork", "--api-key test-key"),
+    ("-ApiKey test-key -IncludeBrowserExtension", "--api-key test-key --include-browser-extension"),
+    ("-Clear -IncludeBrowserExtension", "--clear --initiated-by mdm"),
     ("-Clear", "--clear --initiated-by mdm"),
     (f"-Clear -BackendUrl {_B}", f"--clear --initiated-by mdm --backend-url {_B}"),
     ("-ApiKey test-key -DiscoveryKey STALE", "--api-key test-key"),
@@ -83,7 +85,8 @@ def test_unknown_argument_fails_before_anything_runs(tmp_path, args, error_id, a
      f"--api-key test-key --backend-url {_B} --gateway-url {_G} --backfill"),
     ("-ApiKey test-key -DiscoveryKey STALE -SetCron", "--api-key test-key"),
 ], ids=["configure", "configure-backfill", "default-tenant", "intune", "skip-managed-settings",
-        "skip-cowork", "clear-ignores-skip-cowork", "old-include-cowork-ignored", "clear", "clear-with-url", "stale-discovery-key", "june-2026-console-cron", "june-2026-default-cron"])
+        "skip-cowork", "clear-ignores-skip-cowork", "old-include-cowork-ignored", "browser-extension",
+        "clear-browser-extension", "clear", "clear-with-url", "stale-discovery-key", "june-2026-console-cron", "june-2026-default-cron"])
 def test_deployed_forms_still_onboard_with_the_same_arguments(tmp_path, args, forwarded):
     code, out = _run_onboard(tmp_path, args)
     assert code == 0, out

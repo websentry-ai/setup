@@ -1,7 +1,7 @@
 #!/bin/bash
 # Unbound setup for a pkg deployed from your own Jamf. Downloads nothing; its only
 # network call is the install report POST to your backend. Run it After the pkg.
-# Parameters: $4 api key, $5 discovery key (ignored), $6 backend url, $7 gateway url,
+# Parameters: $4 api key, $5 "include-browser-extension" (an old discovery key is ignored), $6 backend url, $7 gateway url,
 # $8 clear, $9 backfill, $10 skip-managed-settings, $11 frontend url.
 set -euo pipefail
 
@@ -92,6 +92,8 @@ clear_with_binary() {
 is_clear_token()        { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|clear|--clear) return 0;; *) return 1;; esac; }
 is_backfill_token()     { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|backfill|--backfill) return 0;; *) return 1;; esac; }
 is_skip_managed_token() { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|skip-managed-settings|--skip-managed-settings) return 0;; *) return 1;; esac; }
+# Parameter 5 used to hold the discovery key, so only this exact token turns the extension on, never a boolean.
+is_extension_token() { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in include-browser-extension|--include-browser-extension) return 0;; *) return 1;; esac; }
 
 [[ $EUID -eq 0 ]] || { echo "must run as root (Jamf runs scripts as root)" >&2; exit 1; }
 
@@ -119,6 +121,8 @@ if [[ -n "$compact_frontend" ]]; then
 fi
 if is_backfill_token "${9:-}"; then args+=(--backfill); fi
 if is_skip_managed_token "${10:-}"; then args+=(--skip-managed-settings); fi
+# Passed only when asked: a runtime older than the flag rejects it.
+if is_extension_token "${5:-}"; then args+=(--include-browser-extension); fi
 
 CURRENT_STEP="runtime_check"
 [[ -x "$HOOK" ]] || { echo "Unbound runtime not installed: add the pkg to this policy and run this script After it" >&2; exit 1; }

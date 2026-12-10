@@ -1282,6 +1282,22 @@ def test_skip_cowork_flag_is_accepted_by_the_parser():
     assert setup_cmd._parse_args(["--api-key", "k"])["skip_cowork"] is False
 
 
+def test_the_browser_extension_step_runs_only_with_its_flag(env, browser_extension, capsys):
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    assert not browser_extension.manifest.exists()
+    assert "browser-extension" not in capsys.readouterr().out
+    assert setup_cmd.run(["--api-key", "admin-key", "--include-browser-extension"]) == 0
+    assert json.loads(browser_extension.manifest.read_text())["path"] == str(HOOK_BINARY)
+    assert "browser-extension configured" in capsys.readouterr().out
+
+
+def test_a_failed_browser_extension_step_defers_the_run(env, browser_extension, monkeypatch, capsys):
+    monkeypatch.setattr(browser_extension.module, "install_host",
+                        lambda system, binary="": (_ for _ in ()).throw(OSError("no")))
+    assert setup_cmd.run(["--api-key", "admin-key", "--include-browser-extension"]) == 1
+    assert "browser-extension deferred (error: no)" in capsys.readouterr().out
+
+
 def test_the_old_include_cowork_flag_still_parses():
     # Unknown flags exit 2, and commands copied from Configure before the default changed still carry it.
     assert setup_cmd._parse_args(["--api-key", "k", "--include-cowork"]) is not None

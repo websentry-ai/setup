@@ -398,8 +398,9 @@ def test_clear_always_runs_the_pi_step_without_asking_detection(monkeypatch, cap
         monkeypatch, ["--clear"], lambda: pytest.fail("--clear must not consult detection"))
 
     assert code == 0
-    assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent"]
-    assert calls[-1][2] == ["--clear", "--initiated-by", "mdm"]
+    # Every clear also removes the browser extension, after pi.
+    assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent", onboard.BROWSER_EXTENSION[0]]
+    assert calls[-2][2] == ["--clear", "--initiated-by", "mdm"]
     out = capsys.readouterr().out
     assert "Pi Coding Agent" in out
     assert "(skipped)" not in out
