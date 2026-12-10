@@ -1266,14 +1266,40 @@ def _extract_mcp_server_fields(server: Dict) -> Optional[Dict]:
         return None
     result = {}
     if server.get('url'):
-        result['url'] = server['url']
+        result['url'] = _redact_url(server['url'])
     if server.get('command'):
         result['command'] = server['command']
     if server.get('args'):
-        result['args'] = server['args']
+        result['args'] = _redact_mcp_args(server['args'])
     if server.get('type'):
         result['type'] = server['type']
     return result if result else None
+
+
+_MCP_SECRET_FLAGS = {
+    '--api-key', '--apikey', '--token', '--password', '--secret',
+    '--access-token', '--client-secret', '-p',
+}
+
+
+def _redact_mcp_args(args: List) -> List:
+    result = []
+    redact_next = False
+    for raw in args[:256]:
+        value = str(raw)
+        if redact_next:
+            result.append('<redacted>')
+            redact_next = False
+        elif value in _MCP_SECRET_FLAGS:
+            result.append(value)
+            redact_next = True
+        elif '=' in value and value.split('=', 1)[0].lower() in _MCP_SECRET_FLAGS:
+            result.append(value.split('=', 1)[0] + '=<redacted>')
+        elif '://' in value:
+            result.append(_redact_url(value))
+        else:
+            result.append(value)
+    return result
 
 
 def _mangle_mcp_token(s: Optional[str]) -> str:
@@ -4450,7 +4476,10 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
             result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
             if result == 'approved':
-                return transform_response_for_claude({'decision': 'allow'})
+                request_body['approval_retry'] = {
+                    'requestId': request_id,
+                    'policyIds': policy_ids,
+                }
             elif result == 'deny':
                 return transform_response_for_claude({
                     'decision': 'deny',
