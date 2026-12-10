@@ -33,7 +33,7 @@ export interface Transfer {
 
 /** Only these lookups are ever run; anything else is refused before it starts. DNS is a resolver call. */
 const ALLOWED_RUNS: readonly (readonly string[])[] = [
-  ["ssh", "-G"], ["git", "-C"],
+  ["ssh", "-G"], ["git", "-C"], ["gh", "config", "get", "-h", "github.com", "user"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"], ["scutil", "--dns"],
 ];
 const RUN_TIMEOUT_MS = 5_000;
@@ -376,6 +376,7 @@ async function run(argv: string[], state: State, keepMs = 0): Promise<string | u
         && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
       return undefined;
     }
+    if (file === "gh" && args.length !== 5) return undefined;
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join(tmpdir(), "unbound-ssh-"));
       const end = argv.indexOf("--");
@@ -4444,7 +4445,7 @@ export async function resolveShellFacts(
       const script = call.tool_name === "powershell" ? powershellText(command) : command;
       const transfer = await transferOf(script, cwd, state, call.ran !== "maybe");
       if (transfer !== undefined) transfers.set(call.tool_use_id, transfer);
-      if (/\b(?:gh|git)\b/i.test(script)) await ghReposOf(script, call.tool_use_id, cwd, state, call.ran !== "maybe", [ghRepos, fromCheckout]);
+      if (/\b(?:gh|git)\b/i.test(script) || GIT_CONFIG_NAMED.test(script)) await ghReposOf(script, call.tool_use_id, cwd, state, call.ran !== "maybe", [ghRepos, fromCheckout]);
     }
   } catch {
     // Telemetry enrichment: whatever resolved before the failure is still returned.
@@ -4456,8 +4457,8 @@ export async function resolveShellFacts(
 const GH_UNSET = "-";
 /** The file tools that write, and the git config files a write to moves the checkout's remotes. */
 const FILE_WRITERS: ReadonlySet<string> = new Set(["edit", "write"]);
-const GIT_CONFIG_NAMED = /(?:^|[^\w.-])(?:\.git[\\/]config|\.gitconfig)(?![\w.-])/i;
-const GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.git[\\/]config|\.gitconfig)$/i;
+const GIT_CONFIG_NAMED = /(?<![\w.-])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)(?![\w.-])/i;
+const GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)$/i;
 // The variables that decide where git or gh read their configuration; one set by the command is not read here.
 const GH_STEERING = /^(?:GIT_DIR|GIT_WORK_TREE|GIT_CONFIG_.*|GIT_CEILING_DIRECTORIES|HOME|XDG_CONFIG_HOME|GH_CONFIG_DIR)$/;
 const REMOTE_EDITS: ReadonlySet<string> = new Set(["add", "set-url", "rename", "remove", "rm"]);
@@ -4503,7 +4504,8 @@ async function ghReposOf(
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [undefined, false] : [value || undefined, true];
     };
-    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read));
+    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read),
+      async () => ((await lookupOnce(["gh", "config", "get", "-h", "github.com", "user"], state)) ?? "").trim() !== "");
     if (found === undefined) continue;
     ghRepos.set(id, found[0]);
     if (found[1]) fromCheckout.push(id);

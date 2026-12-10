@@ -8490,8 +8490,11 @@ def _account_gh_repo(args: List[str], env: Dict) -> tuple:
                 return None, False
             continue
         if _TRANSFER_SUBSTITUTED in arg:
-            # An operand the walk could not read may be a URL or a repository, just not one known here.
-            return None, False
+            # Under `gh pr`, `gh issue` or `gh repo` an operand the walk could not read may be a URL or a repository,
+            # just not one known here; elsewhere it is a tag, a name or an ID.
+            if group in _ACCOUNT_GH_URL_OPERANDS:
+                return None, False
+            continue
         if '://' in arg:
             if _account_host_of(arg):
                 return _account_value(arg), True
@@ -8524,6 +8527,8 @@ def _account_gh_host(args: List[str], env: Dict) -> tuple:
     return None, True
 
 
+# The gh commands whose operand may be a URL or a repository.
+_ACCOUNT_GH_URL_OPERANDS = frozenset({'pr', 'issue', 'repo'})
 # gh's order among a checkout's remotes: these by name, then the rest.
 _ACCOUNT_GH_REMOTE_ORDER = ('upstream', 'github', 'origin')
 
@@ -8583,8 +8588,9 @@ def _account_gh_on_checkout(args: List[str]) -> bool:
     group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
     action = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
     # An org, user or owner option moves the call off any repository, so gh resolves none.
-    if any(arg == option or arg.startswith(option + '=' if option.startswith('--') else option)
-           for option in _ACCOUNT_GH_OFF_REPO.get(group, ()) for arg in args):
+    if any((arg == option or arg.startswith(option + '=' if option.startswith('--') else option))
+           and (not at or args[at - 1] not in _ACCOUNT_GH_OFF_REPO_VALUES)
+           for option in _ACCOUNT_GH_OFF_REPO.get(group, ()) for at, arg in enumerate(args)):
         return False
     return group in _ACCOUNT_GH_REPO_SCOPED and not (
         group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
@@ -8593,6 +8599,9 @@ def _account_gh_on_checkout(args: List[str]) -> bool:
 # The options that make a repository command act on an org, a user or an owner instead.
 _ACCOUNT_GH_OFF_REPO = {'secret': ('--org', '-o', '--user', '-u'), 'variable': ('--org', '-o'),
                         'ruleset': ('--org', '-o'), 'attestation': ('--owner', '-o')}
+# Their other options that take a value, which is never that option even when spelled like one (`--body -oX`).
+_ACCOUNT_GH_OFF_REPO_VALUES = _ACCOUNT_GH_TEXT_OPTIONS | {'-e', '--env', '-r', '--repos', '-a', '--app', '-v',
+                                                          '--visibility'}
 
 
 def _account_gh(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
@@ -8668,7 +8677,7 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
         if not readable:
             return None
     if named:
-        repo, checkout = _account_gh_named_repo(named, env), False
+        repo, checkout = _account_gh_named_repo(named, env, cwd, state), False
     else:
         repo, checkout = _account_gh_checkout_repo(cwd, env, state) if _account_gh_on_checkout(args) else None, True
     text = _account_gh_repo_text(*repo) if repo else None
@@ -8733,7 +8742,7 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
             typed_values.append(value)
         if key in ('owner', 'name', 'query'):
             fields[key] = (value, typed)
-    host = _account_gh_api_host(args, env)
+    host = _account_gh_api_host(args, env, cwd, state)
     if not host:
         return None
     templated = bool(endpoint) and any(mark in endpoint for mark in _ACCOUNT_GH_PLACEHOLDERS)
@@ -8743,7 +8752,7 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
         named, known = _account_known('GH_REPO', env)
         if not known:
             return None
-        base, checkout = (_account_gh_named_repo(named, env), False) if named else (
+        base, checkout = (_account_gh_named_repo(named, env, cwd, state), False) if named else (
             _account_gh_checkout_repo(cwd, env, state), True)
         # The request goes to the API host, so a repository on another host is not the one it reached.
         if base is None or base[0].lower() != host.lower():
@@ -8779,17 +8788,27 @@ def _account_gh_fill(value: str, typed: bool, base: Optional[tuple]) -> str:
     return value.replace('{owner}', base[1]).replace('{repo}', base[2])
 
 
-def _account_gh_api_host(args: List[str], env: Dict) -> Optional[str]:
-    """The host a `gh api` call talks to: `--hostname`, else GH_HOST, else github.com; None when unreadable."""
+def _account_gh_api_host(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> Optional[str]:
+    """The host a `gh api` call talks to: `--hostname`, else gh's default host; None when unreadable."""
     host, known = _account_option(args, ('--hostname',), skip=_ACCOUNT_GH_TEXT_OPTIONS)
     if host or not known:
         return host
+    return _account_gh_default_host(env, cwd, state)
+
+
+def _account_gh_default_host(env: Dict, cwd: Optional[str], state: Dict) -> Optional[str]:
+    """gh's default host: GH_HOST, else the one host hosts.yml holds, else github.com; None when it can't be told."""
     host, known = _account_known('GH_HOST', env)
-    return (host or 'github.com') if known else None
+    if not known or host:
+        return host if known else None
+    # A github.com login means hosts.yml holds it, so it is not one enterprise host alone.
+    login = _account_first_line(['gh', 'config', 'get', '-h', 'github.com', 'user'], cwd, env, state,
+                                ('gh-user', 'github.com', cwd, _account_env_key(env)))
+    return 'github.com' if login else None
 
 
-def _account_gh_named_repo(named: str, env: Dict) -> Optional[tuple]:
-    """(host, owner, name) of a repository written as gh takes one: `OWNER/REPO` on GH_HOST, else github.com,
+def _account_gh_named_repo(named: str, env: Dict, cwd: Optional[str], state: Dict) -> Optional[tuple]:
+    """(host, owner, name) of a repository written as gh takes one: `OWNER/REPO` on gh's default host,
     `HOST/OWNER/REPO` or a URL."""
     if '://' in named:
         host = _account_host_of(named)
@@ -8798,8 +8817,7 @@ def _account_gh_named_repo(named: str, env: Dict) -> Optional[tuple]:
             parts[1] = parts[1][:-4]
     else:
         parts = named.split('/')
-        fallback, known = _account_known('GH_HOST', env)
-        host = parts.pop(0) if len(parts) == 3 else (fallback or 'github.com') if known else None
+        host = parts.pop(0) if len(parts) == 3 else _account_gh_default_host(env, cwd, state)
     return (host, parts[0], parts[1]) if host and len(parts) == 2 else None
 
 
@@ -9339,6 +9357,8 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
             return 'git-remote'
         if written([at for at, arg in enumerate(after) if _ACCOUNT_REMOTE_KEY.match(arg)]):
             return 'git-remote'
+        if written([at for at, arg in enumerate(after) if _ACCOUNT_GH_RESOLVED_KEY.match(arg)]):
+            return 'gh-default'
     if program == 'kubectl':
         subcommand, after = _account_cobra_subcommand(args, _ACCOUNT_KUBE_SWITCHES)
         action = _account_cobra_subcommand(after, _ACCOUNT_KUBE_SWITCHES)[0] if subcommand == 'config' else ''
@@ -9389,6 +9409,8 @@ _ACCOUNT_REMOTE_EDITS = frozenset({'add', 'set-url', 'rename', 'remove', 'rm'})
 _ACCOUNT_REMOTE_KEY = re.compile(
     r'^(?:remote\.(?P<remote>.+)\.(?:url|pushurl)|url\..+\.(?:insteadof|pushinsteadof)'
     r'|branch\..+\.(?:remote|pushremote)|remote\.pushdefault)$', re.IGNORECASE)
+# The key `gh repo set-default` writes, which moves the repository gh reads from the checkout.
+_ACCOUNT_GH_RESOLVED_KEY = re.compile(r'^remote\..+\.gh-resolved$', re.IGNORECASE)
 _ACCOUNT_INCLUDE_KEY = re.compile(r'^include(?:if\..+)?\.path$', re.IGNORECASE)
 
 

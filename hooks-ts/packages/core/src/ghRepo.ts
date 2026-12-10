@@ -34,6 +34,9 @@ const PLACEHOLDERS = ["{owner}", "{repo}"];
 const OFF_REPO: Record<string, readonly string[]> = {
   secret: ["--org", "-o", "--user", "-u"], variable: ["--org", "-o"], ruleset: ["--org", "-o"], attestation: ["--owner", "-o"],
 };
+// Their other options that take a value, which is never that option even when spelled like one (`--body -oX`).
+const OFF_REPO_VALUES: ReadonlySet<string> = new Set([...TEXT_OPTIONS, "-e", "--env", "-r", "--repos", "-a", "--app",
+  "-v", "--visibility"]);
 // A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
 const REPOSITORY_QUERY =
   /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
@@ -44,6 +47,8 @@ const NAME = /^[A-Za-z0-9_.-]+$/;
 const URL_SCHEMES: ReadonlySet<string> = new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
 // gh's order among a checkout's remotes: these by name, then the rest.
 const REMOTE_ORDER = ["upstream", "github", "origin"];
+// The gh commands whose operand may be a URL or a repository.
+const URL_OPERANDS: ReadonlySet<string> = new Set(["pr", "issue", "repo"]);
 // The walk's mark for a word it could not expand, as transfer.ts writes it.
 const SUBSTITUTED = "\0";
 
@@ -129,8 +134,8 @@ function remoteRepoOf(url: string): [string, string] | undefined {
   return word(`${owner}/${name}`) === undefined ? undefined : [owner, name];
 }
 
-/** A repository written as gh takes one: `OWNER/REPO` on GH_HOST, else github.com, `HOST/OWNER/REPO` or a URL. */
-function namedRepo(named: string, env: EnvReader): GhRepo | undefined {
+/** A repository written as gh takes one: `OWNER/REPO` on gh's default host, `HOST/OWNER/REPO` or a URL. */
+async function namedRepo(named: string, defaultHost: () => Promise<string | undefined>): Promise<GhRepo | undefined> {
   let host: string | undefined;
   let parts: string[];
   if (named.includes("://")) {
@@ -139,8 +144,7 @@ function namedRepo(named: string, env: EnvReader): GhRepo | undefined {
     if (parts.length === 2) parts[1] = (parts[1] as string).replace(/\.git$/, "");
   } else {
     parts = named.split("/");
-    const [fallback, known] = env("GH_HOST");
-    host = parts.length === 3 ? parts.shift() : known ? fallback || "github.com" : undefined;
+    host = parts.length === 3 ? parts.shift() : await defaultHost();
   }
   return host && parts.length === 2 ? [host, parts[0] as string, parts[1] as string] : undefined;
 }
@@ -167,8 +171,12 @@ function callRepo(args: readonly string[], env: EnvReader): [string | undefined,
       if (arg.includes("://") && !TEXT_OPTIONS.has(before)) return [undefined, false];
       continue;
     }
-    // An operand the walk could not read may be a URL or a repository, just not one known here.
-    if (arg.includes(SUBSTITUTED)) return [undefined, false];
+    // Under `gh pr`, `gh issue` or `gh repo` an operand the walk could not read may be a URL or a repository, just
+    // not one known here; elsewhere it is a tag, a name or an ID.
+    if (arg.includes(SUBSTITUTED)) {
+      if (URL_OPERANDS.has(group)) return [undefined, false];
+      continue;
+    }
     if (arg.includes("://")) {
       if (hostOf(arg) !== undefined) return [word(arg), true];
       continue;
@@ -235,8 +243,9 @@ function onCheckout(args: readonly string[]): boolean {
   const [group, after] = subcommand(args);
   const action = subcommand(after)[0];
   // An org, user or owner option moves the call off any repository, so gh resolves none.
-  if ((OFF_REPO[group] ?? []).some((option) =>
-    args.some((arg) => arg === option || arg.startsWith(option.startsWith("--") ? `${option}=` : option)))) return false;
+  if ((OFF_REPO[group] ?? []).some((option) => args.some((arg, at) =>
+    (arg === option || arg.startsWith(option.startsWith("--") ? `${option}=` : option))
+    && !(at > 0 && OFF_REPO_VALUES.has(args[at - 1] as string))))) return false;
   return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 
@@ -265,6 +274,7 @@ export function remoteParts(url: string): [host: string, ssh: boolean, repo: [st
  *  fields: an endpoint without placeholders is a path gh sends as it is, which may name a repository or none. */
 async function apiRepo(
   args: readonly string[], after: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
+  defaultHost: () => Promise<string | undefined>,
 ): Promise<[string, boolean] | undefined> {
   const fields = new Map<string, [string, boolean]>();
   const typedValues: string[] = [];
@@ -288,7 +298,7 @@ async function apiRepo(
     if (typed) typedValues.push(value);
     if (key === "owner" || key === "name" || key === "query") fields.set(key, [value, typed]);
   }
-  const host = apiHost(args, env);
+  const host = await apiHost(args, defaultHost);
   if (!host) return undefined;
   const hasMark = (text: string): boolean => PLACEHOLDERS.some((mark) => text.includes(mark));
   const templated = endpoint !== undefined && hasMark(endpoint);
@@ -298,7 +308,7 @@ async function apiRepo(
     // gh fills them from GH_REPO, else from the checkout's remote.
     const [named, known] = env("GH_REPO");
     if (!known) return undefined;
-    [base, fromCheckout] = named ? [namedRepo(named, env), false] : [await checkout(), true];
+    [base, fromCheckout] = named ? [await namedRepo(named, defaultHost), false] : [await checkout(), true];
     // The request goes to the API host, so a repository on another host is not the one it reached.
     if (base === undefined || base[0].toLowerCase() !== host.toLowerCase()) return undefined;
   }
@@ -320,21 +330,28 @@ function endpointRepo(endpoint: string, host: string): string | undefined {
   return parts.length >= 3 && parts[0] === "repos" ? repoText([host, parts[1] as string, parts[2] as string]) : undefined;
 }
 
-/** The host a `gh api` call talks to: `--hostname`, else GH_HOST, else github.com. */
-function apiHost(args: readonly string[], env: EnvReader): string | undefined {
+/** The host a `gh api` call talks to: `--hostname`, else gh's default host. */
+async function apiHost(args: readonly string[], defaultHost: () => Promise<string | undefined>): Promise<string | undefined> {
   const [host, known] = option(args, ["--hostname"], false);
   if (host !== undefined || !known) return host;
-  const [fallback, fallbackKnown] = env("GH_HOST");
-  return fallbackKnown ? fallback || "github.com" : undefined;
+  return defaultHost();
 }
 
 /** [the repository a gh call acted on, whether the checkout's remote decided it], in gh's own order: the one it
  *  names, else the checkout's for a command that acts on it; undefined when it acts on none or can't be told. */
 export async function ghRepoOf(
   args: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
+  signedIn: () => Promise<boolean>,
 ): Promise<[string, boolean] | undefined> {
+  // gh's default host: GH_HOST, else the one host hosts.yml holds, else github.com. A github.com login means
+  // hosts.yml holds it, so it is not one enterprise host alone.
+  const defaultHost = async (): Promise<string | undefined> => {
+    const [host, known] = env("GH_HOST");
+    if (!known || host !== undefined) return host;
+    return await signedIn() ? "github.com" : undefined;
+  };
   const [group, after] = subcommand(args);
-  if (group === "api") return apiRepo(args, after, env, checkout);
+  if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [action, rest] = subcommand(after);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [undefined, true];
   if (!known) return undefined;
@@ -344,7 +361,7 @@ export async function ghRepoOf(
   if (readable && named === undefined && onCheckout(args)) [named, readable] = env("GH_REPO");
   if (!readable) return undefined;
   if (named !== undefined) {
-    const repo = namedRepo(named, env);
+    const repo = await namedRepo(named, defaultHost);
     const text = repo === undefined ? undefined : repoText(repo);
     return text === undefined ? undefined : [text, false];
   }

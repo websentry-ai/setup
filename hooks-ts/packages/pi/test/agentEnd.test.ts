@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -770,9 +770,16 @@ function checkout(remote: string | undefined): string {
   return folder;
 }
 
-/** One turn of `commands` run in `cwd`, each with its decision, through agent_end; its tool_use entries by command. */
-async function ghTurn(cwd: string, commands: [string, string][]): Promise<Map<string, Record<string, unknown>>> {
+/** One turn of `commands` run in `cwd`, each with its decision, through agent_end, with gh signed in to the hosts
+ *  `hosts` lists; its tool_use entries by command. */
+async function ghTurn(
+  cwd: string, commands: [string, string][], hosts = "github.com:\n    user: dev\n",
+): Promise<Map<string, Record<string, unknown>>> {
   const api = await startMockApi();
+  const config = mkdtempSync(join(tmpdir(), "gh-config-"));
+  writeFileSync(join(config, "hosts.yml"), hosts);
+  const held = process.env.GH_CONFIG_DIR;
+  process.env.GH_CONFIG_DIR = config;
   try {
     const store = createTurnStore();
     store.recordPrompt("ship it", "sess-gh", 1_000);
@@ -784,6 +791,9 @@ async function ghTurn(cwd: string, commands: [string, string][]): Promise<Map<st
       ?.messages?.flatMap((m) => m.tool_use ?? []) ?? [];
     return new Map(entries.map((entry) => [(entry.tool_input as { command: string }).command, entry]));
   } finally {
+    if (held === undefined) delete process.env.GH_CONFIG_DIR;
+    else process.env.GH_CONFIG_DIR = held;
+    rmSync(config, { recursive: true, force: true });
     await api.close();
   }
 }
@@ -919,6 +929,53 @@ test("a gh repo operand after the option delimiter and GraphQL string text", asy
       "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){a:search(query:\"#1\",type:ISSUE,first:1){issueCount} repository(owner:$owner,name:$name){id}}'": "acme/app",
     };
     const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an unread operand that is no URL keeps the checkout, and an option value spelled like an org option too", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      'gh release create "$(cat VERSION)"': "acme/app",
+      'gh label create "$(cat name)"': "acme/app",
+      'gh pr view "$(cat url)"': undefined,
+      "gh secret set KEY --body -oXYZ": "acme/app",
+      "gh secret set KEY -b x -oacme-corp": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a shell write to a global git config or a gh-resolved key withdraws the checkout repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    // One turn per write, as any one of them withdraws every repository read before it.
+    for (const write of ["echo '[x]' >> ~/.gitconfig", "printf x >> ~/.config/git/config",
+      "git config remote.origin.gh-resolved base"]) {
+      const entries = await ghTurn(cwd, [["gh pr view 1", "allow"], [write, "allow"], ["gh pr view 2 -R acme/app", "allow"]]);
+      assert.deepEqual([entries.get("gh pr view 1")?.gh_repo, entries.get("gh pr view 2 -R acme/app")?.gh_repo],
+        [undefined, "acme/app"], write);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a bare repository with only an enterprise login sends none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh pr view 7 -R acme/app": undefined,
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": undefined,
+      "gh pr view 7 -R github.acme.com/acme/app": "github.acme.com/acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]), "github.acme.com:\n    user: dev\n");
     assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
   } finally {
     rmSync(cwd, { recursive: true, force: true });

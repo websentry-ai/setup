@@ -1058,6 +1058,55 @@ def test_b29_a_gh_repo_operand_after_the_option_delimiter_and_graphql_string_tex
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b30_a_git_config_write_to_gh_resolved_withdraws_the_checkout_repository(tool, accounts, gateway):
+    """Setting or unsetting `remote.<name>.gh-resolved` moves what gh reads from the checkout, as set-default does."""
+    commands = ['gh pr view 1', 'git config remote.origin.gh-resolved base', 'gh pr view 2',
+                'git config --unset remote.origin.gh-resolved', 'gh pr view 3 -R acme/app']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert {command: entries[command].get('gh_repo') for command in commands if command.startswith('gh')} == {
+        'gh pr view 1': None, 'gh pr view 2': None, 'gh pr view 3 -R acme/app': 'acme/app'}
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b31_an_unread_operand_that_is_no_url_keeps_the_checkout(tool, accounts, gateway):
+    """A tag or a label the walk can't read is no repository, so the call keeps the checkout's login and repository;
+    an unread `gh pr` operand may be a URL, so it sends neither."""
+    commands = ['gh release create "$(cat VERSION)"', 'gh label create "$(cat name)"', 'gh pr view "$(cat url)"']
+    body, _ = run_turn(tool, accounts, gateway, commands)
+    entries = calls_by_command(body, commands)
+    assert {command: (entries[command].get('gh_repo'), entries[command].get('accounts')) for command in commands} == {
+        'gh release create "$(cat VERSION)"': ('acme/app', [GH_ACCOUNT]),
+        'gh label create "$(cat name)"': ('acme/app', [GH_ACCOUNT]),
+        'gh pr view "$(cat url)"': (None, None)}
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b32_a_bare_repository_with_only_an_enterprise_login_sends_none(tool, accounts, gateway):
+    """With GH_HOST unset and hosts.yml holding one enterprise host, gh sends a bare `OWNER/REPO` there, which the
+    hook can't read, so it sends nothing; a repository naming its host is still sent."""
+    _gh_hosts(accounts['home']).write_text(GH_HOSTS.replace('github.com:', 'github.acme.com:'))
+    expected = {
+        'gh pr view 7 -R acme/app': None,
+        "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:"
+        "$owner,name:$name){id}}'": None,
+        'gh pr view 7 -R github.acme.com/acme/app': 'github.acme.com/acme/app',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b33_an_option_value_spelled_like_an_org_option_keeps_the_checkout(tool, accounts, gateway):
+    """`--body -oXYZ` is the secret's value, not `-o XYZ`, so the call still acts on the checkout's repository."""
+    expected = {'gh secret set KEY --body -oXYZ': 'acme/app', 'gh secret set KEY -b x -oacme-corp': None}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

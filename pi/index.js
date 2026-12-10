@@ -2043,11 +2043,23 @@ var OFF_REPO = {
   ruleset: ["--org", "-o"],
   attestation: ["--owner", "-o"]
 };
+var OFF_REPO_VALUES = /* @__PURE__ */ new Set([
+  ...TEXT_OPTIONS,
+  "-e",
+  "--env",
+  "-r",
+  "--repos",
+  "-a",
+  "--app",
+  "-v",
+  "--visibility"
+]);
 var REPOSITORY_QUERY = /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
 var GRAPHQL_TEXT = /"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*/g;
 var NAME = /^[A-Za-z0-9_.-]+$/;
 var URL_SCHEMES = /* @__PURE__ */ new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
 var REMOTE_ORDER = ["upstream", "github", "origin"];
+var URL_OPERANDS = /* @__PURE__ */ new Set(["pr", "issue", "repo"]);
 var SUBSTITUTED = "\0";
 function word(value) {
   const text = (value ?? "").trim().slice(0, 255);
@@ -2117,7 +2129,7 @@ function remoteRepoOf(url) {
   const name = parts.at(-1).replace(/\.git$/, "");
   return word(`${owner}/${name}`) === void 0 ? void 0 : [owner, name];
 }
-function namedRepo(named, env) {
+async function namedRepo(named, defaultHost) {
   let host;
   let parts;
   if (named.includes("://")) {
@@ -2126,8 +2138,7 @@ function namedRepo(named, env) {
     if (parts.length === 2) parts[1] = parts[1].replace(/\.git$/, "");
   } else {
     parts = named.split("/");
-    const [fallback, known] = env("GH_HOST");
-    host = parts.length === 3 ? parts.shift() : known ? fallback || "github.com" : void 0;
+    host = parts.length === 3 ? parts.shift() : await defaultHost();
   }
   return host && parts.length === 2 ? [host, parts[0], parts[1]] : void 0;
 }
@@ -2149,7 +2160,10 @@ function callRepo(args, env) {
       if (arg.includes("://") && !TEXT_OPTIONS.has(before)) return [void 0, false];
       continue;
     }
-    if (arg.includes(SUBSTITUTED)) return [void 0, false];
+    if (arg.includes(SUBSTITUTED)) {
+      if (URL_OPERANDS.has(group)) return [void 0, false];
+      continue;
+    }
     if (arg.includes("://")) {
       if (hostOf(arg) !== void 0) return [word(arg), true];
       continue;
@@ -2240,7 +2254,7 @@ function setsDefault(args) {
 function onCheckout(args) {
   const [group, after] = subcommand(args);
   const action = subcommand(after)[0];
-  if ((OFF_REPO[group] ?? []).some((option2) => args.some((arg) => arg === option2 || arg.startsWith(option2.startsWith("--") ? `${option2}=` : option2)))) return false;
+  if ((OFF_REPO[group] ?? []).some((option2) => args.some((arg, at) => (arg === option2 || arg.startsWith(option2.startsWith("--") ? `${option2}=` : option2)) && !(at > 0 && OFF_REPO_VALUES.has(args[at - 1]))))) return false;
   return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 function checkoutRemotes(remotes) {
@@ -2260,7 +2274,7 @@ function remoteParts(url) {
   if (host === void 0) return void 0;
   return [host, !url.includes("://") || url.trim().startsWith("ssh://"), remoteRepoOf(url)];
 }
-async function apiRepo(args, after, env, checkout) {
+async function apiRepo(args, after, env, checkout, defaultHost) {
   const fields = /* @__PURE__ */ new Map();
   const typedValues = [];
   let endpoint2;
@@ -2282,7 +2296,7 @@ async function apiRepo(args, after, env, checkout) {
     if (typed) typedValues.push(value);
     if (key === "owner" || key === "name" || key === "query") fields.set(key, [value, typed]);
   }
-  const host = apiHost(args, env);
+  const host = await apiHost(args, defaultHost);
   if (!host) return void 0;
   const hasMark = (text) => PLACEHOLDERS2.some((mark) => text.includes(mark));
   const templated = endpoint2 !== void 0 && hasMark(endpoint2);
@@ -2291,7 +2305,7 @@ async function apiRepo(args, after, env, checkout) {
   if (templated || typedValues.some(hasMark)) {
     const [named, known] = env("GH_REPO");
     if (!known) return void 0;
-    [base, fromCheckout] = named ? [namedRepo(named, env), false] : [await checkout(), true];
+    [base, fromCheckout] = named ? [await namedRepo(named, defaultHost), false] : [await checkout(), true];
     if (base === void 0 || base[0].toLowerCase() !== host.toLowerCase()) return void 0;
   }
   const fill = ([value, typed]) => typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
@@ -2308,15 +2322,19 @@ function endpointRepo(endpoint2, host) {
   const parts = endpoint2.split("?")[0].replace(/^\/+|\/+$/g, "").split("/");
   return parts.length >= 3 && parts[0] === "repos" ? repoText([host, parts[1], parts[2]]) : void 0;
 }
-function apiHost(args, env) {
+async function apiHost(args, defaultHost) {
   const [host, known] = option(args, ["--hostname"], false);
   if (host !== void 0 || !known) return host;
-  const [fallback, fallbackKnown] = env("GH_HOST");
-  return fallbackKnown ? fallback || "github.com" : void 0;
+  return defaultHost();
 }
-async function ghRepoOf(args, env, checkout) {
+async function ghRepoOf(args, env, checkout, signedIn) {
+  const defaultHost = async () => {
+    const [host, known2] = env("GH_HOST");
+    if (!known2 || host !== void 0) return host;
+    return await signedIn() ? "github.com" : void 0;
+  };
   const [group, after] = subcommand(args);
-  if (group === "api") return apiRepo(args, after, env, checkout);
+  if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [action, rest] = subcommand(after);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
   if (!known) return void 0;
@@ -2324,7 +2342,7 @@ async function ghRepoOf(args, env, checkout) {
   if (readable && named === void 0 && onCheckout(args)) [named, readable] = env("GH_REPO");
   if (!readable) return void 0;
   if (named !== void 0) {
-    const repo2 = namedRepo(named, env);
+    const repo2 = await namedRepo(named, defaultHost);
     const text2 = repo2 === void 0 ? void 0 : repoText(repo2);
     return text2 === void 0 ? void 0 : [text2, false];
   }
@@ -2337,6 +2355,7 @@ async function ghRepoOf(args, env, checkout) {
 var ALLOWED_RUNS = [
   ["ssh", "-G"],
   ["git", "-C"],
+  ["gh", "config", "get", "-h", "github.com", "user"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"],
   ["scutil", "--dns"]
 ];
@@ -2643,6 +2662,7 @@ async function run(argv, state, keepMs = 0) {
     if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 6 && args[2] === "config" && args[3] === "--get" && args[4] === `--default=${GH_UNSET}` && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
       return void 0;
     }
+    if (file === "gh" && args.length !== 5) return void 0;
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join6(tmpdir2(), "unbound-ssh-"));
       const end2 = argv.indexOf("--");
@@ -5916,7 +5936,7 @@ async function resolveShellFacts(calls, cwd, opts = {}) {
       const script = call.tool_name === "powershell" ? powershellText(command2) : command2;
       const transfer = await transferOf(script, cwd, state, call.ran !== "maybe");
       if (transfer !== void 0) transfers.set(call.tool_use_id, transfer);
-      if (/\b(?:gh|git)\b/i.test(script)) await ghReposOf(script, call.tool_use_id, cwd, state, call.ran !== "maybe", [ghRepos, fromCheckout]);
+      if (/\b(?:gh|git)\b/i.test(script) || GIT_CONFIG_NAMED.test(script)) await ghReposOf(script, call.tool_use_id, cwd, state, call.ran !== "maybe", [ghRepos, fromCheckout]);
     }
   } catch {
   }
@@ -5924,8 +5944,8 @@ async function resolveShellFacts(calls, cwd, opts = {}) {
 }
 var GH_UNSET = "-";
 var FILE_WRITERS = /* @__PURE__ */ new Set(["edit", "write"]);
-var GIT_CONFIG_NAMED = /(?:^|[^\w.-])(?:\.git[\\/]config|\.gitconfig)(?![\w.-])/i;
-var GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.git[\\/]config|\.gitconfig)$/i;
+var GIT_CONFIG_NAMED = /(?<![\w.-])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)(?![\w.-])/i;
+var GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)$/i;
 var GH_STEERING = /^(?:GIT_DIR|GIT_WORK_TREE|GIT_CONFIG_.*|GIT_CEILING_DIRECTORIES|HOME|XDG_CONFIG_HOME|GH_CONFIG_DIR)$/;
 var REMOTE_EDITS = /* @__PURE__ */ new Set(["add", "set-url", "rename", "remove", "rm"]);
 var GIT_VALUE_OPTIONS = /* @__PURE__ */ new Set([
@@ -5970,7 +5990,12 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [void 0, false] : [value || void 0, true];
     };
-    const found = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read));
+    const found = await ghRepoOf(
+      args,
+      read,
+      () => checkoutRepo(call.cwd, state, read),
+      async () => (await lookupOnce(["gh", "config", "get", "-h", "github.com", "user"], state) ?? "").trim() !== ""
+    );
     if (found === void 0) continue;
     ghRepos.set(id, found[0]);
     if (found[1]) fromCheckout.push(id);
