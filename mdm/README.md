@@ -12,6 +12,8 @@ Runs all five MDM setup steps for an admin device enrollment in one shot:
 
 Every step uses `--api-key` (the admin MDM key). The discovery scan authenticates as the device's owner, whose key is resolved from the hardware serial, so no separate discovery key is needed. `--discovery-key` / `-DiscoveryKey` is still accepted so existing MDM policies keep working, but it is ignored.
 
+The **browser extension** is off by default. `--include-browser-extension` / `-IncludeBrowserExtension` adds a step after the tools that force-installs the Unbound extension in Chrome and installs its native host (see `unbound-browser-extension/README.md`). On macOS that step restarts Chrome the first time, with the same tabs. Every `--clear` / `-Clear` removes the extension and its host, with or without the flag. The macOS binary onboard (`onboard.sh`) takes the same flag. From a Jamf policy, set parameter 5 to `include-browser-extension`; there the `unbound-hook` binary is the native host, so no Python is needed.
+
 Each step runs in its own subprocess; a failure in one does not abort the others. A summary at the end lists which steps succeeded and which failed.
 
 ## Windows

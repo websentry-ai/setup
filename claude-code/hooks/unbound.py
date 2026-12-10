@@ -1276,6 +1276,41 @@ def _extract_mcp_server_fields(server: Dict) -> Optional[Dict]:
     return result if result else None
 
 
+_MCP_SECRET_FLAGS = {
+    '--api-key', '--apikey', '--token', '--password', '--secret',
+    '--access-token', '--client-secret', '-p',
+}
+
+
+def _redact_mcp_args(args: List) -> List:
+    result = []
+    redact_next = False
+    for raw in args[:256]:
+        value = str(raw)
+        if redact_next:
+            result.append('<redacted>')
+            redact_next = False
+        elif value in _MCP_SECRET_FLAGS:
+            result.append(value)
+            redact_next = True
+        elif '=' in value and value.split('=', 1)[0].lower() in _MCP_SECRET_FLAGS:
+            result.append(value.split('=', 1)[0] + '=<redacted>')
+        elif '://' in value:
+            result.append(_redact_url(value))
+        else:
+            result.append(value)
+    return result
+
+
+def _redact_mcp_server_config(server: Dict) -> Dict:
+    redacted = dict(server)
+    if redacted.get('url'):
+        redacted['url'] = _redact_url(redacted['url'])
+    if redacted.get('args'):
+        redacted['args'] = _redact_mcp_args(redacted['args'])
+    return redacted
+
+
 def _mangle_mcp_token(s: Optional[str]) -> str:
     return re.sub(r'[^A-Za-z0-9_-]', '_', s or '')
 
@@ -4412,6 +4447,12 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     model = (event.get('model') or _transcript_model(transcript_path)
              or _get_session_model(session_id) or 'auto')
 
+    gateway_metadata = dict(metadata)
+    if isinstance(gateway_metadata.get('mcp_server_config'), dict):
+        gateway_metadata['mcp_server_config'] = _redact_mcp_server_config(
+            gateway_metadata['mcp_server_config']
+        )
+
     request_body = {
         'conversation_id': session_id,
         'unbound_app_label': _unbound_app_label(event),
@@ -4420,7 +4461,7 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
         'pre_tool_use_data': {
             'command': command,
             'tool_name': tool_name,
-            'metadata': metadata
+            'metadata': gateway_metadata
         },
         'account_identity': build_account_identity(event),
         'client_entrypoint': client_entrypoint,
@@ -4450,7 +4491,10 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
             result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
             if result == 'approved':
-                return transform_response_for_claude({'decision': 'allow'})
+                request_body['approval_retry'] = {
+                    'requestId': request_id,
+                    'policyIds': policy_ids,
+                }
             elif result == 'deny':
                 return transform_response_for_claude({
                     'decision': 'deny',

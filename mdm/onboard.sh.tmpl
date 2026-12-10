@@ -36,7 +36,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 API_KEY="" DISCOVERY_KEY="" BACKEND_URL="https://backend.getunbound.ai"
-GATEWAY_URL="https://api.getunbound.ai" CLEAR=0 BACKFILL=0 SKIP_MANAGED=0 SKIP_COWORK=0
+GATEWAY_URL="https://api.getunbound.ai" CLEAR=0 BACKFILL=0 SKIP_MANAGED=0 SKIP_COWORK=0 INCLUDE_EXTENSION=0
 # Optional tenant override with no baked default: empty = the flag is not
 # passed to `setup` at all.
 FRONTEND_URL=""
@@ -183,6 +183,8 @@ clear_with_binary() {
 is_clear_token()    { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|clear|--clear) return 0;; *) return 1;; esac; }
 is_backfill_token() { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|backfill|--backfill) return 0;; *) return 1;; esac; }
 is_skip_managed_token() { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|skip-managed-settings|--skip-managed-settings) return 0;; *) return 1;; esac; }
+# Parameter 5 used to hold the discovery key, so only this exact token turns the extension on, never a boolean.
+is_extension_token() { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in include-browser-extension|--include-browser-extension) return 0;; *) return 1;; esac; }
 
 # One check for --frontend-url and Jamf $11. Whitespace-only = not given. A
 # leading "-" is a flag or token that landed in the wrong slot, never a URL:
@@ -195,13 +197,14 @@ set_frontend_url() {
 }
 
 # --- Arguments: --flags for direct runs, $4-$11 positional from Jamf ---------
-# $4 api key, $5 discovery key (deprecated, ignored), $6 backend url,
+# $4 api key, $5 "include-browser-extension" (an old discovery key there is ignored), $6 backend url,
 # $7 gateway url, $8 clear token, $9 backfill token, $10 skip-managed token,
 # $11 frontend url. $6, $7 and $11 are optional tenant overrides.
 CURRENT_STEP="parse_args"
 if [[ $# -gt 0 && "${1:-}" != --* ]]; then
   # Jamf convention: $1 mount point, $2 computer name, $3 username, params at $4+.
   API_KEY="${4:-}"; DISCOVERY_KEY="${5:-}"
+  is_extension_token "${5:-}" && { INCLUDE_EXTENSION=1; DISCOVERY_KEY=""; }
   [[ -n "${6:-}" ]] && BACKEND_URL="$6"
   [[ -n "${7:-}" ]] && GATEWAY_URL="$7"
   is_clear_token "${8:-}" && CLEAR=1
@@ -224,6 +227,7 @@ else
       --backfill)      BACKFILL=1; shift ;;
       --skip-managed-settings) SKIP_MANAGED=1; shift ;;
       --skip-cowork)   SKIP_COWORK=1; shift ;;
+      --include-browser-extension) INCLUDE_EXTENSION=1; shift ;;
       # Capture is on by default now; still accepted so commands copied before then keep working.
       --include-cowork) shift ;;
       *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -324,6 +328,8 @@ skip_managed_flag=""
 # Passed only when asked: a binary older than the flag rejects it.
 cowork_flag=""
 [[ $SKIP_COWORK -eq 1 ]] && cowork_flag="--skip-cowork"
+extension_flag=""
+[[ $INCLUDE_EXTENSION -eq 1 ]] && extension_flag="--include-browser-extension"
 # Optional URL value, so an array (never word-split or globbed) rather than an
 # unquoted string. The ${arr[@]+...} form is required: macOS ships bash 3.2,
 # where expanding an EMPTY array under `set -u` is an "unbound variable" abort.
@@ -334,7 +340,7 @@ frontend_args=()
   --backend-url "$BACKEND_URL" \
   --gateway-url "$GATEWAY_URL" \
   ${frontend_args[@]+"${frontend_args[@]}"} \
-  $backfill_flag $skip_managed_flag $cowork_flag
+  $backfill_flag $skip_managed_flag $cowork_flag $extension_flag
 
 # Reached only when every step above (incl. the idempotent re-run skip) and
 # the runtime `setup` handoff succeeded. Mark success so the EXIT trap emits a
