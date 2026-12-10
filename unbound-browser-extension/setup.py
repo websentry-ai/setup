@@ -292,7 +292,8 @@ def _lock_windows_host_dir(directory: Path) -> None:
 def install_host(system: str, binary: str = "") -> bool:
     changed = False
     files = host_files(system, host_python(system), binary)
-    # Chrome runs the binary as every user, so it gets the same check as the host folders.
+    # Chrome runs the binary as every user. _admin_owned covers the binary, its symlink target and every
+    # folder above both, so a root-owned binary in a folder a user can write is refused too.
     if binary and not _admin_owned(binary, system):
         raise OSError(f"{binary} is not owned by root, or users can write to it")
     if system != "windows":
