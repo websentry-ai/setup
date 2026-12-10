@@ -12,7 +12,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from "node:path";
 
 import { defaultExecFile, probeToolPath, type ExecFileLike } from "./accountIdentity.ts";
-import { checkoutRemotes, ghRepoOf, setsDefault, remoteParts, type EnvReader, type GhRepo } from "./ghRepo.ts";
+import { checkoutRemotes, ghRepoOf, movesCheckout, remoteParts, type CheckoutPick, type EnvReader, type GhRepo } from "./ghRepo.ts";
 
 export type AddressKind = "private" | "public" | "loopback" | "link_local" | "cgnat" | "unresolved";
 
@@ -370,10 +370,9 @@ async function run(argv: string[], state: State, keepMs = 0): Promise<string | u
     if (remaining <= 0) return undefined;
     let [file, ...args] = argv;
     if (file === undefined) return undefined;
-    // `git -C <folder> remote -v` and one remote's gh-resolved only: the prefix alone would let any git subcommand through.
+    // `git -C <folder> remote -v` and the gh-resolved lookup only: the prefix alone would let any git subcommand through.
     if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v")
-      && !(args.length === 6 && args[2] === "config" && args[3] === "--get" && args[4] === `--default=${GH_UNSET}`
-        && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
+      && !(args.length === 5 && args[2] === "config" && args[3] === "--get-regexp" && args[4] === GH_RESOLVED)) {
       return undefined;
     }
     // `gh config get -h <host> user` only.
@@ -4456,8 +4455,9 @@ export async function resolveShellFacts(
   return { transfers, ghRepos };
 }
 
-/** What `git config --get` prints for a gh-resolved that is not set. */
-const GH_UNSET = "-";
+/** Every remote's gh-resolved in one lookup, with a key every checkout's config holds, so that output with no
+ *  gh-resolved means none is set and no output means the lookup failed. */
+const GH_RESOLVED = "^(remote\\..*\\.gh-resolved|core\\.repositoryformatversion)$";
 /** The file tools that write, and the git config files a write to moves the checkout's remotes. */
 const FILE_WRITERS: ReadonlySet<string> = new Set(["edit", "write"]);
 const GIT_CONFIG_NAMED = /(?<![\w.-])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)(?![\w.-])/i;
@@ -4503,7 +4503,7 @@ async function ghReposOf(
   };
   for (const call of calls) {
     const args = call.args.map(unmark);
-    if ((call.name === "git" && movesRemote(args)) || (call.name === "gh" && setsDefault(args))) {
+    if ((call.name === "git" && movesRemote(args)) || (call.name === "gh" && movesCheckout(args))) {
       withdraw();
       if (call.name === "git") continue;
     }
@@ -4513,7 +4513,7 @@ async function ghReposOf(
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [undefined, false] : [value || undefined, true];
     };
-    const repo = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read), () => signedIn("github.com", state));
+    const repo = await ghRepoOf(args, read, (pick) => checkoutRepo(call.cwd, state, read, pick), () => signedIn("github.com", state));
     if (repo !== undefined) found.push(repo);
   }
   // A shell edit of a git config file can move any remote, so a command naming one unsettles them, its own included.
@@ -4530,21 +4530,34 @@ async function signedIn(host: string, state: State): Promise<boolean> {
 }
 
 /** The checkout's repository as gh reads it from its remotes; undefined when it can't be read. */
-async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReader): Promise<GhRepo | undefined> {
+async function checkoutRepo(
+  cwd: string | undefined, state: State, env: EnvReader, pick: CheckoutPick,
+): Promise<GhRepo | undefined> {
   if (cwd === undefined) return undefined;
   const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
+  if (pick === "single" && remotes.length > 1) return undefined;
   let url = remotes[0]?.[1];
   let resolved: string | undefined;
-  for (const [name, remoteUrl] of remotes) {
+  if (pick === "resolved" && remotes.length > 0) {
+    const out = await lookupOnce(["git", "-C", cwd, "config", "--get-regexp", GH_RESOLVED], state);
+    // A lookup that failed printed nothing, which is not the same as none set.
+    if (out === undefined || out.trim() === "") return undefined;
+    const marks = new Map<string, string>();
+    for (const line of out.split(/\r?\n/)) {
+      const space = line.indexOf(" ");
+      const key = space < 0 ? line : line.slice(0, space);
+      const lowered = key.toLowerCase();
+      if (lowered.startsWith("remote.") && lowered.endsWith(".gh-resolved")) {
+        marks.set(key.slice("remote.".length, -".gh-resolved".length), space < 0 ? "" : line.slice(space + 1).trim());
+      }
+    }
     // `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
-    const found = ((await lookupOnce(["git", "-C", cwd, "config", "--get", `--default=${GH_UNSET}`,
-      `remote.${name}.gh-resolved`], state)) ?? "").trim();
-    // A lookup that failed printed nothing, which is not the same as unset.
-    // eslint-disable-next-line no-control-regex
-    if (found === "" || /[\s\x00-\x1f]/.test(found)) return undefined;
-    if (found !== GH_UNSET) {
-      [url, resolved] = [remoteUrl, found];
-      break;
+    const marked = remotes.find(([name]) => marks.has(name));
+    if (marked !== undefined) {
+      const found = marks.get(marked[0]) as string;
+      // eslint-disable-next-line no-control-regex
+      if (found === "" || /[\s\x00-\x1f]/.test(found)) return undefined;
+      [url, resolved] = [marked[1], found];
     }
   }
   const parts = url === undefined ? undefined : remoteParts(url);

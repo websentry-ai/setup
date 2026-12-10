@@ -5,6 +5,9 @@
 export type GhRepo = [host: string, owner: string, name: string];
 /** [what a variable holds for the call, whether it can be read at all]. */
 export type EnvReader = (name: string) => [string | undefined, boolean];
+/** How a command picks among the checkout's remotes: set-default then gh's name order, the name order alone, or
+ *  the only remote. */
+export type CheckoutPick = "resolved" | "named" | "single";
 
 // The gh commands that act on a repository, and so read the checkout's remote when none is named.
 const REPO_SCOPED: ReadonlySet<string> = new Set(["pr", "issue", "repo", "run", "workflow", "release", "label", "cache",
@@ -33,7 +36,7 @@ const API_FIELDS: Record<string, boolean> = { "-F": true, "--field": true, "-f":
 const PLACEHOLDERS = ["{owner}", "{repo}"];
 // The options that make a repository command act on an org, a user or an owner instead.
 const OFF_REPO: Record<string, readonly string[]> = {
-  secret: ["--org", "-o", "--user", "-u"], variable: ["--org", "-o"], ruleset: ["--org", "-o"], attestation: ["--owner", "-o"],
+  secret: ["--org", "-o", "--user", "-u"], variable: ["--org", "-o"], ruleset: ["--org", "-o"],
 };
 // Their other options that take a value, which is never that option even when spelled like one (`--body -oX`).
 const OFF_REPO_VALUES: ReadonlySet<string> = new Set([...TEXT_OPTIONS, "-e", "--env", "-r", "--repos", "-a", "--app",
@@ -233,10 +236,16 @@ function repoOperand(rest: readonly string[]): [string | undefined, boolean] {
   return [undefined, !unplaced];
 }
 
-/** Whether a gh call writes the checkout remote gh resolves to: `gh repo set-default`, unless it only prints it. */
-export function setsDefault(args: readonly string[]): boolean {
+/** Whether a gh call changes the remote gh resolves the checkout to: `gh repo set-default` writes it (`--view` only
+ *  prints it, `-h` is help), `create --source` and `fork --remote` or a fork of the checkout add a remote. */
+export function movesCheckout(args: readonly string[]): boolean {
   const [group, after] = subcommand(args);
-  return group === "repo" && subcommand(after)[0] === "set-default" && !args.includes("-v") && !args.includes("--view");
+  const [action, rest] = subcommand(after);
+  if (group !== "repo" || args.includes("--help")) return false;
+  if (action === "set-default") return !rest.some((arg) => ["-v", "--view", "-h"].includes(arg));
+  if (action === "create") return rest.some((arg) => arg === "-s" || arg === "--source" || arg.startsWith("-s") || arg.startsWith("--source="));
+  // A fork of the checkout itself, named by no operand, adds the fork as a remote too.
+  return action === "fork" && (repoOperand(rest)[0] === undefined || rest.some((arg) => arg === "--remote" || arg.startsWith("--remote=")));
 }
 
 /** Whether a gh call that names no repository acts on the checkout's: `gh repo list`, `create`, `clone` and the
@@ -248,7 +257,9 @@ function onCheckout(args: readonly string[]): boolean {
   if ((OFF_REPO[group] ?? []).some((option) => args.some((arg, at) =>
     (arg === option || arg.startsWith(option.startsWith("--") ? `${option}=` : option))
     && !(at > 0 && OFF_REPO_VALUES.has(args[at - 1] as string))))) return false;
-  return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
+  // `gh attestation` needs `--owner` or `--repo`, and never reads the checkout.
+  return REPO_SCOPED.has(group) && group !== "attestation"
+    && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 
 /** The checkout's [remote, fetch URL] pairs in gh's order, from `git remote -v` output. */
@@ -275,7 +286,7 @@ export function remoteParts(url: string): [host: string, ssh: boolean, repo: [st
 /** The repository a `gh api` call names, only through gh's placeholders or a GraphQL call's `owner` and `name`
  *  fields: an endpoint without placeholders is a path gh sends as it is, which may name a repository or none. */
 async function apiRepo(
-  args: readonly string[], after: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
+  args: readonly string[], after: readonly string[], env: EnvReader, checkout: (pick: CheckoutPick) => Promise<GhRepo | undefined>,
   defaultHost: () => Promise<string | undefined>,
 ): Promise<[string, boolean] | undefined> {
   const fields = new Map<string, [string, boolean]>();
@@ -310,7 +321,7 @@ async function apiRepo(
     // gh fills them from GH_REPO, else from the checkout's remote.
     const [named, known] = env("GH_REPO");
     if (!known) return undefined;
-    [base, fromCheckout] = named ? [await namedRepo(named, defaultHost), false] : [await checkout(), true];
+    [base, fromCheckout] = named ? [await namedRepo(named, defaultHost), false] : [await checkout("resolved"), true];
     // The request goes to the API host, so a repository on another host is not the one it reached.
     if (base === undefined || base[0].toLowerCase() !== host.toLowerCase()) return undefined;
   }
@@ -345,7 +356,7 @@ async function apiHost(args: readonly string[], defaultHost: () => Promise<strin
 /** [the repository a gh call acted on, whether the checkout's remote decided it], in gh's own order: the one it
  *  names, else the checkout's for a command that acts on it; undefined when it acts on none or can't be told. */
 export async function ghRepoOf(
-  args: readonly string[], env: EnvReader, checkout: () => Promise<GhRepo | undefined>,
+  args: readonly string[], env: EnvReader, checkout: (pick: CheckoutPick) => Promise<GhRepo | undefined>,
   signedIn: () => Promise<boolean>,
 ): Promise<[string, boolean] | undefined> {
   // gh's default host: GH_HOST, else the one host hosts.yml holds, else github.com. A github.com login means
@@ -371,14 +382,18 @@ export async function ghRepoOf(
     // Other `gh repo` actions' words are names or files (`gh repo deploy-key add keys/id.pub`), never the repository.
     : group === "repo" && !REPO_OPERAND.has(action) && action !== "create" ? option(args, ["-R", "--repo"], true)
       : callRepo(args, (name) => name === "GH_REPO" ? [undefined, true] : env(name));
-  if (readable && named === undefined && onCheckout(args)) [named, readable] = env("GH_REPO");
+  // gh reads GH_REPO only where it takes `-R`, which the operand actions don't.
+  if (readable && named === undefined && onCheckout(args) && !(group === "repo" && REPO_OPERAND.has(action))) {
+    [named, readable] = env("GH_REPO");
+  }
   if (!readable) return undefined;
   if (named !== undefined) {
     const repo = await namedRepo(named, defaultHost);
     const text = repo === undefined ? undefined : repoText(repo);
     return text === undefined ? undefined : [text, false];
   }
-  const repo = onCheckout(args) ? await checkout() : undefined;
+  // `gh variable` and `gh secret` take gh's name order without set-default, and `gh secret` refuses more than one remote.
+  const repo = onCheckout(args) ? await checkout(group === "secret" ? "single" : group === "variable" ? "named" : "resolved") : undefined;
   const text = repo === undefined ? undefined : repoText(repo);
   return text === undefined ? undefined : [text, true];
 }

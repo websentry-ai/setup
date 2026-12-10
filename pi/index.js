@@ -2049,8 +2049,7 @@ var PLACEHOLDERS2 = ["{owner}", "{repo}"];
 var OFF_REPO = {
   secret: ["--org", "-o", "--user", "-u"],
   variable: ["--org", "-o"],
-  ruleset: ["--org", "-o"],
-  attestation: ["--owner", "-o"]
+  ruleset: ["--org", "-o"]
 };
 var OFF_REPO_VALUES = /* @__PURE__ */ new Set([
   ...TEXT_OPTIONS,
@@ -2256,15 +2255,19 @@ function repoOperand(rest) {
   }
   return [void 0, !unplaced];
 }
-function setsDefault(args) {
+function movesCheckout(args) {
   const [group, after] = subcommand(args);
-  return group === "repo" && subcommand(after)[0] === "set-default" && !args.includes("-v") && !args.includes("--view");
+  const [action, rest] = subcommand(after);
+  if (group !== "repo" || args.includes("--help")) return false;
+  if (action === "set-default") return !rest.some((arg) => ["-v", "--view", "-h"].includes(arg));
+  if (action === "create") return rest.some((arg) => arg === "-s" || arg === "--source" || arg.startsWith("-s") || arg.startsWith("--source="));
+  return action === "fork" && (repoOperand(rest)[0] === void 0 || rest.some((arg) => arg === "--remote" || arg.startsWith("--remote=")));
 }
 function onCheckout(args) {
   const [group, after] = subcommand(args);
   const action = subcommand(after)[0];
   if ((OFF_REPO[group] ?? []).some((option2) => args.some((arg, at) => (arg === option2 || arg.startsWith(option2.startsWith("--") ? `${option2}=` : option2)) && !(at > 0 && OFF_REPO_VALUES.has(args[at - 1]))))) return false;
-  return REPO_SCOPED.has(group) && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
+  return REPO_SCOPED.has(group) && group !== "attestation" && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
 }
 function checkoutRemotes(remotes) {
   const urls = /* @__PURE__ */ new Map();
@@ -2314,7 +2317,7 @@ async function apiRepo(args, after, env, checkout, defaultHost) {
   if (templated || typedValues.some(hasMark)) {
     const [named, known] = env("GH_REPO");
     if (!known) return void 0;
-    [base, fromCheckout] = named ? [await namedRepo(named, defaultHost), false] : [await checkout(), true];
+    [base, fromCheckout] = named ? [await namedRepo(named, defaultHost), false] : [await checkout("resolved"), true];
     if (base === void 0 || base[0].toLowerCase() !== host.toLowerCase()) return void 0;
   }
   const fill = ([value, typed]) => typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
@@ -2350,14 +2353,16 @@ async function ghRepoOf(args, env, checkout, signedIn2) {
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
   if (!known || group === "repo" && REPO_OPERAND.has(action) && rest.some((arg) => arg === "-R" || arg === "--repo" || arg.startsWith("-R") || arg.startsWith("--repo="))) return void 0;
   let [named, readable] = operand !== void 0 ? [operand, true] : group === "repo" && !REPO_OPERAND.has(action) && action !== "create" ? option(args, ["-R", "--repo"], true) : callRepo(args, (name) => name === "GH_REPO" ? [void 0, true] : env(name));
-  if (readable && named === void 0 && onCheckout(args)) [named, readable] = env("GH_REPO");
+  if (readable && named === void 0 && onCheckout(args) && !(group === "repo" && REPO_OPERAND.has(action))) {
+    [named, readable] = env("GH_REPO");
+  }
   if (!readable) return void 0;
   if (named !== void 0) {
     const repo2 = await namedRepo(named, defaultHost);
     const text2 = repo2 === void 0 ? void 0 : repoText(repo2);
     return text2 === void 0 ? void 0 : [text2, false];
   }
-  const repo = onCheckout(args) ? await checkout() : void 0;
+  const repo = onCheckout(args) ? await checkout(group === "secret" ? "single" : group === "variable" ? "named" : "resolved") : void 0;
   const text = repo === void 0 ? void 0 : repoText(repo);
   return text === void 0 ? void 0 : [text, true];
 }
@@ -2670,7 +2675,7 @@ async function run(argv, state, keepMs = 0) {
     if (remaining <= 0) return void 0;
     let [file, ...args] = argv;
     if (file === void 0) return void 0;
-    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 6 && args[2] === "config" && args[3] === "--get" && args[4] === `--default=${GH_UNSET}` && /^remote\..+\.gh-resolved$/.test(args[5] ?? ""))) {
+    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 5 && args[2] === "config" && args[3] === "--get-regexp" && args[4] === GH_RESOLVED)) {
       return void 0;
     }
     if (file === "gh" && !(args.length === 5 && args[4] === "user" && /^[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?$/.test(args[3] ?? ""))) {
@@ -5955,7 +5960,7 @@ async function resolveShellFacts(calls, cwd, opts = {}) {
   }
   return { transfers, ghRepos };
 }
-var GH_UNSET = "-";
+var GH_RESOLVED = "^(remote\\..*\\.gh-resolved|core\\.repositoryformatversion)$";
 var FILE_WRITERS = /* @__PURE__ */ new Set(["edit", "write"]);
 var GIT_CONFIG_NAMED = /(?<![\w.-])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)(?![\w.-])/i;
 var GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)$/i;
@@ -5998,7 +6003,7 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
   };
   for (const call of calls) {
     const args = call.args.map(unmark);
-    if (call.name === "git" && movesRemote(args) || call.name === "gh" && setsDefault(args)) {
+    if (call.name === "git" && movesRemote(args) || call.name === "gh" && movesCheckout(args)) {
       withdraw();
       if (call.name === "git") continue;
     }
@@ -6008,7 +6013,7 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
       const value = envValue(call.env, state.env, name).trim();
       return /[\s$\x00-\x1f]/.test(value) ? [void 0, false] : [value || void 0, true];
     };
-    const repo = await ghRepoOf(args, read, () => checkoutRepo(call.cwd, state, read), () => signedIn("github.com", state));
+    const repo = await ghRepoOf(args, read, (pick) => checkoutRepo(call.cwd, state, read, pick), () => signedIn("github.com", state));
     if (repo !== void 0) found.push(repo);
   }
   if (GIT_CONFIG_NAMED.test(command2)) withdraw();
@@ -6020,25 +6025,29 @@ async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]
 async function signedIn(host, state) {
   return (await lookupOnce(["gh", "config", "get", "-h", host, "user"], state) ?? "").trim() !== "";
 }
-async function checkoutRepo(cwd, state, env) {
+async function checkoutRepo(cwd, state, env, pick) {
   if (cwd === void 0) return void 0;
   const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
+  if (pick === "single" && remotes.length > 1) return void 0;
   let url = remotes[0]?.[1];
   let resolved;
-  for (const [name, remoteUrl] of remotes) {
-    const found = (await lookupOnce([
-      "git",
-      "-C",
-      cwd,
-      "config",
-      "--get",
-      `--default=${GH_UNSET}`,
-      `remote.${name}.gh-resolved`
-    ], state) ?? "").trim();
-    if (found === "" || /[\s\x00-\x1f]/.test(found)) return void 0;
-    if (found !== GH_UNSET) {
-      [url, resolved] = [remoteUrl, found];
-      break;
+  if (pick === "resolved" && remotes.length > 0) {
+    const out = await lookupOnce(["git", "-C", cwd, "config", "--get-regexp", GH_RESOLVED], state);
+    if (out === void 0 || out.trim() === "") return void 0;
+    const marks = /* @__PURE__ */ new Map();
+    for (const line of out.split(/\r?\n/)) {
+      const space = line.indexOf(" ");
+      const key = space < 0 ? line : line.slice(0, space);
+      const lowered2 = key.toLowerCase();
+      if (lowered2.startsWith("remote.") && lowered2.endsWith(".gh-resolved")) {
+        marks.set(key.slice("remote.".length, -".gh-resolved".length), space < 0 ? "" : line.slice(space + 1).trim());
+      }
+    }
+    const marked = remotes.find(([name]) => marks.has(name));
+    if (marked !== void 0) {
+      const found = marks.get(marked[0]);
+      if (found === "" || /[\s\x00-\x1f]/.test(found)) return void 0;
+      [url, resolved] = [marked[1], found];
     }
   }
   const parts = url === void 0 ? void 0 : remoteParts(url);

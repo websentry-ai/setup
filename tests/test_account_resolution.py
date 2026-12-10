@@ -23,11 +23,11 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = '0c75d9cff2e41cc3d94ffdcd1477a8d50d3fa2ec8acc544a0440c1875d3bd67a'
+BLOCK_SHA256 = '4d52641cbb24e0e14225fa7f7b8189530c75dfdbd545307db7cecf53aa402d3e'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
-# A `git` stand-in: answers `config --get`, `remote get-url --push` and `symbolic-ref` from FAKE_GIT_ANSWERS,
+# A `git` stand-in: answers `config --get` and `--get-regexp`, `remote get-url --push` and `symbolic-ref` from FAKE_GIT_ANSWERS,
 # honours GIT_CONFIG_GLOBAL as git does, and logs every call.
 FAKE_GIT = '''#!{python}
 import json, os, re, sys
@@ -36,6 +36,15 @@ with open(os.environ['FAKE_RUN_LOG'], 'a') as log:
     log.write(json.dumps({{'argv': ['git'] + args, 'cwd': os.getcwd(),
                            'env': {{k: v for k, v in os.environ.items() if k.startswith('GIT_')}}}}) + '\\n')
 answers = json.loads(os.environ.get('FAKE_GIT_ANSWERS') or '{{}}')
+if args[:2] == ['config', '--get-regexp']:
+    # Every gh-resolved key, and the repositoryformatversion every checkout holds; a null answer fails the lookup.
+    marks = {{k: v for k, v in answers.items() if k.startswith('remote.') and k.endswith('.gh-resolved')}}
+    if any(v is None for v in marks.values()):
+        sys.exit(2)
+    print('core.repositoryformatversion 0')
+    for key, value in marks.items():
+        print('%s %s' % (key, value))
+    sys.exit(0)
 if args[:2] == ['config', '--get']:
     # git's `--default=<value>`: printed, with exit 0, when the key is not set.
     default = next((a.split('=', 1)[1] for a in args[2:] if a.startswith('--default=')), None)
@@ -1012,6 +1021,16 @@ class AccountResolutionTests(unittest.TestCase):
         with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
             for path, resolved in self.each('gh pr list'):
                 self.assertNotIn('gh_repo', resolved or {}, path)
+
+    def test_every_remotes_gh_resolved_is_read_in_one_lookup(self):
+        """One `git config --get-regexp` reads every remote's gh-resolved, however many remotes the checkout has."""
+        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
+        for name in ('origin', 'personal', 'mirror'):
+            answers['remote.%s.url' % name] = 'https://github.com/acme/%s.git' % name
+        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
+            resolved = self.resolve(HOOKS[0], 'gh pr list', {})
+        self.assertEqual(resolved.get('gh_repo'), 'acme/origin')
+        self.assertEqual(len([argv for argv in self.runs() if 'gh-resolved' in ' '.join(argv)]), 1, self.runs())
 
     def test_a_failed_gh_resolved_lookup_leaves_the_login_on_gh_name_order(self):
         """A gh-resolved that can't be read sends no repository, and the login keeps the first remote's host."""

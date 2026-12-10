@@ -9758,6 +9758,7 @@ def _runs_powershell(name, cwd=None):
 # Only these commands are ever run; everything else is refused. All are local, and none of them prints a credential.
 _ACCOUNT_ALLOWED_RUNS = (
     ('git', 'config', '--get'),
+    ('git', 'config', '--get-regexp', '^(remote\\..*\\.gh-resolved|core\\.repositoryformatversion)$'),
     ('git', 'remote', '-v'),
     ('git', 'remote', 'get-url', '--push'),
     ('git', 'symbolic-ref', '--short', 'HEAD'),
@@ -10310,8 +10311,10 @@ def _account_git(args: List[str], env: Dict, cwd: Optional[str], state: Dict) ->
     return [], pushed
 
 
-def _account_gh_repo(args: List[str], env: Dict) -> tuple:
-    """(the repository a gh call names, whether it is readable); gh reads `GH_REPO` exactly as it reads `--repo`."""
+def _account_gh_repo(args: List[str], env: Dict, strict: bool = False) -> tuple:
+    """(the repository a gh call names, whether it is readable); gh reads `GH_REPO` exactly as it reads `--repo`.
+    With `strict`, an operand that can't be read leaves the repository unreadable; the login still reads the
+    checkout's host."""
     repo, known = _account_option(args, ('-R', '--repo'), attached=True, skip=_ACCOUNT_GH_TEXT_OPTIONS)
     if repo or not known:
         return repo, known
@@ -10339,7 +10342,7 @@ def _account_gh_repo(args: List[str], env: Dict) -> tuple:
         if _TRANSFER_SUBSTITUTED in arg:
             # Under `gh pr`, `gh issue` or `gh repo` an operand the walk could not read may be a URL or a repository,
             # just not one known here; elsewhere it is a tag, a name or an ID.
-            if group in _ACCOUNT_GH_URL_OPERANDS:
+            if strict and group in _ACCOUNT_GH_URL_OPERANDS:
                 return None, False
             continue
         if '://' in arg:
@@ -10380,24 +10383,35 @@ _ACCOUNT_GH_URL_OPERANDS = frozenset({'pr', 'issue', 'repo'})
 _ACCOUNT_GH_REMOTE_ORDER = ('upstream', 'github', 'origin')
 
 
-# What `git config --get` prints for a gh-resolved that is not set, so a lookup that failed is not read as unset.
-_ACCOUNT_GH_UNSET = '-'
+# Every remote's gh-resolved in one lookup, with a key every checkout's config holds, so that output with no
+# gh-resolved means none is set and no output means the lookup failed.
+_ACCOUNT_GH_RESOLVED_LOOKUP = ['git', 'config', '--get-regexp',
+                               '^(remote\\..*\\.gh-resolved|core\\.repositoryformatversion)$']
 
 
-def _account_gh_remote(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
+def _account_gh_remote(cwd: Optional[str], env: Dict, state: Dict, resolved: bool = True) -> Optional[tuple]:
     """(the URL of the remote gh takes as the checkout's repository, the repository `gh repo set-default` named on it
-    or None); None when the checkout has none or can't be read."""
+    or None); None when the checkout has none or can't be read. Without `resolved`, gh's name order alone."""
     remotes = _account_gh_remotes(cwd, env, state)
+    if not remotes or not resolved:
+        return (remotes[0][1], None) if remotes else None
+    out = _account_first_line(_ACCOUNT_GH_RESOLVED_LOOKUP, cwd, env, state,
+                              ('gh-resolved', cwd, _account_env_key(env)), raw=True)
+    if not out:
+        return None
+    marks = {}
+    for line in out.splitlines():
+        key, _, value = line.partition(' ')
+        if key.lower().startswith('remote.') and key.lower().endswith('.gh-resolved'):
+            marks[key[len('remote.'):-len('.gh-resolved')]] = value.strip()
     for name, url in remotes:
         # `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
-        key = 'remote.%s.gh-resolved' % name
-        line = _account_first_line(['git', 'config', '--get', '--default=' + _ACCOUNT_GH_UNSET, key], cwd, env, state,
-                                   ('gh-resolved', key, cwd, _account_env_key(env)), raw=True)
-        value = (line or '').strip()
+        value = marks.get(name)
+        if value is None:
+            continue
         if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
             return None
-        if value != _ACCOUNT_GH_UNSET:
-            return url, None if value == 'base' else value
+        return url, None if value == 'base' else value
     return (remotes[0][1], None) if remotes else None
 
 
@@ -10439,13 +10453,14 @@ def _account_gh_on_checkout(args: List[str]) -> bool:
            and (not at or args[at - 1] not in _ACCOUNT_GH_OFF_REPO_VALUES)
            for option in _ACCOUNT_GH_OFF_REPO.get(group, ()) for at, arg in enumerate(args)):
         return False
-    return group in _ACCOUNT_GH_REPO_SCOPED and not (
+    # `gh attestation` needs `--owner` or `--repo`, and never reads the checkout.
+    return group in _ACCOUNT_GH_REPO_SCOPED and group != 'attestation' and not (
         group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
 
 
 # The options that make a repository command act on an org, a user or an owner instead.
 _ACCOUNT_GH_OFF_REPO = {'secret': ('--org', '-o', '--user', '-u'), 'variable': ('--org', '-o'),
-                        'ruleset': ('--org', '-o'), 'attestation': ('--owner', '-o')}
+                        'ruleset': ('--org', '-o')}
 # Their other options that take a value, which is never that option even when spelled like one (`--body -oX`).
 _ACCOUNT_GH_OFF_REPO_VALUES = _ACCOUNT_GH_TEXT_OPTIONS | {'-e', '--env', '-r', '--repos', '-a', '--app', '-v',
                                                           '--visibility'}
@@ -10529,17 +10544,19 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
         # Their words are names or files (`gh repo deploy-key add keys/id.pub`), never the repository.
         named, readable = _account_option(args, ('-R', '--repo'), attached=True, skip=_ACCOUNT_GH_TEXT_OPTIONS)
     else:
-        named, readable = _account_gh_repo(args, {**(env or {}), 'GH_REPO': ''})
+        named, readable = _account_gh_repo(args, {**(env or {}), 'GH_REPO': ''}, strict=True)
     if not readable:
         return None
-    if not named and _account_gh_on_checkout(args):
+    # gh reads GH_REPO only where it takes `-R`, which the operand actions don't.
+    if not named and _account_gh_on_checkout(args) and not (group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND):
         named, readable = _account_known('GH_REPO', env)
         if not readable:
             return None
     if named:
         repo, checkout = _account_gh_named_repo(named, env, cwd, state), False
     else:
-        repo, checkout = _account_gh_checkout_repo(cwd, env, state) if _account_gh_on_checkout(args) else None, True
+        on_checkout = _account_gh_on_checkout(args)
+        repo, checkout = _account_gh_checkout_repo(cwd, env, state, group) if on_checkout else None, True
     text = _account_gh_repo_text(*repo) if repo else None
     return (text, checkout) if text else None
 
@@ -10686,9 +10703,12 @@ def _account_gh_named_repo(named: str, env: Dict, cwd: Optional[str], state: Dic
     return (host, parts[0], parts[1]) if host and len(parts) == 2 else None
 
 
-def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
-    """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read."""
-    url, resolved = _account_gh_remote(cwd, env, state) or (None, None)
+def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict, group: str = '') -> Optional[tuple]:
+    """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read. `gh
+    variable` and `gh secret` take gh's name order without set-default, and `gh secret` refuses more than one remote."""
+    if group == 'secret' and len(_account_gh_remotes(cwd, env, state)) > 1:
+        return None
+    url, resolved = _account_gh_remote(cwd, env, state, group not in ('secret', 'variable')) or (None, None)
     host = _account_gh_mapped_host(url, cwd, state) if url else None
     fallback, known = _account_known('GH_HOST', env)
     # gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
@@ -11208,12 +11228,10 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
     None."""
     if program == 'gh' and '--help' not in args:
         group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
-        if group == 'auth' and _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0] in (
-                'switch', 'login', 'logout'):
+        action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
+        if group == 'auth' and action in ('switch', 'login', 'logout'):
             return 'github'
-        # Writes the checkout remote gh resolves to; `--view` only prints it.
-        if group == 'repo' and _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0] == 'set-default' and not (
-                {'-v', '--view'} & set(args)):
+        if group == 'repo' and _account_gh_moves_checkout(action, rest):
             return 'gh-default'
     if program == 'git':
         subcommand, after = _account_subcommand(args, _ACCOUNT_GIT_VALUE_OPTIONS)
@@ -11283,6 +11301,20 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
             _ACCOUNT_KUBE_WRITE_WORD.match(arg) for arg in args if not arg.startswith('-'))):
         return 'kubeconfig'
     return None
+
+
+def _account_gh_moves_checkout(action: str, rest: List[str]) -> bool:
+    """Whether a `gh repo` action changes the remote gh resolves the checkout to: `set-default` writes it (`--view`
+    only prints it, `-h` is help), `create --source` and `fork --remote` or a fork of the checkout add a remote."""
+    if action == 'set-default':
+        return not {'-v', '--view', '-h'} & set(rest)
+    if action == 'create':
+        return any(arg in ('-s', '--source') or arg.startswith(('-s', '--source=')) for arg in rest)
+    if action != 'fork':
+        return False
+    # A fork of the checkout itself, named by no operand, adds the fork as a remote too.
+    return _account_gh_repo_operand(rest)[0] is None or any(
+        arg == '--remote' or arg.startswith('--remote=') for arg in rest)
 
 
 _ACCOUNT_KUBE_WRITERS = frozenset({'kubectx', 'minikube', 'kind', 'k3d', 'eksctl'})

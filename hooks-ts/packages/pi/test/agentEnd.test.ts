@@ -1058,7 +1058,7 @@ test("withdrawal keeps a named repository, another user withdraws, and help acts
 test("GH_HOST is matched against the host an ssh alias stands for, and a help word as a value is no help request", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\tgit@github-work:acme/app.git (fetch)\n";
-    if (file === "git" && args[2] === "config") return "-\n";
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
     if (file === "ssh") return "hostname github.acme.com\n";
     if (file === "gh") return "dev\n";
     return undefined;
@@ -1072,7 +1072,7 @@ test("GH_HOST is matched against the host an ssh alias stands for, and a help wo
 test("two ssh aliases for one host are one host, and a checkout on GH_HOST needs no saved login", async () => {
   const run = (remotes: string): ExecFileLike => async (file, args) => {
     if (file === "git" && args[2] === "remote") return remotes;
-    if (file === "git" && args[2] === "config") return "-\n";
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
     if (file === "ssh") return "hostname github.acme.com\n";
     return undefined; // gh holds no login for any host
   };
@@ -1100,6 +1100,49 @@ test("a repo create switch before the name, and a refused repo flag", async () =
   }
 });
 
+test("gh repo steering and attestation", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh attestation verify build.tgz": undefined, "gh attestation verify build.tgz --repo acme/other": "acme/other",
+      "GH_REPO=acme/other gh repo view": "acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh action that adds a remote withdraws the checkout repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    for (const [action, withdraws] of [["gh repo create acme/x --source . --private", true], ["gh repo fork", true],
+      ["gh repo fork acme/app --remote", true], ["gh repo set-default -h", false]] as const) {
+      const entries = await ghTurn(cwd, [["gh pr view 1", "allow"], [action, "allow"], ["gh pr view 2 -R acme/app", "allow"]]);
+      assert.deepEqual([entries.get("gh pr view 1")?.gh_repo, entries.get("gh pr view 2 -R acme/app")?.gh_repo],
+        [withdraws ? undefined : "acme/app", "acme/app"], action);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("gh variable and secret skip the saved default", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    execFileSync("git", ["remote", "add", "backup", "https://github.com/acme-backup/app.git"], { cwd });
+    execFileSync("git", ["config", "remote.backup.gh-resolved", "base"], { cwd });
+    const expected: Record<string, string | undefined> = {
+      "gh variable list": "acme/app", "gh secret list": undefined, "gh pr list": "acme-backup/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";
@@ -1108,7 +1151,7 @@ test("a gh-resolved lookup that fails sends no repository", async () => {
   const { ghRepos } = await resolveShellFacts(
     [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command: "gh pr view 7" } }], "/w", { execFile: run });
   assert.equal(ghRepos.get("c1"), undefined);
-  const answered: ExecFileLike = async (file, args) => file === "git" && args[2] === "config" ? "-\n" : run(file, args, { timeoutMs: 1, maxBytes: 1 });
+  const answered: ExecFileLike = async (file, args) => file === "git" && args[2] === "config" ? "core.repositoryformatversion 0\n" : run(file, args, { timeoutMs: 1, maxBytes: 1 });
   const unset = await resolveShellFacts(
     [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command: "gh pr view 7" } }], "/w", { execFile: answered });
   assert.equal(unset.ghRepos.get("c1"), "acme/app");
