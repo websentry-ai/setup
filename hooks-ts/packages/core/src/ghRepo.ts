@@ -357,7 +357,9 @@ export async function ghRepoOf(
   if (!known) return undefined;
   // GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.
   let [named, readable] = operand !== undefined ? [operand, true]
-    : callRepo(args, (name) => name === "GH_REPO" ? [undefined, true] : env(name));
+    // Other `gh repo` actions' words are names or files (`gh repo deploy-key add keys/id.pub`), never the repository.
+    : group === "repo" && !REPO_OPERAND.has(action) && action !== "create" ? option(args, ["-R", "--repo"], true)
+      : callRepo(args, (name) => name === "GH_REPO" ? [undefined, true] : env(name));
   if (readable && named === undefined && onCheckout(args)) [named, readable] = env("GH_REPO");
   if (!readable) return undefined;
   if (named !== undefined) {

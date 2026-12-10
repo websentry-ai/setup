@@ -1107,6 +1107,23 @@ def test_b33_an_option_value_spelled_like_an_org_option_keeps_the_checkout(tool,
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b34_a_saved_default_off_gh_host_and_a_gh_repo_file_operand_send_no_wrong_repository(tool, accounts, gateway):
+    """gh drops remotes off GH_HOST before it reads set-default, so a default on another host is not the repository;
+    a file a `gh repo` action names is no repository either, and the call acts on the checkout's."""
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'ghe', 'https://ghe.acme.io/acme/app.git')
+    _git(accounts['project'], accounts['home'], 'config', 'remote.origin.gh-resolved', 'base')
+    expected = {
+        'GH_HOST=ghe.acme.io gh pr view 1': None,
+        'gh pr view 2': 'acme/app',
+        'gh repo deploy-key add keys/id.pub': 'acme/app',
+        'gh repo deploy-key add keys/id.pub -R acme/other': 'acme/other',
+    }
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

@@ -982,6 +982,24 @@ test("a bare repository with only an enterprise login sends none", async () => {
   }
 });
 
+test("a saved default off GH_HOST and a gh repo file operand send no wrong repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    execFileSync("git", ["remote", "add", "ghe", "https://ghe.acme.io/acme/app.git"], { cwd });
+    execFileSync("git", ["config", "remote.origin.gh-resolved", "base"], { cwd });
+    const expected: Record<string, string | undefined> = {
+      "GH_HOST=ghe.acme.io gh pr view 1": undefined,
+      "gh pr view 2": "acme/app",
+      "gh repo deploy-key add keys/id.pub": "acme/app",
+      "gh repo deploy-key add keys/id.pub -R acme/other": "acme/other",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";

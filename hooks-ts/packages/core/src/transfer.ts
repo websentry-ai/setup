@@ -4536,11 +4536,11 @@ async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReade
   const parts = url === undefined ? undefined : remoteParts(url);
   if (parts === undefined) return undefined;
   const [host, ssh, fromUrl] = parts;
-  // gh drops the remotes on hosts it isn't signed in to, or not on GH_HOST, before its name order; which those are
-  // can't be read here, so a name-order pick across hosts is left unknown.
+  // gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
+  // which hosts it is signed in to can't be read here, so a name-order pick across hosts is left unknown.
   const [ghHost, known] = env("GH_HOST");
   const hosts = new Set(remotes.map(([, remote]) => remoteParts(remote)?.[0]));
-  if (!chosen && (!known || hosts.size > 1 || (ghHost !== undefined && host.toLowerCase() !== ghHost.toLowerCase()))) {
+  if (!known || (ghHost !== undefined && host.toLowerCase() !== ghHost.toLowerCase()) || (!chosen && hosts.size > 1)) {
     return undefined;
   }
   // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.

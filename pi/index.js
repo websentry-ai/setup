@@ -2338,7 +2338,7 @@ async function ghRepoOf(args, env, checkout, signedIn) {
   const [action, rest] = subcommand(after);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
   if (!known) return void 0;
-  let [named, readable] = operand !== void 0 ? [operand, true] : callRepo(args, (name) => name === "GH_REPO" ? [void 0, true] : env(name));
+  let [named, readable] = operand !== void 0 ? [operand, true] : group === "repo" && !REPO_OPERAND.has(action) && action !== "create" ? option(args, ["-R", "--repo"], true) : callRepo(args, (name) => name === "GH_REPO" ? [void 0, true] : env(name));
   if (readable && named === void 0 && onCheckout(args)) [named, readable] = env("GH_REPO");
   if (!readable) return void 0;
   if (named !== void 0) {
@@ -6029,7 +6029,7 @@ async function checkoutRepo(cwd, state, env) {
   const [host, ssh, fromUrl] = parts;
   const [ghHost, known] = env("GH_HOST");
   const hosts = new Set(remotes.map(([, remote2]) => remoteParts(remote2)?.[0]));
-  if (!chosen && (!known || hosts.size > 1 || ghHost !== void 0 && host.toLowerCase() !== ghHost.toLowerCase())) {
+  if (!known || ghHost !== void 0 && host.toLowerCase() !== ghHost.toLowerCase() || !chosen && hosts.size > 1) {
     return void 0;
   }
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;

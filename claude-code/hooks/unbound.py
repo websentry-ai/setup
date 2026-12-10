@@ -10415,7 +10415,13 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
     if not readable:
         return None
     # GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.
-    named, readable = (operand, True) if operand else _account_gh_repo(args, {**(env or {}), 'GH_REPO': ''})
+    if operand:
+        named, readable = operand, True
+    elif group == 'repo' and action not in _ACCOUNT_GH_REPO_OPERAND and action != 'create':
+        # Their words are names or files (`gh repo deploy-key add keys/id.pub`), never the repository.
+        named, readable = _account_option(args, ('-R', '--repo'), attached=True, skip=_ACCOUNT_GH_TEXT_OPTIONS)
+    else:
+        named, readable = _account_gh_repo(args, {**(env or {}), 'GH_REPO': ''})
     if not readable:
         return None
     if not named and _account_gh_on_checkout(args):
@@ -10572,10 +10578,10 @@ def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Opt
     url, resolved, chosen = _account_gh_remote(cwd, env, state) or (None, None, False)
     host = _account_host_of(url) if url else None
     fallback, known = _account_known('GH_HOST', env)
-    # gh drops the remotes on hosts it isn't signed in to, or not on GH_HOST, before its name order; which those
-    # are can't be read here, so a name-order pick across hosts is left unknown.
+    # gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
+    # which hosts it is signed in to can't be read here, so a name-order pick across hosts is left unknown.
     hosts = {_account_host_of(remote) for _name, remote in _account_gh_remotes(cwd, env, state)}
-    if not chosen and (not known or len(hosts) > 1 or (fallback and (host or '').lower() != fallback.lower())):
+    if not known or (fallback and (host or '').lower() != fallback.lower()) or (not chosen and len(hosts) > 1):
         return None
     if host and ('://' not in url or url.startswith('ssh://')):
         # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
