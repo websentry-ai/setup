@@ -279,6 +279,20 @@ class TestRefreshBackoff(_RefreshCase):
         self.ever_connected(["claude.ai Linear", "claude.ai Notion"])
         self.assertEqual(len(self.session_start_spawns()), 1)
 
+    def test_signing_in_while_the_refresh_runs_ends_its_skip(self):
+        self.ever_connected(["claude.ai Linear"])
+        read_reason = unbound._claude_ai_connectors_off_reason
+
+        def sign_in_then_read(debug_log):
+            self.config_path.write_text(json.dumps({"claudeAiMcpEverConnected": ["claude.ai Linear"],
+                                                    "oauthAccount": {"accountUuid": "a-2"}}))
+            return read_reason(debug_log)
+
+        with patch.object(unbound, "_claude_ai_connectors_off_reason", sign_in_then_read):
+            self.run_refresh("disabled")
+        self.assertIn("connectors are off", self.errors())
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
     def test_signing_in_again_to_the_same_account_ends_the_skip(self):
         self.ever_connected(["claude.ai Linear"])
         credentials = self.root / ".claude" / ".credentials.json"
