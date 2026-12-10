@@ -111,8 +111,6 @@ class _RefreshCase(unittest.TestCase):
             unbound.main()
             return time.monotonic() - start
 
-
-class TestRefreshDispatchGate(_RefreshCase):
     def session_start_spawns(self):
         calls = []
         with patch.object(unbound, "_device_serial", lambda: None), \
@@ -127,6 +125,8 @@ class TestRefreshDispatchGate(_RefreshCase):
         return [c for c in calls if "--refresh-claude-ai-connectors" in c
                 or "refresh-claude-ai-connectors" in c]
 
+
+class TestRefreshDispatchGate(_RefreshCase):
     def test_no_ever_connected_key_spawns_no_refresh(self):
         self.config_path.write_text(json.dumps({"numStartups": 3}))
         self.assertEqual(self.session_start_spawns(), [])
@@ -371,6 +371,48 @@ class TestRefreshBackoff(_RefreshCase):
         self.run_refresh("linear")
         self.run_refresh("none")
         self.assertEqual(len(self.session_start_spawns()), 1)
+
+
+class TestRefreshOnConnectorCall(_RefreshCase):
+    """A connector call the session's map lacks shows connectors work: it ends the skip and looks once more."""
+
+    def tool_call_spawns(self):
+        calls = []
+        event = {"hook_event_name": "PreToolUse", "tool_name": "mcp__claude_ai_Linear__list_issues",
+                 "tool_input": {"q": "x"}, "cwd": str(self.root), "session_id": SESSION}
+        with patch.object(unbound, "load_policy_cache", lambda: {"tools_to_check": [], "ts": 0}), \
+                patch.object(unbound, "is_cache_stale", lambda c: False), \
+                patch.object(unbound, "get_recent_user_prompts_for_session", lambda *a, **k: []), \
+                patch.object(unbound, "_get_session_model", lambda *a, **k: "auto"), \
+                patch.object(unbound, "_is_approval_retry", lambda *a, **k: False), \
+                patch.object(unbound, "build_account_identity", lambda *a, **k: {}), \
+                patch.object(unbound, "_dispatch_mcp_server_scan", lambda *a, **k: None), \
+                patch.object(unbound, "_dispatch_mcp_diagnostic", lambda *a, **k: None), \
+                patch.object(unbound, "send_to_hook_api", lambda body, key: {"decision": "allow"}), \
+                patch.object(unbound.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd)):
+            unbound.process_pre_tool_use(event, "API_KEY")
+        return [c for c in calls if "--refresh-claude-ai-connectors" in c
+                or "refresh-claude-ai-connectors" in c]
+
+    def test_a_connector_call_during_a_skip_ends_it_and_refreshes_the_session_once(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(3):
+            self.run_refresh("none")
+        self.assertEqual(self.session_start_spawns(), [])
+        self.assertEqual(len(self.tool_call_spawns()), 1)
+        self.run_refresh("none")
+        self.assertEqual(self.tool_call_spawns(), [])
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_a_connector_call_while_the_refresh_runs_does_not_start_another(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.assertEqual(len(self.session_start_spawns()), 1)
+        self.assertEqual(self.tool_call_spawns(), [])
+
+    def test_a_connector_call_with_its_url_mapped_does_not_refresh(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("linear")
+        self.assertEqual(self.tool_call_spawns(), [])
 
 
 if __name__ == "__main__":

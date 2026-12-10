@@ -1698,8 +1698,10 @@ def _resolve_claude_ai_connector(server_name: str, config_path: Path = CLAUDE_MC
             config = json.loads(f.read())
         # Only this session's own refresh: an older session's map can hold a replaced connector's URL.
         cache_path = _claude_ai_connectors_cache_path(session_id)
+        refreshed = False
         try:
             connector_urls = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path else {}
+            refreshed = cache_path is not None
         except (OSError, ValueError):
             connector_urls = {}
         if not isinstance(connector_urls, dict):
@@ -1716,6 +1718,9 @@ def _resolve_claude_ai_connector(server_name: str, config_path: Path = CLAUDE_MC
             connector_cfg = {"additional_data": {"scope": "claudeai"}}
             if connector_urls.get(distinct[0]):
                 connector_cfg["url"] = connector_urls[distinct[0]]
+            elif refreshed:
+                # In use yet missing from the finished or skipped map: connectors work, so look once more.
+                _retry_claude_ai_connectors_refresh(session_id)
             return (distinct[0], connector_cfg)
         if not distinct:
             log_error(f"mcp connector resolve miss: {server_name}", 'mcp_connector')
@@ -1743,6 +1748,22 @@ def _store_claude_ai_connectors(session_id: str, cache_path: Path, connector_url
     for old in CLAUDE_AI_CONNECTORS_CACHE_DIR.glob('*.json'):
         if time.time() - old.stat().st_mtime > CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS:
             old.unlink(missing_ok=True)
+
+
+def _retry_claude_ai_connectors_refresh(session_id: str) -> None:
+    """Ends any skip and refreshes this session's map again, once per session."""
+    try:
+        CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # The marker keeps a session to one retry; it is pruned with the week-old maps.
+        with open(CLAUDE_AI_CONNECTORS_CACHE_DIR / f'{session_id}.retried.json', 'x', encoding='utf-8') as marker:
+            marker.write('{}')
+    except FileExistsError:
+        return
+    except OSError as exc:
+        log_error(f"claude.ai connector refresh retry failed: {exc}", 'mcp_connector')
+        return
+    _write_claude_ai_connectors_backoff(None)
+    _dispatch_claude_ai_connectors_refresh(session_id)
 
 
 def _claude_ai_connectors_backoff_path() -> Path:
