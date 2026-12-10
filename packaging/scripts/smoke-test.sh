@@ -112,6 +112,17 @@ if grep -qv '^https://127\.0\.0\.1:9/' "$smoke_tmp/curl.log"; then
   exit 1
 fi
 
+# Chrome native host: the reply comes from the bundled extension installer's host source, so a bundle
+# without that file fails here. The request is {"type":"get_key"} behind its 4-byte length (18).
+echo "--- unbound-hook chrome-extension://... (native messaging host)"
+out="$(printf '\x12\x00\x00\x00{"type":"get_key"}' | HOME="$smoke_tmp/home" \
+  "$hook" chrome-extension://dhmncefokekbnfblnlcdappkednipdlc/ | tr -d '\000')"
+case "$out" in
+  *'"api_key": "smoke-key"'*) ;;
+  *) echo "FAIL: the native host returned '$out', not the device token from config.json." >&2
+     exit 1 ;;
+esac
+
 # Self re-launch: SessionStart starts a detached `<this binary> sync-skills`
 # through sys.executable. A bundle whose sys.executable is not runnable
 # (Nuitka points it at <dist>/python) fails open, so only the child's own

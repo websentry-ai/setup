@@ -53,6 +53,8 @@ This removes the policy entry and the native host. Chrome then uninstalls the ex
 
 All files are in admin-owned folders, so users can't change them. On macOS and Linux the script stops if a host folder is not owned by root or users can write to it. On Windows it resets the host folder so only administrators and SYSTEM can write to it. Chrome runs the host directly: the `.py` file through its first line on macOS and Linux, and the one-line `.bat` file on Windows.
 
+On Macs set up with the signed runtime (`unbound-hook setup --include-browser-extension`), the host manifest names the `unbound-hook` binary and no `unbound_host.py` is written.
+
 The host runs on the Python that ran the setup when root owns that Python. Otherwise, for example with Homebrew, it runs on `/usr/bin/python3`. On Windows, the host runs on the setup Python only when it is under Program Files. Otherwise, or when a user can't reach it, each user's own `py -3` runs the host.
 
 The script adds its entry to an existing policy list and leaves other entries alone. It also adds `ExtensionInstallForcelist` to `PolicyListMultipleSourceMergeList`. Without that, Chrome uses only this device's list and ignores extensions forced from Chrome Enterprise Core. Clear removes that merge entry only if this script added it.

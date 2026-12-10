@@ -85,6 +85,27 @@ def _removals_stay_in_the_sandbox(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(_loader, "_load", load)
 
 
+@pytest.fixture(autouse=True)
+def browser_extension(tmp_path_factory, monkeypatch):
+    """The Chrome extension installer writes machine-wide files and restarts Chrome, so every test gets it
+    pointed at a sandbox. Returns the module and that sandbox."""
+    import types
+    from unbound_hook._loader import load_browser_extension_module
+    m = load_browser_extension_module()
+    root = tmp_path_factory.mktemp("chrome")
+    restarts = []
+    monkeypatch.setattr(m, "_system", lambda: "darwin")
+    monkeypatch.setattr(m, "MAC_POLICY", root / "com.google.Chrome.plist")
+    monkeypatch.setattr(m, "host_dir", lambda system: root / "host")
+    monkeypatch.setattr(m, "manifest_path", lambda system: root / "nmh" / "com.unbound.host.json")
+    monkeypatch.setattr(m, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(m, "_admin_owned", lambda path, system: True)
+    monkeypatch.setattr(m, "restart_chrome", lambda: restarts.append(1) or True)
+    monkeypatch.setattr(m, "subprocess", types.SimpleNamespace(run=lambda *a, **k: None))  # killall cfprefsd
+    return types.SimpleNamespace(module=m, root=root, restarts=restarts,
+                                 manifest=root / "nmh" / "com.unbound.host.json")
+
+
 @pytest.fixture
 def sandbox_home(tmp_path):
     home = tmp_path / "home"

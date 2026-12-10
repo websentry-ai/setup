@@ -19,7 +19,7 @@ import os
 import sys
 import uuid
 
-from ._loader import load_mdm_setup_module
+from ._loader import load_browser_extension_module, load_mdm_setup_module
 from . import migration
 
 CLEAR_TOOLS = ("claude-code", "cursor", "codex", "copilot", "augment", "antigravity")
@@ -77,6 +77,14 @@ def run(argv) -> int:
         except Exception as e:
             print(f"[{tool}] clear failed: {e}", file=sys.stderr)
             failures.append(tool)
+
+    # Every clear, whether or not setup installed it: none may leave a force-installed extension behind.
+    try:
+        if not load_browser_extension_module().clear_setup():
+            failures.append("browser-extension")
+    except Exception as e:
+        print(f"[browser-extension] clear failed: {e}", file=sys.stderr)
+        failures.append("browser-extension")
 
     print(f"\n{'=' * 60}\n[migration] python-era sweep (LaunchAgents, hook files, remote-fetch artifacts)\n{'=' * 60}")
     status, reason = migration.run_sweep()

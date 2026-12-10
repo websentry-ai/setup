@@ -6,6 +6,7 @@ import plistlib
 import struct
 import subprocess
 import sys
+import types
 from unittest.mock import patch
 
 import pytest
@@ -239,6 +240,46 @@ class TestPolicyFiles:
         with pytest.raises(Exception):
             SETUP.set_policy("darwin", True)
         assert path.read_bytes() == b"not a plist"
+
+
+class TestBinaryHost:
+    def test_with_a_binary_only_the_manifest_is_written_and_it_names_the_binary(self):
+        files = SETUP.host_files("darwin", "/usr/bin/python3", binary="/opt/unbound/current/unbound-hook/unbound-hook")
+        assert [path for path, _data, _mode in files] == [SETUP.manifest_path("darwin")]
+        assert json.loads(files[0][1])["path"] == "/opt/unbound/current/unbound-hook/unbound-hook"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
+    def test_refuses_a_binary_users_can_write(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(SETUP, "host_dir", lambda system: tmp_path / "host")
+        monkeypatch.setattr(SETUP, "manifest_path", lambda system: tmp_path / "nmh" / "com.unbound.host.json")
+        binary = tmp_path / "unbound-hook"
+        binary.write_text("")
+        with pytest.raises(OSError, match="not owned by root"):
+            SETUP.install_host("linux", binary=str(binary))
+        assert not (tmp_path / "nmh").exists()
+
+
+    @pytest.mark.parametrize("weak", [
+        "/opt/unbound/1.0/unbound-hook",   # the folder that holds the real binary
+        "/opt/unbound/1.0",
+        "/opt/unbound/current",            # the symlink the manifest path goes through
+        "/opt/unbound",
+    ])
+    def test_a_root_owned_binary_under_a_folder_users_can_write_is_refused(self, tmp_path, monkeypatch, weak):
+        link = "/opt/unbound/current/unbound-hook/unbound-hook"
+        real = "/opt/unbound/1.0/unbound-hook/unbound-hook"
+        owned = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o755)
+        loose = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o777)
+        fake_os = types.SimpleNamespace(
+            stat=lambda p: loose if str(p) == weak else owned,
+            path=types.SimpleNamespace(realpath=lambda p: real if str(p) == link else str(p)))
+        monkeypatch.setattr(SETUP, "manifest_path", lambda system: tmp_path / "nmh" / "com.unbound.host.json")
+        monkeypatch.setattr(SETUP, "os", fake_os)
+        with pytest.raises(OSError, match="not owned by root"):
+            SETUP.install_host("darwin", binary=link)
+        assert not (tmp_path / "nmh").exists()
+        fake_os.stat = lambda p: owned
+        assert SETUP._admin_owned(link, "darwin")
 
 
 class TestHostInstall:

@@ -34,6 +34,9 @@ TOOL_MDM_SETUP_SOURCES = {
     "antigravity": "antigravity/hooks/mdm/setup.py",
 }
 
+# The Chrome extension installer: sets the policy, and holds the native host's source.
+BROWSER_EXTENSION_SOURCE = "unbound-browser-extension/setup.py"
+
 TOOLS = tuple(TOOL_HOOK_SOURCES)
 
 # Events each tool registers in its (managed) hook settings. The hook modules
@@ -72,6 +75,10 @@ def hook_source_path(tool: str) -> Path:
 
 def mdm_setup_source_path(tool: str) -> Path:
     return resource_root() / TOOL_MDM_SETUP_SOURCES[tool]
+
+
+def browser_extension_source_path() -> Path:
+    return resource_root() / BROWSER_EXTENSION_SOURCE
 
 
 def hook_command_for_event(tool: str, event: str) -> str:

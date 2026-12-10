@@ -200,11 +200,13 @@ def host_python(system: str) -> str:
     return python if ok else "/usr/bin/python3"
 
 
-def host_files(system: str, python: str) -> List[Tuple[Path, bytes, int]]:
-    """(path, content, mode) for every file the host needs."""
+def host_files(system: str, python: str, binary: str = "") -> List[Tuple[Path, bytes, int]]:
+    """(path, content, mode) for every file the host needs. With `binary`, Chrome runs that and no script is written."""
     folder = host_dir(system)
     script = folder / "unbound_host.py"
-    if system == "windows":
+    if binary:
+        files, target = [], Path(binary)
+    elif system == "windows":
         launcher = folder / "unbound_host.bat"
         # The @ keeps cmd from echoing into Chrome's stream. Without a trusted Python, each user's own py runs it.
         py = f'py -3 "{script}" %*'
@@ -287,9 +289,13 @@ def _lock_windows_host_dir(directory: Path) -> None:
         subprocess.run(["icacls", str(directory), *args, "/L"], capture_output=True, timeout=30, check=True)
 
 
-def install_host(system: str) -> bool:
+def install_host(system: str, binary: str = "") -> bool:
     changed = False
-    files = host_files(system, host_python(system))
+    files = host_files(system, host_python(system), binary)
+    # Chrome runs the binary as every user. _admin_owned covers the binary, its symlink target and every
+    # folder above both, so a root-owned binary in a folder a user can write is refused too.
+    if binary and not _admin_owned(binary, system):
+        raise OSError(f"{binary} is not owned by root, or users can write to it")
     if system != "windows":
         # Chrome runs the host as every user, so a folder a user can write would let them swap it.
         for folder in {p.parent for p, _, _ in files}:
