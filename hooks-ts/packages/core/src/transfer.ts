@@ -4573,9 +4573,8 @@ async function checkoutRepo(
   if (!known || hosts.size > 1 || mapped === undefined) return undefined;
   if (ghHost !== undefined && mapped.toLowerCase() !== ghHost.toLowerCase()) return undefined;
   // gh always knows GH_HOST, whose login may come from an enterprise token in the environment; elsewhere it refuses
-  // a checkout on a host it can't sign in to: not github.com, a ghe.com tenant or one it holds a login for.
-  const lowered = mapped.toLowerCase();
-  if (ghHost === undefined && lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !(await signedIn(mapped, state))) {
+  // a checkout on a host it can't sign in to: not github.com or one it holds a login for, a ghe.com tenant included.
+  if (ghHost === undefined && mapped.toLowerCase() !== "github.com" && !(await signedIn(mapped, state))) {
     return undefined;
   }
   const repo = resolved !== undefined && resolved !== "base" ? resolved.split("/") : fromUrl;

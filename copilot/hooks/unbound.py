@@ -10427,8 +10427,9 @@ def _account_gh_remotes(cwd: Optional[str], env: Dict, state: Dict) -> List[tupl
         name, _, rest = line.partition('\t')
         if rest.endswith(' (fetch)'):
             urls.setdefault(name, rest[:-len(' (fetch)')])
-    named = [name for name in _ACCOUNT_GH_REMOTE_ORDER if name in urls]
-    ordered = named + sorted(name for name in urls if name not in _ACCOUNT_GH_REMOTE_ORDER)
+    # gh ranks a remote by its lowercased name, so `Upstream` comes first as `upstream` does.
+    rank = {name: at for at, name in enumerate(_ACCOUNT_GH_REMOTE_ORDER)}
+    ordered = sorted(urls, key=lambda name: (rank.get(name.lower(), len(rank)), name))
     return [(name, urls[name]) for name in ordered]
 
 
@@ -10748,10 +10749,9 @@ def _account_gh_mapped_host(url: str, cwd: Optional[str], state: Dict) -> Option
 
 
 def _account_gh_signs_in(host: str, cwd: Optional[str], env: Dict, state: Dict) -> bool:
-    """Whether gh can sign in to a checkout's host, or refuses the call: github.com, a ghe.com tenant, or a host it
-    holds a login for."""
-    lowered = host.lower()
-    return lowered == 'github.com' or lowered.endswith('.ghe.com') or bool(_account_first_line(
+    """Whether gh can sign in to a checkout's host, or refuses the call: github.com, or a host it holds a login for,
+    a ghe.com tenant included."""
+    return host.lower() == 'github.com' or bool(_account_first_line(
         ['gh', 'config', 'get', '-h', host, 'user'], cwd, env, state, ('gh-user', host, cwd, _account_env_key(env))))
 
 

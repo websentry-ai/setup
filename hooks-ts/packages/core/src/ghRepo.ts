@@ -276,8 +276,12 @@ export function checkoutRemotes(remotes: string | undefined): [string, string][]
     const name = line.slice(0, tab);
     if (!urls.has(name)) urls.set(name, line.slice(tab + 1, -" (fetch)".length));
   }
-  const named = REMOTE_ORDER.filter((name) => urls.has(name));
-  const ordered = [...named, ...[...urls.keys()].filter((name) => !REMOTE_ORDER.includes(name)).sort()];
+  // gh ranks a remote by its lowercased name, so `Upstream` comes first as `upstream` does.
+  const rank = (name: string): number => {
+    const at = REMOTE_ORDER.indexOf(name.toLowerCase());
+    return at < 0 ? REMOTE_ORDER.length : at;
+  };
+  const ordered = [...urls.keys()].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
   return ordered.map((name) => [name, urls.get(name) as string]);
 }
 

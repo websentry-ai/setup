@@ -1152,9 +1152,11 @@ def test_b36_a_graphql_call_that_picks_an_operation_or_skips_the_lookup_sends_no
 
 
 @pytest.mark.parametrize('tool', TOOLS)
-@pytest.mark.parametrize('remote', ['git@gitlab.com:team/app.git', 'git@github.com-work:acme/app.git'])
+@pytest.mark.parametrize('remote', ['git@gitlab.com:team/app.git', 'git@github.com-work:acme/app.git',
+                                    'https://acme.ghe.com/acme/app.git'])
 def test_b37_a_checkout_on_a_host_gh_cannot_sign_in_to_sends_no_repository(tool, remote, accounts, gateway):
-    """gh refuses a checkout whose remote is on a host it holds no login for, an unmapped ssh alias included."""
+    """gh refuses a checkout whose remote is on a host it holds no login for, an unmapped ssh alias and a ghe.com
+    tenant included."""
     for name in ('origin', 'backup'):
         _git(accounts['project'], accounts['home'], 'remote', 'remove', name)
     _git(accounts['project'], accounts['home'], 'remote', 'add', 'origin', remote)
@@ -1244,6 +1246,14 @@ def test_b44_an_unreadable_or_malformed_repository_url_sends_no_repository(tool,
     body, _ = run_turn(tool, accounts, gateway, list(expected))
     entries = calls_by_command(body, list(expected))
     assert {command: (entry.get('gh_repo'), entry.get('accounts')) for command, entry in entries.items()} == expected
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b45_gh_ranks_remote_names_without_case(tool, accounts, gateway):
+    """gh lowercases a remote's name before ranking it, so `Upstream` comes before `origin`."""
+    _git(accounts['project'], accounts['home'], 'remote', 'add', 'Upstream', 'https://github.com/acme-up/app.git')
+    body, _ = run_turn(tool, accounts, gateway, ['gh pr view 1'])
+    assert calls_by_command(body, ['gh pr view 1'])['gh pr view 1'].get('gh_repo') == 'acme-up/app'
 
 
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):

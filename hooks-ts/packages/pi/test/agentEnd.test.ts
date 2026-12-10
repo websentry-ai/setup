@@ -1141,6 +1141,21 @@ test("GH_HOST and GH_REPO exported in the hook's environment steer gh as they st
   assert.deepEqual([host.ghRepos.get("c0"), repo.ghRepos.get("c0")], ["github.acme.com/acme/app", "acme/other"]);
 });
 
+test("gh ranks remote names without case, and a ghe.com tenant needs a login like any enterprise host", async () => {
+  const run = (remotes: string): ExecFileLike => async (file, args) => {
+    if (file === "git" && args[2] === "remote") return remotes;
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
+    if (file === "gh") return args[4] === "github.com" ? "dev\n" : "";
+    return undefined;
+  };
+  const calls = [{ tool_name: "bash", tool_use_id: "c0", decision: "allow", tool_input: { command: "gh pr view 1" } }];
+  const cased = await resolveShellFacts(calls, "/w", { execFile: run(
+    "Upstream\thttps://github.com/acme/app.git (fetch)\norigin\thttps://github.com/me/app.git (fetch)\n"), env: { PATH: "/usr/bin" } });
+  const tenant = await resolveShellFacts(calls, "/w", { execFile: run("origin\thttps://acme.ghe.com/acme/app.git (fetch)\n"),
+    env: { PATH: "/usr/bin" } });
+  assert.deepEqual([cased.ghRepos.get("c0"), tenant.ghRepos.get("c0")], ["acme/app", undefined]);
+});
+
 test("a gh action that adds a remote withdraws the checkout repository", async () => {
   const cwd = checkout("https://github.com/acme/app.git");
   try {

@@ -2278,8 +2278,11 @@ function checkoutRemotes(remotes) {
     const name = line.slice(0, tab);
     if (!urls.has(name)) urls.set(name, line.slice(tab + 1, -" (fetch)".length));
   }
-  const named = REMOTE_ORDER.filter((name) => urls.has(name));
-  const ordered = [...named, ...[...urls.keys()].filter((name) => !REMOTE_ORDER.includes(name)).sort()];
+  const rank = (name) => {
+    const at = REMOTE_ORDER.indexOf(name.toLowerCase());
+    return at < 0 ? REMOTE_ORDER.length : at;
+  };
+  const ordered = [...urls.keys()].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
   return ordered.map((name) => [name, urls.get(name)]);
 }
 function remoteParts(url) {
@@ -6039,8 +6042,8 @@ async function checkoutRepo(cwd, state, env, pick) {
     for (const line of out.split(/\r?\n/)) {
       const space = line.indexOf(" ");
       const key = space < 0 ? line : line.slice(0, space);
-      const lowered2 = key.toLowerCase();
-      if (lowered2.startsWith("remote.") && lowered2.endsWith(".gh-resolved")) {
+      const lowered = key.toLowerCase();
+      if (lowered.startsWith("remote.") && lowered.endsWith(".gh-resolved")) {
         marks.set(key.slice("remote.".length, -".gh-resolved".length), space < 0 ? "" : line.slice(space + 1).trim());
       }
     }
@@ -6060,8 +6063,7 @@ async function checkoutRepo(cwd, state, env, pick) {
   for (const [, remote2] of remotes) hosts.add((await mappedHost(remote2, cwd, state) ?? "").toLowerCase());
   if (!known || hosts.size > 1 || mapped === void 0) return void 0;
   if (ghHost !== void 0 && mapped.toLowerCase() !== ghHost.toLowerCase()) return void 0;
-  const lowered = mapped.toLowerCase();
-  if (ghHost === void 0 && lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !await signedIn(mapped, state)) {
+  if (ghHost === void 0 && mapped.toLowerCase() !== "github.com" && !await signedIn(mapped, state)) {
     return void 0;
   }
   const repo = resolved !== void 0 && resolved !== "base" ? resolved.split("/") : fromUrl;
