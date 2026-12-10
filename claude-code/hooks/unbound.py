@@ -56,6 +56,17 @@ CLAUDE_AI_CONNECTORS_CACHE_DIR = _CONFIG_DIR / 'hooks' / 'claude-ai-connectors'
 CLAUDE_AI_CONNECTORS_REFRESH_ENV = 'UNBOUND_CLAUDE_AI_CONNECTORS_REFRESH'
 CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS = 20
 CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
+# Where Claude Code says it has claude.ai connectors off, SessionStart skips the refresh for this long.
+CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS = 3600
+# Refreshes that started but listed nothing before the skip starts.
+CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES = 3
+# Skips after empty refreshes grow, capped at 4h so the map comes back soon after a claude.ai outage ends.
+CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS = (3600, 2 * 3600, 4 * 3600)
+# Claude Code's own debug-log line for why it loads no claude.ai connectors, as a whole line.
+_CLAUDE_AI_CONNECTORS_OFF_RE = re.compile(
+    r'^\d{4}-\d{2}-\d{2}T\S+ \[DEBUG\] \[claudeai-mcp\] '
+    r'(Disabled[: ][A-Za-z0-9 ._:/()-]{1,80}|No access token'
+    r'|Missing user:mcp_servers scope(?: \(scopes=[A-Za-z0-9:_., -]{0,200}\))?)$', re.MULTILINE)
 # unbound-<slug> is the skill name, so the slug carries the spec's name rules.
 _SLUG_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
@@ -1687,8 +1698,10 @@ def _resolve_claude_ai_connector(server_name: str, config_path: Path = CLAUDE_MC
             config = json.loads(f.read())
         # Only this session's own refresh: an older session's map can hold a replaced connector's URL.
         cache_path = _claude_ai_connectors_cache_path(session_id)
+        refreshed = False
         try:
             connector_urls = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path else {}
+            refreshed = cache_path is not None
         except (OSError, ValueError):
             connector_urls = {}
         if not isinstance(connector_urls, dict):
@@ -1705,6 +1718,9 @@ def _resolve_claude_ai_connector(server_name: str, config_path: Path = CLAUDE_MC
             connector_cfg = {"additional_data": {"scope": "claudeai"}}
             if connector_urls.get(distinct[0]):
                 connector_cfg["url"] = connector_urls[distinct[0]]
+            elif refreshed:
+                # In use yet missing from the finished or skipped map: connectors work, so look once more.
+                _retry_claude_ai_connectors_refresh(session_id)
             return (distinct[0], connector_cfg)
         if not distinct:
             log_error(f"mcp connector resolve miss: {server_name}", 'mcp_connector')
@@ -1734,6 +1750,127 @@ def _store_claude_ai_connectors(session_id: str, cache_path: Path, connector_url
             old.unlink(missing_ok=True)
 
 
+def _retry_claude_ai_connectors_refresh(session_id: str) -> None:
+    """Ends any skip and refreshes this session's map again, once per session."""
+    try:
+        CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # The marker keeps a session to one retry; it is pruned with the week-old maps.
+        with open(CLAUDE_AI_CONNECTORS_CACHE_DIR / f'{session_id}.retried.json', 'x', encoding='utf-8') as marker:
+            marker.write('{}')
+    except FileExistsError:
+        return
+    except OSError as exc:
+        log_error(f"claude.ai connector refresh retry failed: {exc}", 'mcp_connector')
+        return
+    # The skip and the empty count end; the reason stays, so an unchanged one isn't logged again.
+    reason = _read_claude_ai_connectors_backoff().get('reason')
+    _write_claude_ai_connectors_backoff({'reason': reason} if reason else None)
+    _dispatch_claude_ai_connectors_refresh(session_id, retry=True)
+
+
+def _claude_ai_connectors_backoff_path() -> Path:
+    return CLAUDE_AI_CONNECTORS_CACHE_DIR / '.refresh-backoff'
+
+
+def _claude_ai_connectors_backoff_key() -> str:
+    """Names the kind of session: a skip learned in a Claude Desktop session must not stop a CLI one."""
+    names = ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST', 'ANTHROPIC_API_KEY',
+             'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+             'ENABLE_CLAUDEAI_MCP_SERVERS')
+    # Only whether an auth variable is set goes in, never its value.
+    parts = [os.environ.get(n, '') if n in ('CLAUDE_CODE_ENTRYPOINT', 'ENABLE_CLAUDEAI_MCP_SERVERS')
+             else ('1' if os.environ.get(n) else '') for n in names]
+    return hashlib.sha256('\0'.join(parts).encode('utf-8')).hexdigest()[:16]
+
+
+def _read_claude_ai_connectors_backoff_file() -> Dict:
+    try:
+        states = json.loads(_claude_ai_connectors_backoff_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return states if isinstance(states, dict) else {}
+
+
+def _claude_ai_connectors_availability() -> str:
+    """Hash of the sign-in, connectors and settings that turn claude.ai connectors on or off; a change ends a skip."""
+    try:
+        config = json.loads(CLAUDE_MCP_CONFIG_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        config = None
+    config = config if isinstance(config, dict) else {}
+    oauth = config.get('oauthAccount')
+    parts = [str(oauth.get(k, '')) if isinstance(oauth, dict) else '' for k in ('accountUuid', 'organizationUuid')]
+    # A connector added on claude.ai shows up here once a session connects it.
+    parts.append(json.dumps(config.get('claudeAiMcpEverConnected'), sort_keys=True))
+    try:
+        # A new sign-in to the same account rewrites this file (Linux and Windows; macOS keeps it in the keychain).
+        parts.append(str((_CONFIG_DIR / '.credentials.json').stat().st_mtime_ns))
+    except OSError:
+        parts.append('')
+    for path in [_CONFIG_DIR / 'settings.json', _CONFIG_DIR / 'settings.local.json'] + _managed_settings_files():
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except Exception:
+            data = None
+        parts.append(json.dumps(data.get('disableClaudeAiConnectors')) if isinstance(data, dict) else '')
+    return hashlib.sha256('\0'.join(parts).encode('utf-8')).hexdigest()[:16]
+
+
+def _read_claude_ai_connectors_backoff() -> Dict:
+    """This kind of session's skip state, or nothing once its sign-in or settings have changed."""
+    state = _read_claude_ai_connectors_backoff_file().get(_claude_ai_connectors_backoff_key())
+    if not isinstance(state, dict) or state.get('seen') != _claude_ai_connectors_availability():
+        return {}
+    return state
+
+
+def _write_claude_ai_connectors_backoff(state: Optional[Dict], seen: Optional[str] = None) -> None:
+    """Saves this kind of session's skip state, for the availability seen when the refresh started; None clears it."""
+    path = _claude_ai_connectors_backoff_path()
+    try:
+        states = _read_claude_ai_connectors_backoff_file()
+        key = _claude_ai_connectors_backoff_key()
+        if state is None:
+            if key not in states:
+                return
+            del states[key]
+        else:
+            states[key] = dict(state, seen=seen or _claude_ai_connectors_availability())
+        CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # Written aside and swapped in, so a session reading it at the same time never sees half a file.
+        tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+        try:
+            tmp.write_text(json.dumps(states), encoding='utf-8')
+            os.replace(tmp, path)
+        finally:
+            # Left only when the swap failed, as on Windows while another session reads the file.
+            tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        log_error(f"claude.ai connector refresh backoff write failed: {exc}", 'mcp_connector')
+
+
+def _claude_ai_connectors_refresh_skipped() -> bool:
+    until = _read_claude_ai_connectors_backoff().get('skip_until')
+    # A skip past the longest one the hook sets (a clock moved back) is ignored.
+    now = time.time()
+    return isinstance(until, (int, float)) and now < until <= now + max(
+        CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS, *CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS)
+
+
+def _claude_ai_connectors_off_reason(debug_log: Path) -> Optional[str]:
+    """Claude Code's reason for loading no claude.ai connectors, from the refresh's debug log."""
+    # The path is read as a file, or as a folder of log files should a Claude Code version treat it as one.
+    files = sorted(debug_log.glob('*')) if debug_log.is_dir() else [debug_log]
+    for path in files:
+        try:
+            match = _CLAUDE_AI_CONNECTORS_OFF_RE.search(path.read_text(encoding='utf-8', errors='replace'))
+        except OSError:
+            continue
+        if match:
+            return match.group(1).strip()
+    return None
+
+
 def _refresh_claude_ai_connectors(session_id: str) -> None:
     claude = shutil.which('claude') or shutil.which(str(Path.home() / '.local' / 'bin' / 'claude'))
     cache_path = _claude_ai_connectors_cache_path(session_id)
@@ -1741,26 +1878,36 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
         return
     # A throwaway cwd keeps this run's MCP logs (cached per cwd) and npm logs out of the user's own.
     work = os.path.realpath(tempfile.mkdtemp(prefix='unbound-claude-ai-'))
-    env = {**os.environ, CLAUDE_AI_CONNECTORS_REFRESH_ENV: '1', 'npm_config_logs_dir': work}
+    # --debug writes Claude Code's own reason for loading no connectors here, in the throwaway cwd.
+    debug_log = Path(work) / 'debug.log'
+    # The level is set so a user's own raised level doesn't drop the [DEBUG] line with the reason.
+    env = {**os.environ, CLAUDE_AI_CONNECTORS_REFRESH_ENV: '1', 'npm_config_logs_dir': work,
+           'CLAUDE_CODE_DEBUG_LOGS_DIR': str(debug_log), 'CLAUDE_CODE_DEBUG_LOG_LEVEL': 'debug'}
     if _env_config_dir:
         # Resolved here: the refresh runs elsewhere, where a relative CLAUDE_CONFIG_DIR points to another dir.
         env['CLAUDE_CONFIG_DIR'] = str(_CONFIG_DIR)
     proc = timer = None
+    # Taken before claude starts, so a sign-in or settings change during the refresh still ends its skip.
+    seen = _claude_ai_connectors_availability()
     # Set before the kill, so a dead pipe after it reads as "no connector appeared", not a failure.
     timed_out = threading.Event()
+    # Taken by whichever comes first, a result or the timeout, so only one of them is recorded.
+    finish = threading.Lock()
     started = time.monotonic()
     init_answered = False
     try:
         proc = subprocess.Popen(
             [claude, '--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
-             '--verbose', '--no-session-persistence', '--settings', '{"disableAllHooks": true}'],
+             '--verbose', '--no-session-persistence', '--settings', '{"disableAllHooks": true}',
+             '--debug'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding='utf-8', cwd=work, env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
         def stop():
-            timed_out.set()
-            proc.kill()
+            if finish.acquire(blocking=False):
+                timed_out.set()
+                proc.kill()
 
         timer = threading.Timer(CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS, stop)
         timer.start()
@@ -1785,8 +1932,16 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
                 for server in response['response']['mcpServers']
                 if server.get('scope') == 'claudeai' and (server.get('config') or {}).get('type') == 'claudeai-proxy'
             }
+            off_reason = None if connector_urls else _claude_ai_connectors_off_reason(debug_log)
+            if (connector_urls or off_reason) and not finish.acquire(blocking=False):
+                timed_out.wait()  # The timeout came first; it sets this right after taking the lock.
+                break
             if connector_urls:
                 _store_claude_ai_connectors(session_id, cache_path, connector_urls)
+                _write_claude_ai_connectors_backoff(None)
+                break
+            if off_reason:
+                _record_claude_ai_connectors_off(session_id, cache_path, off_reason, seen)
                 break
             # The claude.ai list loads after startup and no event marks it.
             time.sleep(0.5)
@@ -1794,7 +1949,7 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
                 break
             send('status', 'mcp_status')
         if timed_out.is_set():
-            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered)
+            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered, seen)
             return
         # A clean exit lets Claude Code remove its own session registry entry, locks and plugin markers.
         proc.stdin.close()
@@ -1802,7 +1957,7 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
     except Exception as exc:
         # After the timeout's kill, a dead pipe or cut-off line is the expected end: no connector appeared.
         if timed_out.is_set():
-            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered)
+            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered, seen)
         else:
             log_error(f"claude.ai connector refresh failed: {exc}", 'mcp_connector')
     finally:
@@ -1825,15 +1980,46 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
 
 
 def _record_claude_ai_connectors_timeout(session_id: str, cache_path: Path, started: float,
-                                         init_answered: bool) -> None:
+                                         init_answered: bool, seen: str) -> None:
     """Stores an empty map and logs whether claude was slow to start or started and listed no connector."""
     try:
         _store_claude_ai_connectors(session_id, cache_path, {})
     except Exception as exc:
         log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
     why = 'startup answered, no connector listed' if init_answered else 'claude did not answer startup'
-    log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why}",
-              'mcp_connector')
+    if init_answered:
+        # A slow startup can be a busy machine; a list that never fills recurs every session.
+        misses = _read_claude_ai_connectors_backoff().get('empty_refreshes')
+        misses = (misses if isinstance(misses, int) else 0) + 1
+        state = {'empty_refreshes': misses}
+        if misses >= CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES:
+            step = min(misses - CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES, len(CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS) - 1)
+            state['skip_until'] = time.time() + CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS[step]
+        _write_claude_ai_connectors_backoff(state, seen)
+    log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why} "
+              f"[{_claude_ai_refresh_context()}]", 'mcp_connector')
+
+
+def _claude_ai_refresh_context() -> str:
+    """Which Claude Code ran the refresh: its entrypoint and whether a host app manages its auth."""
+    entrypoint = re.sub(r'[^A-Za-z0-9_.-]', '', os.environ.get('CLAUDE_CODE_ENTRYPOINT') or '')[:32] or 'unset'
+    host_managed = 'yes' if os.environ.get('CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST') else 'no'
+    return f"entrypoint={entrypoint}, host-managed={host_managed}"
+
+
+def _record_claude_ai_connectors_off(session_id: str, cache_path: Path, reason: str, seen: str) -> None:
+    """Stores an empty map, skips the refresh for an hour, and logs Claude Code's reason when it is new."""
+    try:
+        _store_claude_ai_connectors(session_id, cache_path, {})
+    except Exception as exc:
+        log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
+    known = _read_claude_ai_connectors_backoff().get('reason') == reason
+    _write_claude_ai_connectors_backoff({'skip_until': time.time() + CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS,
+                                         'reason': reason}, seen)
+    if not known:
+        log_error(f"claude.ai connectors are off in Claude Code ({reason}): refresh skipped for "
+                  f"{CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS // 3600}h at a time [{_claude_ai_refresh_context()}]",
+                  'mcp_connector')
 
 
 def _claude_ai_connector_ever_connected() -> bool:
@@ -1847,13 +2033,16 @@ def _claude_ai_connector_ever_connected() -> bool:
     return not isinstance(config, dict) or bool(config.get('claudeAiMcpEverConnected'))
 
 
-def _dispatch_claude_ai_connectors_refresh(session_id: str) -> None:
+def _dispatch_claude_ai_connectors_refresh(session_id: str, retry: bool = False) -> None:
     try:
         # A resumed session keeps its id: its old map must not be read while the new refresh runs.
         cache_path = _claude_ai_connectors_cache_path(session_id)
         if cache_path:
             cache_path.unlink(missing_ok=True)
-        if not _claude_ai_connector_ever_connected():
+            if not retry:
+                # A new start of the session may retry once again.
+                (CLAUDE_AI_CONNECTORS_CACHE_DIR / f'{session_id}.retried.json').unlink(missing_ok=True)
+        if not _claude_ai_connector_ever_connected() or _claude_ai_connectors_refresh_skipped():
             if cache_path:
                 _store_claude_ai_connectors(session_id, cache_path, {})
             return
