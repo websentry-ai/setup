@@ -1836,11 +1836,16 @@ def _claude_ai_connectors_refresh_skipped() -> bool:
 
 def _claude_ai_connectors_off_reason(debug_log: Path) -> Optional[str]:
     """Claude Code's reason for loading no claude.ai connectors, from the refresh's debug log."""
-    try:
-        match = _CLAUDE_AI_CONNECTORS_OFF_RE.search(debug_log.read_text(encoding='utf-8', errors='replace'))
-    except OSError:
-        return None
-    return match.group(1).strip() if match else None
+    # The path is read as a file, or as a folder of log files should a Claude Code version treat it as one.
+    files = sorted(debug_log.glob('*')) if debug_log.is_dir() else [debug_log]
+    for path in files:
+        try:
+            match = _CLAUDE_AI_CONNECTORS_OFF_RE.search(path.read_text(encoding='utf-8', errors='replace'))
+        except OSError:
+            continue
+        if match:
+            return match.group(1).strip()
+    return None
 
 
 def _refresh_claude_ai_connectors(session_id: str) -> None:

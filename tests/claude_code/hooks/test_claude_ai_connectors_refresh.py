@@ -28,7 +28,11 @@ FAKE_CLAUDE = r'''#!%s
 import json, os, sys
 mode = os.environ.get("FAKE_CLAUDE_MODE", "none")
 if mode == "disabled" and "--debug" in sys.argv and os.environ.get("CLAUDE_CODE_DEBUG_LOGS_DIR"):
-    with open(os.environ["CLAUDE_CODE_DEBUG_LOGS_DIR"], "a") as log:
+    log_path = os.environ["CLAUDE_CODE_DEBUG_LOGS_DIR"]
+    if os.environ.get("FAKE_CLAUDE_LOG_AS_FOLDER"):
+        os.makedirs(log_path, exist_ok=True)
+        log_path = os.path.join(log_path, "session.txt")
+    with open(log_path, "a") as log:
         reason = os.environ.get("FAKE_CLAUDE_REASON") or "Disabled: API-key auth precedence active"
         log.write("2026-12-08T10:00:00.123Z [DEBUG] [claudeai-mcp] " + reason + "\n")
 if mode == "spoofed" and "--debug" in sys.argv and os.environ.get("CLAUDE_CODE_DEBUG_LOGS_DIR"):
@@ -231,6 +235,13 @@ class TestRefreshBackoff(_RefreshCase):
                 self.assertLess(self.run_refresh("disabled"), 5)
             self.assertIn("claude.ai connectors are off in Claude Code (%s): " % reason, self.errors())
         self.assertNotIn("timed out", self.errors())
+
+    def test_a_reason_in_a_log_folder_is_read_too(self):
+        self.ever_connected(["claude.ai Linear"])
+        os.environ["FAKE_CLAUDE_LOG_AS_FOLDER"] = "1"
+        with patch.object(unbound, "CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS", 8):
+            self.assertLess(self.run_refresh("disabled"), 5)
+        self.assertIn("connectors are off in Claude Code (Disabled: API-key auth precedence active)", self.errors())
 
     def test_connectors_turned_off_skips_the_next_sessions_refresh(self):
         self.ever_connected(["claude.ai Linear"])
