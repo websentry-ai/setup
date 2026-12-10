@@ -108,6 +108,16 @@ def test_api_key_alone_is_the_baseline(sandbox, params):
     assert _setup_argv(sandbox, *jamf(*params)) == BASELINE_ARGV
 
 
+def test_parameter_5_turns_the_browser_extension_on(sandbox):
+    assert _setup_argv(sandbox, *jamf("K", "include-browser-extension")) == BASELINE_ARGV + [
+        "--include-browser-extension"]
+
+
+@pytest.mark.parametrize("old_value", ["STALE-DISCOVERY-KEY", "true", "1"])
+def test_parameter_5_holding_anything_else_is_the_baseline(sandbox, old_value):
+    assert _setup_argv(sandbox, *jamf("K", old_value)) == BASELINE_ARGV
+
+
 def test_tenant_urls_and_tokens_combine(sandbox):
     argv = _setup_argv(sandbox, *jamf(
         "K", "ignored-discovery-key", "https://tenant-backend.example.com",

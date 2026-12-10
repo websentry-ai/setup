@@ -9,6 +9,7 @@ Subcommands:
   setup [...]             MDM onboarding (port of mdm/onboard.py)
   backfill [...]          historical transcript seeding
   clear [...]             full deregistration
+  chrome-extension://<id>/  Chrome native messaging host for the Unbound extension
   --version / version     print version (pkg postinstall pre-warm contract:
                           must exit fast without reading stdin)
 """
@@ -64,6 +65,16 @@ Usage:
 def main(argv=None) -> int:
     _force_utf8_io()
     args = list(sys.argv[1:] if argv is None else argv)
+
+    # Chrome starts a native messaging host with the calling extension's origin as the first argument.
+    # Before every other branch: stdout carries the reply, so nothing else may print.
+    if args and args[0].startswith("chrome-extension://"):
+        from ._loader import load_browser_extension_module
+        # A constant from the bundled installer, the same source the python installer writes to unbound_host.py.
+        # Nothing from Chrome, argv or the user reaches exec.
+        source = load_browser_extension_module().HOST_SOURCE
+        exec(compile(source, "unbound_host.py", "exec"), {"__name__": "__main__"})
+        return 0
 
     if args and args[0] in ("--version", "-V", "version"):
         print(f"unbound-hook {__version__}")

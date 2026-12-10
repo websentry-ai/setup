@@ -33,14 +33,15 @@ VENDORED = [
     ("../codex/hooks/mdm/setup.py", "vendored/codex/hooks/mdm"),
     ("../augment/hooks/mdm/setup.py", "vendored/augment/hooks/mdm"),
     ("../antigravity/hooks/mdm/setup.py", "vendored/antigravity/hooks/mdm"),
+    ("../unbound-browser-extension/setup.py", "vendored/unbound-browser-extension"),
 ]
 
 # Union of stdlib imports across the vendored modules (mac/linux relevant;
 # winreg/ctypes guarded by platform checks at runtime and excluded on mac).
 HIDDEN = [
-    "base64", "collections", "ctypes", "datetime", "hashlib", "json",
+    "base64", "collections", "ctypes", "datetime", "hashlib", "json", "ntpath",
     "pathlib", "pickle", "platform", "plistlib", "pwd", "re", "shutil", "socket",
-    "shlex", "sqlite3", "stat", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
+    "shlex", "sqlite3", "stat", "struct", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
     "urllib", "urllib.request", "urllib.error", "importlib.util",
     # json's C parser. Nuitka does not follow json's guarded `from _json import`, and
     # json silently falls back to a pure-Python parser about 8x slower on transcripts.

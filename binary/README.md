@@ -10,10 +10,15 @@ unbound-hook setup --api-key <admin_key>
                    [--backend-url <url>] [--gateway-url <url>] [--frontend-url <url>]
                    [--app_name <name>] [--backfill] [--tools t1,t2]
                    [--skip-managed-settings]   # claude-code only
+                   [--include-browser-extension]  # also force-install the Chrome extension
 unbound-hook backfill (--all | --user <name>) [--dry-run] [--tools claude-code,codex]
 unbound-hook clear [--initiated-by mdm]
 unbound-hook --version                 # pkg postinstall pre-warm contract
+unbound-hook chrome-extension://<id>/  # started by Chrome: native host for the Unbound extension
 ```
+
+`--include-browser-extension` force-installs the Unbound Chrome extension and makes this binary its
+native host, through the bundled `unbound-browser-extension/setup.py`. Every `clear` removes both.
 
 ## Design: the python modules ARE the binary
 

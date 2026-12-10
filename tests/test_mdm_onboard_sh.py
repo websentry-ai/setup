@@ -371,5 +371,23 @@ def test_skip_cowork_is_forwarded_to_setup(sandbox):
         "--backfill", "--skip-cowork"]
 
 
+def test_the_browser_extension_flag_is_forwarded_to_setup(sandbox):
+    assert _setup_argv(sandbox, "--api-key", "K", "--include-browser-extension") == BASELINE_ARGV + [
+        "--include-browser-extension"]
+
+
+def test_jamf_parameter_5_turns_the_browser_extension_on(sandbox):
+    result = sandbox.run(*jamf("K", "include-browser-extension"))
+    assert result.returncode == 0, result.stderr
+    assert sandbox.hook_calls() == [BASELINE_ARGV + ["--include-browser-extension"]]
+    assert "deprecated" not in result.stderr
+
+
+@pytest.mark.parametrize("old_value", ["STALE-DISCOVERY-KEY", "true", "1", "yes"])
+def test_jamf_parameter_5_holding_anything_else_is_the_baseline(sandbox, old_value):
+    """The slot held a discovery key before, so only the exact token may turn the extension on."""
+    assert _setup_argv(sandbox, *jamf("K", old_value)) == BASELINE_ARGV
+
+
 def test_the_old_include_cowork_flag_is_accepted_and_dropped(sandbox):
     assert _setup_argv(sandbox, "--include-cowork", "--api-key", "K") == BASELINE_ARGV

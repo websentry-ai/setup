@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import __version__
-from ._loader import load_mdm_setup_module
+from ._loader import load_browser_extension_module, load_mdm_setup_module
 from ._resources import (
     DISCOVERY_BINARY,
     HOOK_BINARY,
@@ -57,6 +57,7 @@ USAGE = (
     "           [--app_name <name>] [--backfill] [--tools t1,t2,...]\n"
     "           [--skip-managed-settings]   # claude-code only\n"
     "           [--skip-cowork]             # leave Claude Desktop content capture off\n"
+    "           [--include-browser-extension]  # also force-install the Chrome extension\n"
 )
 
 
@@ -70,6 +71,7 @@ def _parse_args(argv):
         "backfill": False,
         "skip_managed_settings": False,
         "skip_cowork": False,
+        "include_browser_extension": False,
         "tools": list(SETUP_TOOLS),
     }
     i = 0
@@ -97,6 +99,8 @@ def _parse_args(argv):
             opts["skip_managed_settings"] = True; i += 1
         elif a == "--skip-cowork":
             opts["skip_cowork"] = True; i += 1
+        elif a == "--include-browser-extension":
+            opts["include_browser_extension"] = True; i += 1
         elif a == "--include-cowork":
             # Capture is on by default now; still accepted so commands copied before then keep working.
             i += 1
@@ -2038,6 +2042,19 @@ def _run_discovery(opts):
         return ("deferred", f"discovery launch failed: {e}")
 
 
+def _setup_browser_extension():
+    """Force-installs the Chrome extension and makes this binary its native host. The tools above wrote the
+    device token the host reads from each user's config.json."""
+    ext = load_browser_extension_module()
+    system = ext._system()
+    ext.install_host(system, binary=str(HOOK_BINARY))
+    changed = ext.set_policy(system, True)
+    print("✅ Unbound extension installed")
+    if changed:
+        ext.restart_chrome()
+    return ("configured", None)
+
+
 _ADAPTERS = {
     "claude-code": _setup_claude_code,
     "cursor": _setup_cursor,
@@ -2111,6 +2128,12 @@ def run(argv) -> int:
             statuses[tool] = _report_failed_setup(opts, tool, f"component exited early: {e}")
         except Exception as e:
             statuses[tool] = _report_failed_setup(opts, tool, f"error: {e}")
+
+    if opts["include_browser_extension"]:
+        try:
+            statuses["browser-extension"] = _setup_browser_extension()
+        except Exception as e:
+            statuses["browser-extension"] = ("deferred", f"error: {e}")
 
     print(f"\n{'=' * 60}\n[discovery] coding-tool scan\n{'=' * 60}")
     try:
