@@ -404,6 +404,25 @@ class TestRefreshOnConnectorCall(_RefreshCase):
         self.assertEqual(self.tool_call_spawns(), [])
         self.assertEqual(len(self.session_start_spawns()), 1)
 
+    def test_a_resumed_session_may_refresh_once_more_on_a_connector_call(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(3):
+            self.run_refresh("none")
+        self.session_start_spawns()
+        self.assertEqual(len(self.tool_call_spawns()), 1)
+        for _ in range(3):
+            self.run_refresh("none")
+        self.assertEqual(self.session_start_spawns(), [])
+        self.assertEqual(len(self.tool_call_spawns()), 1)
+
+    def test_a_connector_call_keeps_the_reason_so_it_is_not_logged_again(self):
+        self.ever_connected(["claude.ai Linear"])
+        self.run_refresh("disabled")
+        self.session_start_spawns()
+        self.assertEqual(len(self.tool_call_spawns()), 1)
+        self.run_refresh("disabled")
+        self.assertEqual(self.errors().count("connectors are off"), 1)
+
     def test_a_connector_call_while_the_refresh_runs_does_not_start_another(self):
         self.ever_connected(["claude.ai Linear"])
         self.assertEqual(len(self.session_start_spawns()), 1)

@@ -1762,8 +1762,10 @@ def _retry_claude_ai_connectors_refresh(session_id: str) -> None:
     except OSError as exc:
         log_error(f"claude.ai connector refresh retry failed: {exc}", 'mcp_connector')
         return
-    _write_claude_ai_connectors_backoff(None)
-    _dispatch_claude_ai_connectors_refresh(session_id)
+    # The skip and the empty count end; the reason stays, so an unchanged one isn't logged again.
+    reason = _read_claude_ai_connectors_backoff().get('reason')
+    _write_claude_ai_connectors_backoff({'reason': reason} if reason else None)
+    _dispatch_claude_ai_connectors_refresh(session_id, retry=True)
 
 
 def _claude_ai_connectors_backoff_path() -> Path:
@@ -2031,12 +2033,15 @@ def _claude_ai_connector_ever_connected() -> bool:
     return not isinstance(config, dict) or bool(config.get('claudeAiMcpEverConnected'))
 
 
-def _dispatch_claude_ai_connectors_refresh(session_id: str) -> None:
+def _dispatch_claude_ai_connectors_refresh(session_id: str, retry: bool = False) -> None:
     try:
         # A resumed session keeps its id: its old map must not be read while the new refresh runs.
         cache_path = _claude_ai_connectors_cache_path(session_id)
         if cache_path:
             cache_path.unlink(missing_ok=True)
+            if not retry:
+                # A new start of the session may retry once again.
+                (CLAUDE_AI_CONNECTORS_CACHE_DIR / f'{session_id}.retried.json').unlink(missing_ok=True)
         if not _claude_ai_connector_ever_connected() or _claude_ai_connectors_refresh_skipped():
             if cache_path:
                 _store_claude_ai_connectors(session_id, cache_path, {})
