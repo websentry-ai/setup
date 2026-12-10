@@ -2294,7 +2294,7 @@ async function apiRepo(args, after, env, checkout, defaultHost) {
     const eq = field.indexOf("=");
     const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
     if (typed) typedValues.push(value);
-    if (key === "owner" || key === "name" || key === "query") fields.set(key, [value, typed]);
+    if (["owner", "name", "query", "operationName"].includes(key)) fields.set(key, [value, typed]);
   }
   const host = await apiHost(args, defaultHost);
   if (!host) return void 0;
@@ -2313,7 +2313,7 @@ async function apiRepo(args, after, env, checkout, defaultHost) {
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
-  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && looksUpRepository(fields.get("query")?.[0] ?? "")) {
+  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && !fields.has("operationName") && looksUpRepository(fields.get("query")?.[0] ?? "")) {
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === void 0 ? void 0 : [repo, fromCheckout];

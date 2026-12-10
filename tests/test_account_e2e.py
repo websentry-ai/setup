@@ -1132,6 +1132,15 @@ def test_b35_a_file_a_gh_repo_action_names_is_no_repository(tool, accounts, gate
     assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b36_a_graphql_call_that_picks_an_operation_sends_no_repository(tool, accounts, gateway):
+    """An operationName picks one operation of several, which need not be the one that looks the repository up."""
+    command = ("gh api graphql -f operationName=A -f owner=acme -f name=app -f query='query A{viewer{login}} "
+               "query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'")
+    body, _ = run_turn(tool, accounts, gateway, [command])
+    assert calls_by_command(body, [command])[command].get('gh_repo') is None
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

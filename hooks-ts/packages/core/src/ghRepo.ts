@@ -296,7 +296,7 @@ async function apiRepo(
     const eq = field.indexOf("=");
     const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
     if (typed) typedValues.push(value);
-    if (key === "owner" || key === "name" || key === "query") fields.set(key, [value, typed]);
+    if (["owner", "name", "query", "operationName"].includes(key)) fields.set(key, [value, typed]);
   }
   const host = await apiHost(args, defaultHost);
   if (!host) return undefined;
@@ -318,7 +318,9 @@ async function apiRepo(
   const owner = fields.get("owner");
   const name = fields.get("name");
   if (templated) repo = endpointRepo(fill([endpoint as string, true]), host);
-  else if (endpoint === "graphql" && owner !== undefined && name !== undefined && looksUpRepository(fields.get("query")?.[0] ?? "")) {
+  else if (endpoint === "graphql" && owner !== undefined && name !== undefined && !fields.has("operationName")
+    && looksUpRepository(fields.get("query")?.[0] ?? "")) {
+    // An operationName picks one of several operations, which may not be the one that looks the repository up.
     repo = repoText([host, fill(owner), fill(name)]);
   }
   return repo === undefined ? undefined : [repo, fromCheckout];

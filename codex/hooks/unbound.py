@@ -8934,7 +8934,7 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
         key, _, value = field.partition('=')
         if typed:
             typed_values.append(value)
-        if key in ('owner', 'name', 'query'):
+        if key in ('owner', 'name', 'query', 'operationName'):
             fields[key] = (value, typed)
     host = _account_gh_api_host(args, env, cwd, state)
     if not host:
@@ -8953,8 +8953,9 @@ def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Opti
             return None
     if templated:
         repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
-    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and _account_gh_looks_up_repository(
-            fields.get('query', ('', False))[0]):
+    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and 'operationName' not in fields and (
+            _account_gh_looks_up_repository(fields.get('query', ('', False))[0])):
+        # An operationName picks one of several operations, which may not be the one that looks the repository up.
         owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
         repo = _account_gh_repo_text(host, owner, name)
     else:

@@ -1013,6 +1013,18 @@ test("a file a gh repo action names is no repository", async () => {
   }
 });
 
+test("a GraphQL call that picks an operation sends no repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const command = "gh api graphql -f operationName=A -f owner=acme -f name=app -f query='query A{viewer{login}} query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'";
+    const entries = await ghTurn(cwd, [[command, "allow"]]);
+    assert.equal(entries.get(command)?.gh_repo, undefined);
+    assert.ok(entries.has(command));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";
