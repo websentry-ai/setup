@@ -1504,7 +1504,7 @@ def _evaluate_pre_tool_use_policies(event, api_key):
             result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
             if result == 'approved':
-                return {}
+                request_body['approval_retry'] = {'requestId': request_id, 'policyIds': policy_ids}
             elif result == 'deny':
                 return {
                     'permission': 'deny',
@@ -2870,7 +2870,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
             result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
             if result == 'approved':
-                return {}
+                request_body['approval_retry'] = {'requestId': request_id, 'policyIds': policy_ids}
             elif result == 'deny':
                 return {
                     'permission': 'deny',
