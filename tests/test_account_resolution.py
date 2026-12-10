@@ -23,7 +23,7 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = '5bba40944d1c76a23138ba9de03b14f187e4d63bd0e9d04084ea22c60542c2f9'
+BLOCK_SHA256 = '4f43e794ed4acf7514ca274e3059bdc05cc48fa50246605f3b684314cdf1def4'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -759,6 +759,35 @@ class AccountResolutionTests(unittest.TestCase):
                 with patch.object(hook, '_transfer_home', lambda home=self.home: home):
                     resolved = self.resolve(hook, 'GH_HOST=github.acme.com gh pr list')
                 self.assertEqual(resolved.get('gh_repo'), 'github.acme.com/acme/app', path)
+
+    def test_two_ssh_aliases_for_one_host_are_one_host(self):
+        """Remotes reached through two aliases that stand for the same host are on one host, so the pick stands."""
+        ssh = Path(self.home, '.ssh')
+        ssh.mkdir(exist_ok=True)
+        Path(ssh, 'config').write_text('Host github-work github-personal\n    HostName github.acme.com\n')
+        bin_dir = tempfile.mkdtemp()
+        Path(bin_dir, 'ssh').write_text(FAKE_SSH.format(python=sys.executable))
+        Path(bin_dir, 'ssh').chmod(0o755)
+        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
+        answers['remote.origin.url'] = 'git@github-work:acme/app.git'
+        answers['remote.personal.url'] = 'git@github-personal:jdoe/app.git'
+        env = {'FAKE_GIT_ANSWERS': json.dumps(answers), 'FAKE_SSH_LOG': os.path.join(bin_dir, 'ssh.jsonl'),
+               'FAKE_SSH_SLEEP': '0', 'PATH': bin_dir + os.pathsep + os.environ['PATH']}
+        with patch.dict(os.environ, env):
+            for path, hook in zip(HOOK_PATHS, HOOKS):
+                with patch.object(hook, '_transfer_home', lambda home=self.home: home):
+                    resolved = self.resolve(hook, 'gh pr list')
+                self.assertEqual(resolved.get('gh_repo'), 'github.acme.com/acme/app', path)
+
+    def test_a_checkout_on_gh_host_needs_no_saved_login(self):
+        """gh always knows GH_HOST, which an enterprise token in the environment signs in to."""
+        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
+        answers['remote.origin.url'] = 'https://ghe.corp.io/acme/app.git'
+        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
+            for path, resolved in self.each('GH_HOST=ghe.corp.io GH_ENTERPRISE_TOKEN=x gh pr list'):
+                self.assertEqual((resolved or {}).get('gh_repo'), 'ghe.corp.io/acme/app', path)
+            for path, resolved in self.each('gh pr list'):
+                self.assertNotIn('gh_repo', resolved or {}, path)
 
     def test_gh_repo_does_not_steer_a_command_that_acts_on_no_repository(self):
         """gh reads GH_REPO only where it reads `--repo`, so `gh api` stays on its default host."""

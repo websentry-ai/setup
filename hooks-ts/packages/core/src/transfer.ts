@@ -4549,23 +4549,33 @@ async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReade
   }
   const parts = url === undefined ? undefined : remoteParts(url);
   if (parts === undefined) return undefined;
-  const [host, ssh, fromUrl] = parts;
+  const fromUrl = parts[2];
+  const mapped = await mappedHost(url as string, cwd, state);
   // gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
   // which hosts it is signed in to can't be read here, so a pick among remotes across hosts is left unknown.
   const [ghHost, known] = env("GH_HOST");
-  const hosts = new Set(remotes.map(([, remote]) => remoteParts(remote)?.[0]));
-  if (!known || hosts.size > 1) return undefined;
-  // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
-  const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
-  if (ssh && !mapped.includes(".")) return undefined;
-  // GH_HOST is matched against the host an SSH alias stands for.
+  const hosts = new Set<string>();
+  for (const [, remote] of remotes) hosts.add(((await mappedHost(remote, cwd, state)) ?? "").toLowerCase());
+  if (!known || hosts.size > 1 || mapped === undefined) return undefined;
   if (ghHost !== undefined && mapped.toLowerCase() !== ghHost.toLowerCase()) return undefined;
-  // gh refuses a checkout whose remote is on a host it can't sign in to: not github.com, a ghe.com tenant or one it
-  // holds a login for.
+  // gh always knows GH_HOST, whose login may come from an enterprise token in the environment; elsewhere it refuses
+  // a checkout on a host it can't sign in to: not github.com, a ghe.com tenant or one it holds a login for.
   const lowered = mapped.toLowerCase();
-  if (lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !(await signedIn(mapped, state))) return undefined;
+  if (ghHost === undefined && lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !(await signedIn(mapped, state))) {
+    return undefined;
+  }
   const repo = resolved !== undefined && resolved !== "base" ? resolved.split("/") : fromUrl;
   return repo?.length === 2 ? [mapped, repo[0] as string, repo[1] as string] : undefined;
+}
+
+/** The host a remote URL reaches, an SSH alias as the host it stands for; undefined when that can't be told. */
+async function mappedHost(url: string, cwd: string, state: State): Promise<string | undefined> {
+  const parts = remoteParts(url);
+  if (parts === undefined) return undefined;
+  const [host, ssh] = parts;
+  // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
+  const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
+  return ssh && !mapped.includes(".") ? undefined : mapped;
 }
 
 /** One allowlisted lookup, run once per turn. */

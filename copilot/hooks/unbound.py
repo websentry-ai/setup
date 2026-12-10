@@ -10684,25 +10684,32 @@ def _account_gh_named_repo(named: str, env: Dict, cwd: Optional[str], state: Dic
 def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Optional[tuple]:
     """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read."""
     url, resolved = _account_gh_remote(cwd, env, state) or (None, None)
-    host = _account_host_of(url) if url else None
+    host = _account_gh_mapped_host(url, cwd, state) if url else None
     fallback, known = _account_known('GH_HOST', env)
     # gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
     # which hosts it is signed in to can't be read here, so a pick among remotes across hosts is left unknown.
-    hosts = {_account_host_of(remote) for _name, remote in _account_gh_remotes(cwd, env, state)}
+    hosts = {(_account_gh_mapped_host(remote, cwd, state) or '').lower()
+             for _name, remote in _account_gh_remotes(cwd, env, state)}
     if not known or len(hosts) > 1:
         return None
-    if host and ('://' not in url or url.startswith('ssh://')):
-        # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
-        host = _transfer_ssh_hostname(host, [], cwd, state)[0]
-        host = host if '.' in host else None
-    # GH_HOST is matched against the host an SSH alias stands for.
     if host and fallback and host.lower() != fallback.lower():
         return None
-    if host and not _account_gh_signs_in(host, cwd, env, state):
+    # gh always knows GH_HOST, whose login may come from an enterprise token in the environment.
+    if host and not fallback and not _account_gh_signs_in(host, cwd, env, state):
         return None
     repo = (resolved if resolved != 'base' else None) or (_account_repo_of(url) if host else None)
     parts = repo.split('/') if host and repo else []
     return (host, parts[0], parts[1]) if len(parts) == 2 else None
+
+
+def _account_gh_mapped_host(url: str, cwd: Optional[str], state: Dict) -> Optional[str]:
+    """The host a remote URL reaches, an SSH alias as the host it stands for; None when that can't be told."""
+    host = _account_host_of(url)
+    if host and ('://' not in url or url.startswith('ssh://')):
+        # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
+        host = _transfer_ssh_hostname(host, [], cwd, state)[0]
+        host = host if '.' in host else None
+    return host
 
 
 def _account_gh_signs_in(host: str, cwd: Optional[str], env: Dict, state: Dict) -> bool:

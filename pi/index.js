@@ -6034,17 +6034,26 @@ async function checkoutRepo(cwd, state, env) {
   }
   const parts = url === void 0 ? void 0 : remoteParts(url);
   if (parts === void 0) return void 0;
-  const [host, ssh, fromUrl] = parts;
+  const fromUrl = parts[2];
+  const mapped = await mappedHost(url, cwd, state);
   const [ghHost, known] = env("GH_HOST");
-  const hosts = new Set(remotes.map(([, remote2]) => remoteParts(remote2)?.[0]));
-  if (!known || hosts.size > 1) return void 0;
-  const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
-  if (ssh && !mapped.includes(".")) return void 0;
+  const hosts = /* @__PURE__ */ new Set();
+  for (const [, remote2] of remotes) hosts.add((await mappedHost(remote2, cwd, state) ?? "").toLowerCase());
+  if (!known || hosts.size > 1 || mapped === void 0) return void 0;
   if (ghHost !== void 0 && mapped.toLowerCase() !== ghHost.toLowerCase()) return void 0;
   const lowered = mapped.toLowerCase();
-  if (lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !await signedIn(mapped, state)) return void 0;
+  if (ghHost === void 0 && lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !await signedIn(mapped, state)) {
+    return void 0;
+  }
   const repo = resolved !== void 0 && resolved !== "base" ? resolved.split("/") : fromUrl;
   return repo?.length === 2 ? [mapped, repo[0], repo[1]] : void 0;
+}
+async function mappedHost(url, cwd, state) {
+  const parts = remoteParts(url);
+  if (parts === void 0) return void 0;
+  const [host, ssh] = parts;
+  const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
+  return ssh && !mapped.includes(".") ? void 0 : mapped;
 }
 async function lookupOnce(argv, state) {
   const key = argv.join("\0");

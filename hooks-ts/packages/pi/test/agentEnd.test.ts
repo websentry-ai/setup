@@ -1068,6 +1068,24 @@ test("GH_HOST is matched against the host an ssh alias stands for, and a help wo
   assert.deepEqual(["c0", "c1", "c2"].map((id) => ghRepos.get(id)), ["github.acme.com/acme/app", "github.acme.com/acme/app", undefined]);
 });
 
+test("two ssh aliases for one host are one host, and a checkout on GH_HOST needs no saved login", async () => {
+  const run = (remotes: string): ExecFileLike => async (file, args) => {
+    if (file === "git" && args[2] === "remote") return remotes;
+    if (file === "git" && args[2] === "config") return "-\n";
+    if (file === "ssh") return "hostname github.acme.com\n";
+    return undefined; // gh holds no login for any host
+  };
+  const call = (command: string) => [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command } }];
+  const aliases = "origin\tgit@github-work:acme/app.git (fetch)\npersonal\tgit@github-personal:jdoe/app.git (fetch)\n";
+  const both = await resolveShellFacts(call("GH_HOST=github.acme.com gh pr list"), "/w", { execFile: run(aliases), env: { PATH: "/usr/bin" } });
+  assert.equal(both.ghRepos.get("c1"), "github.acme.com/acme/app");
+  const ghe = "origin\thttps://ghe.corp.io/acme/app.git (fetch)\n";
+  const token = await resolveShellFacts(call("GH_HOST=ghe.corp.io GH_ENTERPRISE_TOKEN=x gh pr list"), "/w", { execFile: run(ghe), env: { PATH: "/usr/bin" } });
+  assert.equal(token.ghRepos.get("c1"), "ghe.corp.io/acme/app");
+  const unset = await resolveShellFacts(call("gh pr list"), "/w", { execFile: run(ghe), env: { PATH: "/usr/bin" } });
+  assert.equal(unset.ghRepos.get("c1"), undefined);
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";
