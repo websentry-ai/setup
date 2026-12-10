@@ -1054,6 +1054,20 @@ test("withdrawal keeps a named repository, another user withdraws, and help acts
   }
 });
 
+test("GH_HOST is matched against the host an ssh alias stands for, and a help word as a value is no help request", async () => {
+  const run: ExecFileLike = async (file, args) => {
+    if (file === "git" && args[2] === "remote") return "origin\tgit@github-work:acme/app.git (fetch)\n";
+    if (file === "git" && args[2] === "config") return "-\n";
+    if (file === "ssh") return "hostname github.acme.com\n";
+    if (file === "gh") return "dev\n";
+    return undefined;
+  };
+  const calls = ["GH_HOST=github.acme.com gh pr list", "gh pr create --title -h --body done", "gh pr create --body done -h"]
+    .map((command, at) => ({ tool_name: "bash", tool_use_id: `c${at}`, decision: "allow", tool_input: { command } }));
+  const { ghRepos } = await resolveShellFacts(calls, "/w", { execFile: run, env: { PATH: "/usr/bin" } });
+  assert.deepEqual(["c0", "c1", "c2"].map((id) => ghRepos.get(id)), ["github.acme.com/acme/app", "github.acme.com/acme/app", undefined]);
+});
+
 test("a gh-resolved lookup that fails sends no repository", async () => {
   const run: ExecFileLike = async (file, args) => {
     if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";

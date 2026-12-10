@@ -8713,8 +8713,9 @@ def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: 
     group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
     action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
     # A help request acts on no repository; `-h` is the host under `gh auth` and the homepage under `gh repo create`
-    # and `edit`.
-    if '--help' in args or ('-h' in args and group != 'auth' and not (group == 'repo' and action in ('create', 'edit'))):
+    # and `edit`. Either word as an option's value (`--title -h`) is that value.
+    helps = {'--help'} if group == 'auth' or (group == 'repo' and action in ('create', 'edit')) else {'--help', '-h'}
+    if any(arg in helps and (not at or args[at - 1] not in _ACCOUNT_GH_TEXT_OPTIONS) for at, arg in enumerate(args)):
         return None
     if group == 'api':
         return _account_gh_api_repo(args, after, env, cwd, state)
@@ -8892,12 +8893,15 @@ def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict) -> Opt
     # gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
     # which hosts it is signed in to can't be read here, so a pick among remotes across hosts is left unknown.
     hosts = {_account_host_of(remote) for _name, remote in _account_gh_remotes(cwd, env, state)}
-    if not known or (fallback and (host or '').lower() != fallback.lower()) or len(hosts) > 1:
+    if not known or len(hosts) > 1:
         return None
     if host and ('://' not in url or url.startswith('ssh://')):
         # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
         host = _transfer_ssh_hostname(host, [], cwd, state)[0]
         host = host if '.' in host else None
+    # GH_HOST is matched against the host an SSH alias stands for.
+    if host and fallback and host.lower() != fallback.lower():
+        return None
     if host and not _account_gh_signs_in(host, cwd, env, state):
         return None
     repo = (resolved if resolved != 'base' else None) or (_account_repo_of(url) if host else None)

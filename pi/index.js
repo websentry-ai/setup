@@ -2335,7 +2335,8 @@ async function ghRepoOf(args, env, checkout, signedIn2) {
   };
   const [group, after] = subcommand(args);
   const [action, rest] = subcommand(after);
-  if (args.includes("--help") || args.includes("-h") && group !== "auth" && !(group === "repo" && ["create", "edit"].includes(action))) return void 0;
+  const helps = group === "auth" || group === "repo" && ["create", "edit"].includes(action) ? ["--help"] : ["--help", "-h"];
+  if (args.some((arg, at) => helps.includes(arg) && !(at > 0 && TEXT_OPTIONS.has(args[at - 1])))) return void 0;
   if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
   if (!known) return void 0;
@@ -6036,11 +6037,10 @@ async function checkoutRepo(cwd, state, env) {
   const [host, ssh, fromUrl] = parts;
   const [ghHost, known] = env("GH_HOST");
   const hosts = new Set(remotes.map(([, remote2]) => remoteParts(remote2)?.[0]));
-  if (!known || ghHost !== void 0 && host.toLowerCase() !== ghHost.toLowerCase() || hosts.size > 1) {
-    return void 0;
-  }
+  if (!known || hosts.size > 1) return void 0;
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
   if (ssh && !mapped.includes(".")) return void 0;
+  if (ghHost !== void 0 && mapped.toLowerCase() !== ghHost.toLowerCase()) return void 0;
   const lowered = mapped.toLowerCase();
   if (lowered !== "github.com" && !lowered.endsWith(".ghe.com") && !await signedIn(mapped, state)) return void 0;
   const repo = resolved !== void 0 && resolved !== "base" ? resolved.split("/") : fromUrl;

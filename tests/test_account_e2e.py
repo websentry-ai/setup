@@ -1171,6 +1171,15 @@ def test_b38_withdrawal_keeps_a_named_repository_another_user_withdraws_and_help
         chained: 'acme/other', 'gh pr view 3': None, 'gh pr view --help': None, 'gh pr view 4 -h': None}
 
 
+@pytest.mark.parametrize('tool', TOOLS)
+def test_b39_a_help_word_as_an_option_value_is_no_help_request(tool, accounts, gateway):
+    """`--title -h` is the title, so the call still acts on the checkout's repository."""
+    expected = {'gh pr create --title -h --body done': 'acme/app', 'gh pr create --body done -h': None}
+    body, _ = run_turn(tool, accounts, gateway, list(expected))
+    entries = calls_by_command(body, list(expected))
+    assert {command: entry.get('gh_repo') for command, entry in entries.items()} == expected
+
+
 def _claude_turn_with_failures(sandbox, gateway, commands, failed, responses=None, tool='Bash'):
     """One Claude Code turn of `tool` calls where each command in `failed` is reported through PostToolUseFailure,
     and any in `responses` succeeds with that tool_response."""

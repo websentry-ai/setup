@@ -356,9 +356,9 @@ export async function ghRepoOf(
   const [group, after] = subcommand(args);
   const [action, rest] = subcommand(after);
   // A help request acts on no repository; `-h` is the host under `gh auth` and the homepage under `gh repo create`
-  // and `edit`.
-  if (args.includes("--help") || (args.includes("-h") && group !== "auth"
-    && !(group === "repo" && ["create", "edit"].includes(action)))) return undefined;
+  // and `edit`. Either word as an option's value (`--title -h`) is that value.
+  const helps = group === "auth" || (group === "repo" && ["create", "edit"].includes(action)) ? ["--help"] : ["--help", "-h"];
+  if (args.some((arg, at) => helps.includes(arg) && !(at > 0 && TEXT_OPTIONS.has(args[at - 1] as string)))) return undefined;
   if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
   const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [undefined, true];
   if (!known) return undefined;

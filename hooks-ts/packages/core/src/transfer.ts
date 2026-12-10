@@ -4554,12 +4554,12 @@ async function checkoutRepo(cwd: string | undefined, state: State, env: EnvReade
   // which hosts it is signed in to can't be read here, so a pick among remotes across hosts is left unknown.
   const [ghHost, known] = env("GH_HOST");
   const hosts = new Set(remotes.map(([, remote]) => remoteParts(remote)?.[0]));
-  if (!known || (ghHost !== undefined && host.toLowerCase() !== ghHost.toLowerCase()) || hosts.size > 1) {
-    return undefined;
-  }
+  if (!known || hosts.size > 1) return undefined;
   // An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
   const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
   if (ssh && !mapped.includes(".")) return undefined;
+  // GH_HOST is matched against the host an SSH alias stands for.
+  if (ghHost !== undefined && mapped.toLowerCase() !== ghHost.toLowerCase()) return undefined;
   // gh refuses a checkout whose remote is on a host it can't sign in to: not github.com, a ghe.com tenant or one it
   // holds a login for.
   const lowered = mapped.toLowerCase();
