@@ -11,6 +11,10 @@
 // cleared on POST and an empty turn is never sent.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { createApiClient } from "../../core/src/client.ts";
@@ -24,7 +28,8 @@ import { capCommand } from "../../core/src/payload.ts";
 import { createPolicyChecker } from "../../core/src/policy.ts";
 import { createPolicyState } from "../../core/src/policyState.ts";
 import { createTelemetry } from "../../core/src/telemetry.ts";
-import { resolveTransfers } from "../../core/src/transfer.ts";
+import { resolveShellFacts, resolveTransfers } from "../../core/src/transfer.ts";
+import type { ExecFileLike } from "../../core/src/accountIdentity.ts";
 import { createTurnStore } from "../../core/src/turn.ts";
 import type { TurnStore } from "../../core/src/turn.ts";
 import { startMockApi } from "../../core/test/helpers/mockApi.ts";
@@ -754,3 +759,482 @@ test("a declined call and a !cmd still awaiting its confirm carry no transfer", 
     await api.close();
   }
 });
+
+/** A git checkout of `remote` as origin, or a plain folder when `remote` is undefined. */
+function checkout(remote: string | undefined): string {
+  const folder = mkdtempSync(join(tmpdir(), "gh-repo-"));
+  if (remote !== undefined) {
+    execFileSync("git", ["init", "-q"], { cwd: folder });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: folder });
+  }
+  return folder;
+}
+
+/** One turn of `commands` run in `cwd`, each with its decision, through agent_end, with gh signed in to the hosts
+ *  `hosts` lists; its tool_use entries by command. */
+async function ghTurn(
+  cwd: string, commands: [string, string][], hosts = "github.com:\n    user: dev\n",
+): Promise<Map<string, Record<string, unknown>>> {
+  const api = await startMockApi();
+  const config = mkdtempSync(join(tmpdir(), "gh-config-"));
+  writeFileSync(join(config, "hosts.yml"), hosts);
+  const held = process.env.GH_CONFIG_DIR;
+  process.env.GH_CONFIG_DIR = config;
+  try {
+    const store = createTurnStore();
+    store.recordPrompt("ship it", "sess-gh", 1_000);
+    commands.forEach(([command, decision], at) =>
+      store.recordToolCall({ tool_name: "bash", tool_use_id: `call_${at}`, decision, tool_input: { command } }, "sess-gh", 1_001 + at));
+    handleAgentEnd(createFakeAgentEndEvent([]), createFakeCtx({ cwd }), { client: client(api), store, now: () => 5_000 });
+    for (let waited = 0; turnLogs(api).length === 0 && waited < 8_000; waited += 50) await sleep(50);
+    const entries = (turnLogs(api)[0]?.body as { messages?: { tool_use?: Record<string, unknown>[] }[] } | undefined)
+      ?.messages?.flatMap((m) => m.tool_use ?? []) ?? [];
+    return new Map(entries.map((entry) => [(entry.tool_input as { command: string }).command, entry]));
+  } finally {
+    if (held === undefined) delete process.env.GH_CONFIG_DIR;
+    else process.env.GH_CONFIG_DIR = held;
+    rmSync(config, { recursive: true, force: true });
+    await api.close();
+  }
+}
+
+test("a gh call's tool_use entry carries the repository it acted on", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh pr create --title ship --body done": "acme/app",
+      "gh api graphql -F owner={owner} -F name={repo} -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": "acme/app",
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": "acme/app",
+      "gh pr view 7 -R acme-backup/app": "acme-backup/app",
+      "gh pr list -R ghe.acme.io/acme/app": "ghe.acme.io/acme/app",
+      "gh repo list": undefined,
+      "gh search repos app": undefined,
+      "gh api user": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    for (const [command, repo] of Object.entries(expected)) {
+      assert.equal(entries.get(command)?.gh_repo, repo, `${command}: ${JSON.stringify(entries.get(command))}`);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh call names the repository on the host it reached", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh api repos/{owner}/other": "acme/other",
+      "gh api --hostname ghe.acme.io repos/{owner}/{repo}": undefined,
+      "GH_HOST=ghe.acme.io gh pr view 7 -R acme/app": "ghe.acme.io/acme/app",
+      "GH_HOST=ghe.acme.io GH_REPO=acme/app gh pr list": "ghe.acme.io/acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh call carries no repository it did not act on, and follows gh repo set-default", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    execFileSync("git", ["remote", "add", "backup", "https://github.com/acme-backup/app.git"], { cwd });
+    execFileSync("git", ["config", "remote.backup.gh-resolved", "base"], { cwd });
+    const expected: Record<string, string | undefined> = {
+      "gh api user -X GET -f owner=acme -f name=app": undefined,
+      "gh repo view scratch": undefined,
+      "gh repo delete scratch --yes": undefined,
+      "gh pr create --title ship --body done": "acme-backup/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh repo operand after a flag stays the operand, and later set-default or config edits withdraw", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh pr view 7": undefined,
+      "gh repo view -w acme-backup/app": "acme-backup/app",
+      "gh repo archive -y scratch": undefined,
+      "gh repo set-default acme-backup/app": "acme-backup/app",
+      "gh pr view 8": undefined,
+      "sed -i 's/acme/other/' .git/config": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("GH_REPO steers only a gh command that reads the checkout", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "GH_REPO=acme-backup/app gh repo list": undefined,
+      "GH_REPO=acme-backup/app gh repo create acme/new --private": "acme/new",
+      "GH_REPO=acme-backup/app gh pr list": "acme-backup/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh call off any repository carries none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){search(query:$owner,type:USER,first:1){issueCount} user(login:$name){id}}'": undefined,
+      "gh secret set NPM_TOKEN --org acme-corp": undefined,
+      "gh variable list -o acme-corp": undefined,
+      "gh attestation verify build.tgz --owner other": undefined,
+      "gh secret set NPM_TOKEN": "acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh call sends no repository gh may not have picked", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    execFileSync("git", ["remote", "add", "upstream", "git@gitlab.com:x/y.git"], { cwd });
+    const expected: Record<string, string | undefined> = {
+      "gh pr create --title ship --body done": undefined,
+      "gh api graphql -f owner=acme -f name=app -f query='# repository(owner:$owner,name:$name)\n{viewer{login}}'": undefined,
+      "gh pr view 7 -R acme/app": "acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh repo operand after the option delimiter and GraphQL string text", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh repo view -- acme/other": "acme/other",
+      "gh api graphql -f owner=acme -f name=app -f query='query{search(query:\"repository(owner:$owner,name:$name)\",type:REPOSITORY,first:1){repositoryCount}}'": undefined,
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){a:search(query:\"#1\",type:ISSUE,first:1){issueCount} repository(owner:$owner,name:$name){id}}'": "acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an unread operand that is no URL keeps the checkout, and an option value spelled like an org option too", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      'gh release create "$(cat VERSION)"': "acme/app",
+      'gh label create "$(cat name)"': "acme/app",
+      'gh pr view "$(cat url)"': undefined,
+      "gh secret set KEY --body -oXYZ": "acme/app",
+      "gh secret set KEY -b x -oacme-corp": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a shell write to a global git config or a gh-resolved key withdraws the checkout repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    // One turn per write, as any one of them withdraws every repository read before it.
+    for (const write of ["echo '[x]' >> ~/.gitconfig", "printf x >> ~/.config/git/config",
+      "git config remote.origin.gh-resolved base"]) {
+      const entries = await ghTurn(cwd, [["gh pr view 1", "allow"], [write, "allow"], ["gh pr view 2 -R acme/app", "allow"]]);
+      assert.deepEqual([entries.get("gh pr view 1")?.gh_repo, entries.get("gh pr view 2 -R acme/app")?.gh_repo],
+        [undefined, "acme/app"], write);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a bare repository with only an enterprise login sends none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh pr view 7 -R acme/app": undefined,
+      "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'": undefined,
+      "gh pr view 7 -R github.acme.com/acme/app": "github.acme.com/acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]), "github.acme.com:\n    user: dev\n");
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a saved default among remotes on two hosts sends no repository", async () => {
+  for (const saved of ["origin", "ghe"]) {
+    const cwd = checkout("https://github.com/acme/app.git");
+    try {
+      execFileSync("git", ["remote", "add", "ghe", "https://ghe.acme.io/acme/app.git"], { cwd });
+      execFileSync("git", ["config", `remote.${saved}.gh-resolved`, "base"], { cwd });
+      const expected: Record<string, string | undefined> = {
+        "GH_HOST=ghe.acme.io gh pr view 1": undefined, "gh pr view 2": undefined, "gh pr view 3 -R acme/app": "acme/app",
+      };
+      const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected, saved);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a file a gh repo action names is no repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh repo deploy-key add keys/id.pub": "acme/app",
+      "gh repo deploy-key add keys/id.pub -R acme/other": "acme/other",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a GraphQL call that picks an operation or skips the lookup sends no repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const command = "gh api graphql -f operationName=A -f owner=acme -f name=app -f query='query A{viewer{login}} query B($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'";
+    const skipped = "gh api graphql -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name) @skip(if:true) {id} viewer{login}}'";
+    const piped = "gh api graphql --input body.json -f owner=acme -f name=app -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}'";
+    const entries = await ghTurn(cwd, [[command, "allow"], [skipped, "allow"], [piped, "allow"]]);
+    assert.ok(entries.has(command) && entries.has(skipped) && entries.has(piped));
+    assert.deepEqual([command, skipped, piped].map((c) => entries.get(c)?.gh_repo), [undefined, undefined, undefined]);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a checkout on a host gh can't sign in to sends no repository", async () => {
+  for (const remote of ["git@gitlab.com:team/app.git", "git@github.com-work:acme/app.git"]) {
+    const cwd = checkout(remote);
+    try {
+      const expected: Record<string, string | undefined> = { "gh pr view 1": undefined, "gh pr view 2 -R acme/app": "acme/app" };
+      const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected, remote);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+test("withdrawal keeps a named repository, another user withdraws, and help acts on none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const chained = "gh pr view 1; gh pr view 2 -R acme/other; git remote set-url origin https://github.com/x/y.git";
+    const commands = [chained, "gh pr view 3", "sudo -u builder git config remote.upstream.gh-resolved base",
+      "gh pr view --help", "gh pr view 4 -h"];
+    const entries = await ghTurn(cwd, commands.map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(commands.filter((command) => !command.includes("git config"))
+      .map((command) => [command, entries.get(command)?.gh_repo])),
+    { [chained]: "acme/other", "gh pr view 3": undefined, "gh pr view --help": undefined, "gh pr view 4 -h": undefined });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("GH_HOST is matched against the host an ssh alias stands for, and a help word as a value is no help request", async () => {
+  const run: ExecFileLike = async (file, args) => {
+    if (file === "git" && args[2] === "remote") return "origin\tgit@github-work:acme/app.git (fetch)\n";
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
+    if (file === "ssh") return "hostname github.acme.com\n";
+    if (file === "gh") return "dev\n";
+    return undefined;
+  };
+  const calls = ["GH_HOST=github.acme.com gh pr list", "gh pr create --title -h --body done", "gh pr create --body done -h"]
+    .map((command, at) => ({ tool_name: "bash", tool_use_id: `c${at}`, decision: "allow", tool_input: { command } }));
+  const { ghRepos } = await resolveShellFacts(calls, "/w", { execFile: run, env: { PATH: "/usr/bin" } });
+  assert.deepEqual(["c0", "c1", "c2"].map((id) => ghRepos.get(id)), ["github.acme.com/acme/app", "github.acme.com/acme/app", undefined]);
+});
+
+test("two ssh aliases for one host are one host, and a checkout on GH_HOST needs no saved login", async () => {
+  const run = (remotes: string): ExecFileLike => async (file, args) => {
+    if (file === "git" && args[2] === "remote") return remotes;
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
+    if (file === "ssh") return "hostname github.acme.com\n";
+    return undefined; // gh holds no login for any host
+  };
+  const call = (command: string) => [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command } }];
+  const aliases = "origin\tgit@github-work:acme/app.git (fetch)\npersonal\tgit@github-personal:jdoe/app.git (fetch)\n";
+  const both = await resolveShellFacts(call("GH_HOST=github.acme.com gh pr list"), "/w", { execFile: run(aliases), env: { PATH: "/usr/bin" } });
+  assert.equal(both.ghRepos.get("c1"), "github.acme.com/acme/app");
+  const ghe = "origin\thttps://ghe.corp.io/acme/app.git (fetch)\n";
+  const token = await resolveShellFacts(call("GH_HOST=ghe.corp.io GH_ENTERPRISE_TOKEN=x gh pr list"), "/w", { execFile: run(ghe), env: { PATH: "/usr/bin" } });
+  assert.equal(token.ghRepos.get("c1"), "ghe.corp.io/acme/app");
+  const unset = await resolveShellFacts(call("gh pr list"), "/w", { execFile: run(ghe), env: { PATH: "/usr/bin" } });
+  assert.equal(unset.ghRepos.get("c1"), undefined);
+});
+
+test("a repo create switch before the name, and a refused repo flag", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh repo create --public acme/new": "acme/new", "gh repo view acme/old -R acme/new": undefined,
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("gh repo steering and attestation", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const expected: Record<string, string | undefined> = {
+      "gh attestation verify build.tgz": undefined, "gh attestation verify build.tgz --repo acme/other": "acme/other",
+      "GH_REPO=acme/other gh repo view": "acme/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an unreadable, malformed or ownerless repository URL and a bare gh group send no repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const commands = ["gh pr view 'https://github.com/$ORG/r/pull/1'", "gh pr view 1 -R 'https://[x/o/r'",
+      "gh pr view https://github.com//r/pull/1", "gh pr", "gh repo"];
+    const entries = await ghTurn(cwd, commands.map((command) => [command, "allow"]));
+    assert.deepEqual(commands.map((command) => entries.get(command)?.gh_repo), commands.map(() => undefined));
+    assert.equal(entries.size, commands.length);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("GH_HOST and GH_REPO exported in the hook's environment steer gh as they steer the command", async () => {
+  const run: ExecFileLike = async (file, args) => {
+    if (file === "git" && args[2] === "remote") return "origin\tgit@github-work:acme/app.git (fetch)\n";
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
+    if (file === "ssh") return "hostname github.acme.com\n";
+    if (file === "gh") return "dev\n";
+    return undefined;
+  };
+  const calls = [{ tool_name: "bash", tool_use_id: "c0", decision: "allow", tool_input: { command: "gh pr list" } }];
+  const host = await resolveShellFacts(calls, "/w", { execFile: run, env: { PATH: "/usr/bin", GH_HOST: "github.acme.com" } });
+  const repo = await resolveShellFacts(calls, "/w", { execFile: run, env: { PATH: "/usr/bin", GH_REPO: "acme/other" } });
+  assert.deepEqual([host.ghRepos.get("c0"), repo.ghRepos.get("c0")], ["github.acme.com/acme/app", "acme/other"]);
+});
+
+test("gh ranks remote names without case, and a ghe.com tenant needs a login like any enterprise host", async () => {
+  const run = (remotes: string): ExecFileLike => async (file, args) => {
+    if (file === "git" && args[2] === "remote") return remotes;
+    if (file === "git" && args[2] === "config") return "core.repositoryformatversion 0\n";
+    if (file === "gh") return args[4] === "github.com" ? "dev\n" : "";
+    return undefined;
+  };
+  const calls = [{ tool_name: "bash", tool_use_id: "c0", decision: "allow", tool_input: { command: "gh pr view 1" } }];
+  const cased = await resolveShellFacts(calls, "/w", { execFile: run(
+    "Upstream\thttps://github.com/acme/app.git (fetch)\norigin\thttps://github.com/me/app.git (fetch)\n"), env: { PATH: "/usr/bin" } });
+  const tenant = await resolveShellFacts(calls, "/w", { execFile: run("origin\thttps://acme.ghe.com/acme/app.git (fetch)\n"),
+    env: { PATH: "/usr/bin" } });
+  assert.deepEqual([cased.ghRepos.get("c0"), tenant.ghRepos.get("c0")], ["acme/app", undefined]);
+});
+
+test("a gh action that adds a remote withdraws the checkout repository", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    for (const [action, withdraws] of [["gh repo create acme/x --source . --private", true], ["gh repo fork", true],
+      ["gh repo fork acme/app --remote", true], ["gh repo set-default -h", false]] as const) {
+      const entries = await ghTurn(cwd, [["gh pr view 1", "allow"], [action, "allow"], ["gh pr view 2 -R acme/app", "allow"]]);
+      assert.deepEqual([entries.get("gh pr view 1")?.gh_repo, entries.get("gh pr view 2 -R acme/app")?.gh_repo],
+        [withdraws ? undefined : "acme/app", "acme/app"], action);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("gh variable and secret skip the saved default", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    execFileSync("git", ["remote", "add", "backup", "https://github.com/acme-backup/app.git"], { cwd });
+    execFileSync("git", ["config", "remote.backup.gh-resolved", "base"], { cwd });
+    const expected: Record<string, string | undefined> = {
+      "gh variable list": "acme/app", "gh secret list": undefined, "gh pr list": "acme-backup/app",
+    };
+    const entries = await ghTurn(cwd, Object.keys(expected).map((command) => [command, "allow"]));
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((command) => [command, entries.get(command)?.gh_repo])), expected);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a gh-resolved lookup that fails sends no repository", async () => {
+  const run: ExecFileLike = async (file, args) => {
+    if (file === "git" && args[2] === "remote") return "origin\thttps://github.com/acme/app.git (fetch)\n";
+    return undefined; // the gh-resolved lookup timed out or failed
+  };
+  const { ghRepos } = await resolveShellFacts(
+    [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command: "gh pr view 7" } }], "/w", { execFile: run });
+  assert.equal(ghRepos.get("c1"), undefined);
+  const answered: ExecFileLike = async (file, args) => file === "git" && args[2] === "config" ? "core.repositoryformatversion 0\n" : run(file, args, { timeoutMs: 1, maxBytes: 1 });
+  const unset = await resolveShellFacts(
+    [{ tool_name: "bash", tool_use_id: "c1", decision: "allow", tool_input: { command: "gh pr view 7" } }], "/w", { execFile: answered });
+  assert.equal(unset.ghRepos.get("c1"), "acme/app");
+});
+
+test("a gh call whose repository can't be read, or that never ran, carries none", async () => {
+  const cwd = checkout("https://github.com/acme/app.git");
+  try {
+    const entries = await ghTurn(cwd, [
+      ['gh pr list -R "$(cat repo.txt)"', "allow"],
+      ['gh repo view "$(cat owner.txt)/app"', "allow"],
+      ['gh pr view "$(cat pr.txt)"', "allow"],
+      ["gh api graphql -f owner={owner} -f name=app -f query=q", "allow"],
+      ["gh pr merge 7", "deny"],
+      ["gh pr view 7", "allow"],
+      ["gh pr view 8 -R acme/app", "allow"],
+      ["git remote set-url origin https://github.com/other/app.git", "allow"],
+    ]);
+    for (const command of ['gh pr list -R "$(cat repo.txt)"', 'gh repo view "$(cat owner.txt)/app"', 'gh pr view "$(cat pr.txt)"',
+      "gh api graphql -f owner={owner} -f name=app -f query=q", "gh pr merge 7"]) {
+      assert.equal(entries.get(command)?.gh_repo, undefined, `${command}: ${JSON.stringify(entries.get(command))}`);
+    }
+    // The checkout's remote is read now, after the later change; a repository named outright stays.
+    assert.equal(entries.get("gh pr view 7")?.gh_repo, undefined);
+    assert.equal(entries.get("gh pr view 8 -R acme/app")?.gh_repo, "acme/app");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+for (const [label, remote] of [["no checkout", undefined], ["an unreadable remote", "/srv/git/app.git"],
+  ["an SSH alias nothing resolves", "git@github-personal-nowhere:acme/app.git"]] as const) {
+  test(`a gh call in ${label} carries no repository`, async () => {
+    const cwd = checkout(remote);
+    try {
+      const entries = await ghTurn(cwd, [["gh pr create --title ship --body done", "allow"],
+        ["gh api repos/{owner}/{repo}/pulls", "allow"]]);
+      for (const [command, entry] of entries) assert.equal(entry.gh_repo, undefined, `${command}: ${JSON.stringify(entry)}`);
+      assert.equal(entries.size, 2);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+}

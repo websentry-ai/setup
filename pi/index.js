@@ -1406,6 +1406,8 @@ function buildTurnLogBody(record, opts) {
       if (ts !== void 0) entry.ts = ts;
       const transfer = toolUseId === "" ? void 0 : opts?.transfers?.get(toolUseId);
       if (transfer !== void 0) entry.transfer = transfer;
+      const ghRepo = toolUseId === "" ? void 0 : opts?.ghRepos?.get(toolUseId);
+      if (ghRepo !== void 0) entry.gh_repo = ghRepo;
       return entry;
     });
   } catch {
@@ -1956,8 +1958,424 @@ import {
 import { BlockList, isIP } from "node:net";
 import { homedir as homedir2, tmpdir as tmpdir2, userInfo } from "node:os";
 import { basename, delimiter as delimiter2, dirname as dirname3, isAbsolute as isAbsolute3, join as join6, normalize, sep } from "node:path";
+
+// packages/core/src/ghRepo.ts
+var REPO_SCOPED = /* @__PURE__ */ new Set([
+  "pr",
+  "issue",
+  "repo",
+  "run",
+  "workflow",
+  "release",
+  "label",
+  "cache",
+  "secret",
+  "variable",
+  "browse",
+  "ruleset",
+  "attestation"
+]);
+var SWITCH_OPTIONS = /* @__PURE__ */ new Set(["--help", "--version"]);
+var SWITCHES = /* @__PURE__ */ new Set([
+  "--web",
+  "--draft",
+  "--fill",
+  "--fill-first",
+  "--fill-verbose",
+  "--yes",
+  "--comments",
+  "--approve",
+  "--request-changes",
+  "--squash",
+  "--merge",
+  "--rebase",
+  "--auto",
+  "--disable-auto",
+  "--admin",
+  "--delete-branch",
+  "--detach",
+  "--force",
+  "--undo",
+  "--dry-run",
+  "--editor",
+  "--watch",
+  "--exit-status",
+  "--log",
+  "--log-failed",
+  "--verbose",
+  "--prerelease",
+  "--latest",
+  "--clobber",
+  "--public",
+  "--private",
+  "--internal",
+  "--push",
+  "--add-readme",
+  "--disable-issues",
+  "--disable-wiki",
+  "--include-all-branches",
+  "--clone"
+]);
+var SHORT_SWITCHES = {
+  "pr merge": ["-s", "-m", "-r", "-d"],
+  "pr review": ["-a", "-r", "-c", "--comment"]
+};
+var TEXT_OPTIONS = /* @__PURE__ */ new Set([
+  "--title",
+  "-t",
+  "--body",
+  "-b",
+  "--body-file",
+  "-F",
+  "--notes",
+  "--subject",
+  "-f",
+  "--raw-field",
+  "--field",
+  "-H",
+  "--header",
+  "--input",
+  "-q",
+  "--jq",
+  "--template",
+  "-X",
+  "--method",
+  "-p",
+  "--preview",
+  "--cache"
+]);
+var API_FIELDS = { "-F": true, "--field": true, "-f": false, "--raw-field": false };
+var PLACEHOLDERS2 = ["{owner}", "{repo}"];
+var OFF_REPO = {
+  secret: ["--org", "-o", "--user", "-u"],
+  variable: ["--org", "-o"],
+  ruleset: ["--org", "-o"]
+};
+var OFF_REPO_VALUES = /* @__PURE__ */ new Set([
+  ...TEXT_OPTIONS,
+  "-e",
+  "--env",
+  "-r",
+  "--repos",
+  "-a",
+  "--app",
+  "-v",
+  "--visibility"
+]);
+var REPOSITORY_QUERY = /\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)/;
+var GRAPHQL_TEXT = /"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*/g;
+var NAME = /^[A-Za-z0-9_.-]+$/;
+var URL_SCHEMES = /* @__PURE__ */ new Set(["https", "http", "ssh", "git", "ftp", "ftps"]);
+var REMOTE_ORDER = ["upstream", "github", "origin"];
+var URL_OPERANDS = /* @__PURE__ */ new Set(["pr", "issue", "repo"]);
+var SUBSTITUTED = "\0";
+function word(value) {
+  const text = (value ?? "").trim().slice(0, 255);
+  return text === "" || text.includes("$") || /[\s\x00-\x1f]/.test(text) ? void 0 : text;
+}
+function option(args, names, attached) {
+  let raw;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (TEXT_OPTIONS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (names.includes(arg) && i + 1 < args.length) {
+      raw = args[++i];
+      continue;
+    }
+    for (const name of names) {
+      if (arg.startsWith(`${name}=`)) {
+        raw = arg.slice(name.length + 1);
+        break;
+      }
+      if (attached && name.length === 2 && arg.startsWith(name) && arg.length > 2) {
+        raw = arg.slice(2);
+        break;
+      }
+    }
+  }
+  if (raw === void 0) return [void 0, true];
+  const value = word(raw);
+  return value === void 0 ? [void 0, false] : [value, true];
+}
+function subcommand(args) {
+  for (let i = 0; i < args.length; ) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg.startsWith("-")) {
+      const takes = !arg.includes("=") && !SWITCH_OPTIONS.has(arg) && (arg.startsWith("--") || arg.length === 2);
+      i += takes ? 2 : 1;
+      continue;
+    }
+    return [arg, args.slice(i + 1)];
+  }
+  return ["", []];
+}
+function urlParts(url) {
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/.exec(url.trim());
+  return match === null ? void 0 : [match[1].toLowerCase(), match[2], match[3]];
+}
+function hostOf(url) {
+  const text = url.trim().replace(/\/+$/, "");
+  if (text.includes("://")) {
+    const parts = urlParts(text);
+    if (parts === void 0 || !URL_SCHEMES.has(parts[0])) return void 0;
+    return word(((parts[1].split("@").pop() ?? "").split(":")[0] ?? "").toLowerCase());
+  }
+  if (text.includes(":") && !text.startsWith("/")) return word((text.split(":")[0] ?? "").split("@").pop());
+  return void 0;
+}
+function remoteRepoOf(url) {
+  const text = url.trim().replace(/\/+$/, "");
+  const path = text.includes("://") ? urlParts(text)?.[2] : text.includes(":") && !text.startsWith("/") ? text.slice(text.indexOf(":") + 1) : void 0;
+  const parts = (path ?? "").split("/").filter(Boolean);
+  if (parts.length < 2) return void 0;
+  const owner = parts.at(-2);
+  const name = parts.at(-1).replace(/\.git$/, "");
+  return word(`${owner}/${name}`) === void 0 ? void 0 : [owner, name];
+}
+async function namedRepo(named, defaultHost) {
+  let host;
+  let parts;
+  if (named.includes("://")) {
+    if (/[[\]]/.test(urlParts(named)?.[1] ?? "")) return void 0;
+    host = hostOf(named);
+    parts = (urlParts(named)?.[2] ?? "").split("/").slice(1, 3);
+    if (parts.length === 2) parts[1] = parts[1].replace(/\.git$/, "");
+  } else {
+    parts = named.split("/");
+    host = parts.length === 3 ? parts.shift() : await defaultHost();
+  }
+  return host && parts.length === 2 && parts.every(Boolean) ? [host, parts[0], parts[1]] : void 0;
+}
+function repoText([host, owner, name]) {
+  if (!NAME.test(owner) || !NAME.test(name) || word(host) === void 0) return void 0;
+  return host.toLowerCase() === "github.com" ? `${owner}/${name}` : `${host}/${owner}/${name}`;
+}
+function callRepo(args, env) {
+  const [repo, known] = option(args, ["-R", "--repo"], true);
+  if (repo !== void 0 || !known) return [repo, known];
+  const group = subcommand(args)[0];
+  if (!REPO_SCOPED.has(group)) return [void 0, true];
+  const switches = /* @__PURE__ */ new Set([...SWITCHES, ...SHORT_SWITCHES[args.slice(0, 2).join(" ")] ?? []]);
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at];
+    const before = at > 0 ? args[at - 1] : "";
+    if (arg.startsWith("-")) continue;
+    if (before.startsWith("-") && !before.includes("=") && !switches.has(before)) {
+      if (arg.includes("://") && !TEXT_OPTIONS.has(before)) return [void 0, false];
+      continue;
+    }
+    if (arg.includes(SUBSTITUTED)) {
+      if (URL_OPERANDS.has(group)) return [void 0, false];
+      continue;
+    }
+    if (arg.includes("://")) {
+      if (hostOf(arg) !== void 0) return [word(arg), word(arg) !== void 0];
+      continue;
+    }
+    const parts = arg.split("/");
+    const whole = parts.every(Boolean);
+    if (group === "repo" && whole && (parts.length === 2 && !parts[0].includes(".") || parts.length === 3 && parts[0].includes("."))) return [word(arg), true];
+  }
+  return env("GH_REPO");
+}
+var REPO_OPERAND = /* @__PURE__ */ new Set([
+  "view",
+  "delete",
+  "archive",
+  "unarchive",
+  "edit",
+  "sync",
+  "clone",
+  "fork",
+  "set-default"
+]);
+var REPO_SWITCHES = /* @__PURE__ */ new Set([
+  "-w",
+  "--web",
+  "-y",
+  "--yes",
+  "--clone",
+  "--remote",
+  "--default-branch-only",
+  "--force",
+  "-v",
+  "--view",
+  "--unset",
+  "--confirm"
+]);
+var REPO_VALUES = /* @__PURE__ */ new Set([
+  "-b",
+  "--branch",
+  "--json",
+  "-q",
+  "--jq",
+  "-t",
+  "--template",
+  "-s",
+  "--source",
+  "--remote-name",
+  "--org",
+  "--fork-name",
+  "--upstream-remote-name",
+  "-d",
+  "--description",
+  "-h",
+  "--homepage",
+  "--add-topic",
+  "--remove-topic",
+  "--default-branch",
+  "--visibility"
+]);
+function looksUpRepository(query) {
+  const selected = query.replace(GRAPHQL_TEXT, " ");
+  return !selected.includes('"') && !/@\s*(?:skip|include)\b/.test(selected) && REPOSITORY_QUERY.test(selected);
+}
+function repoOperand(rest) {
+  let unplaced = false;
+  let literal = false;
+  for (let at = 0; at < rest.length; at++) {
+    const arg = rest[at];
+    const before = at > 0 ? rest[at - 1] : "";
+    if (literal) {
+    } else if (arg === "--") {
+      literal = true;
+      continue;
+    } else if (arg.startsWith("-")) {
+      continue;
+    } else if (before.startsWith("-") && !before.includes("=") && !REPO_SWITCHES.has(before)) {
+      unplaced ||= !REPO_VALUES.has(before);
+      continue;
+    }
+    if (arg.includes(SUBSTITUTED) || !arg.includes("/")) return [void 0, false];
+    return [word(arg), word(arg) !== void 0];
+  }
+  return [void 0, !unplaced];
+}
+function movesCheckout(args) {
+  const [group, after] = subcommand(args);
+  const [action, rest] = subcommand(after);
+  if (group !== "repo" || args.includes("--help")) return false;
+  if (action === "set-default") return !rest.some((arg) => ["-v", "--view", "-h"].includes(arg));
+  if (action === "create") return rest.some((arg) => arg === "-s" || arg === "--source" || arg.startsWith("-s") || arg.startsWith("--source="));
+  return action === "fork" && (repoOperand(rest)[0] === void 0 || rest.some((arg) => arg === "--remote" || arg.startsWith("--remote=")));
+}
+function onCheckout(args) {
+  const [group, after] = subcommand(args);
+  const action = subcommand(after)[0];
+  if ((OFF_REPO[group] ?? []).some((option2) => args.some((arg, at) => (arg === option2 || arg.startsWith(option2.startsWith("--") ? `${option2}=` : option2)) && !(at > 0 && OFF_REPO_VALUES.has(args[at - 1]))))) return false;
+  return REPO_SCOPED.has(group) && group !== "attestation" && (action !== "" || group === "browse") && !(group === "repo" && ["list", "create", "clone", "gitignore", "license"].includes(action));
+}
+function checkoutRemotes(remotes) {
+  const urls = /* @__PURE__ */ new Map();
+  for (const line of (remotes ?? "").split(/\r?\n/)) {
+    const tab = line.indexOf("	");
+    if (tab < 0 || !line.endsWith(" (fetch)")) continue;
+    const name = line.slice(0, tab);
+    if (!urls.has(name)) urls.set(name, line.slice(tab + 1, -" (fetch)".length));
+  }
+  const rank = (name) => {
+    const at = REMOTE_ORDER.indexOf(name.toLowerCase());
+    return at < 0 ? REMOTE_ORDER.length : at;
+  };
+  const ordered = [...urls.keys()].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+  return ordered.map((name) => [name, urls.get(name)]);
+}
+function remoteParts(url) {
+  const host = hostOf(url);
+  if (host === void 0) return void 0;
+  return [host, !url.includes("://") || url.trim().startsWith("ssh://"), remoteRepoOf(url)];
+}
+async function apiRepo(args, after, env, checkout, defaultHost) {
+  const fields = /* @__PURE__ */ new Map();
+  const typedValues = [];
+  let endpoint2;
+  for (let at = 0; at < after.length; at++) {
+    const arg = after[at];
+    const before = at > 0 ? after[at - 1] : "";
+    let typed;
+    let field;
+    if (before in API_FIELDS) [typed, field] = [API_FIELDS[before], arg];
+    else if (["--field", "--raw-field"].includes(arg.split("=")[0]) && arg.includes("=")) {
+      [typed, field] = [arg.startsWith("--field"), arg.slice(arg.indexOf("=") + 1)];
+    } else if (["-f", "-F"].includes(arg.slice(0, 2)) && arg.length > 2) [typed, field] = [arg[1] === "F", arg.slice(2)];
+    else {
+      if (endpoint2 === void 0 && !arg.startsWith("-") && !TEXT_OPTIONS.has(before) && before !== "--hostname") endpoint2 = arg;
+      continue;
+    }
+    const eq = field.indexOf("=");
+    const [key, value] = eq < 0 ? [field, ""] : [field.slice(0, eq), field.slice(eq + 1)];
+    if (typed) typedValues.push(value);
+    if (["owner", "name", "query", "operationName"].includes(key)) fields.set(key, [value, typed]);
+  }
+  const host = await apiHost(args, defaultHost);
+  if (!host) return void 0;
+  const hasMark = (text) => PLACEHOLDERS2.some((mark) => text.includes(mark));
+  const templated = endpoint2 !== void 0 && hasMark(endpoint2);
+  let base;
+  let fromCheckout = false;
+  if (templated || typedValues.some(hasMark)) {
+    const [named, known] = env("GH_REPO");
+    if (!known) return void 0;
+    [base, fromCheckout] = named ? [await namedRepo(named, defaultHost), false] : [await checkout("resolved"), true];
+    if (base === void 0 || base[0].toLowerCase() !== host.toLowerCase()) return void 0;
+  }
+  const fill = ([value, typed]) => typed && base ? value.replaceAll("{owner}", base[1]).replaceAll("{repo}", base[2]) : value;
+  let repo;
+  const owner = fields.get("owner");
+  const name = fields.get("name");
+  if (templated) repo = endpointRepo(fill([endpoint2, true]), host);
+  else if (endpoint2 === "graphql" && owner !== void 0 && name !== void 0 && !fields.has("operationName") && !after.some((arg) => arg === "--input" || arg.startsWith("--input=")) && looksUpRepository(fields.get("query")?.[0] ?? "")) {
+    repo = repoText([host, fill(owner), fill(name)]);
+  }
+  return repo === void 0 ? void 0 : [repo, fromCheckout];
+}
+function endpointRepo(endpoint2, host) {
+  const parts = endpoint2.split("?")[0].replace(/^\/+|\/+$/g, "").split("/");
+  return parts.length >= 3 && parts[0] === "repos" ? repoText([host, parts[1], parts[2]]) : void 0;
+}
+async function apiHost(args, defaultHost) {
+  const [host, known] = option(args, ["--hostname"], false);
+  if (host !== void 0 || !known) return host;
+  return defaultHost();
+}
+async function ghRepoOf(args, env, checkout, signedIn2) {
+  const defaultHost = async () => {
+    const [host, known2] = env("GH_HOST");
+    if (!known2 || host !== void 0) return host;
+    return await signedIn2() ? "github.com" : void 0;
+  };
+  const [group, after] = subcommand(args);
+  const [action, rest] = subcommand(after);
+  const helps = group === "auth" || group === "repo" && ["create", "edit"].includes(action) ? ["--help"] : ["--help", "-h"];
+  if (args.some((arg, at) => helps.includes(arg) && !(at > 0 && TEXT_OPTIONS.has(args[at - 1])))) return void 0;
+  if (group === "api") return apiRepo(args, after, env, checkout, defaultHost);
+  const [operand, known] = group === "repo" && REPO_OPERAND.has(action) ? repoOperand(rest) : [void 0, true];
+  if (!known || group === "repo" && REPO_OPERAND.has(action) && rest.some((arg) => arg === "-R" || arg === "--repo" || arg.startsWith("-R") || arg.startsWith("--repo="))) return void 0;
+  let [named, readable] = operand !== void 0 ? [operand, true] : group === "repo" && !REPO_OPERAND.has(action) && action !== "create" ? option(args, ["-R", "--repo"], true) : callRepo(args, (name) => name === "GH_REPO" ? [void 0, true] : env(name));
+  if (readable && named === void 0 && onCheckout(args) && !(group === "repo" && REPO_OPERAND.has(action))) {
+    [named, readable] = env("GH_REPO");
+  }
+  if (!readable) return void 0;
+  if (named !== void 0) {
+    const repo2 = await namedRepo(named, defaultHost);
+    const text2 = repo2 === void 0 ? void 0 : repoText(repo2);
+    return text2 === void 0 ? void 0 : [text2, false];
+  }
+  const repo = onCheckout(args) ? await checkout(group === "secret" ? "single" : group === "variable" ? "named" : "resolved") : void 0;
+  const text = repo === void 0 ? void 0 : repoText(repo);
+  return text === void 0 ? void 0 : [text, true];
+}
+
+// packages/core/src/transfer.ts
 var ALLOWED_RUNS = [
   ["ssh", "-G"],
+  ["git", "-C"],
+  ["gh", "config", "get", "-h"],
   ["powershell", "-NoProfile", "-NonInteractive", "-Command"],
   ["scutil", "--dns"]
 ];
@@ -2006,13 +2424,13 @@ var UNKNOWN_ENV = "\0unknown";
 var ALLEXPORT = "\0allexport";
 var ERREXIT = "\0errexit";
 var PIPEFAIL = "\0pipefail";
-var SUBSTITUTED = "\0";
-var CONFIG_UNKNOWN = ["-F", SUBSTITUTED];
+var SUBSTITUTED2 = "\0";
+var CONFIG_UNKNOWN = ["-F", SUBSTITUTED2];
 var platform = { windows: process.platform === "win32" };
 var BRACE_MARKS = { "{": "", ",": "", "}": "" };
 var LITERAL_TILDE = "";
-function unmark(word) {
-  return word.replace(/[\x01-\x03]/g, (mark) => "{,}"[mark.charCodeAt(0) - 1]);
+function unmark(word2) {
+  return word2.replace(/[\x01-\x03]/g, (mark) => "{,}"[mark.charCodeAt(0) - 1]);
 }
 var TOOLS = {
   curl: "curl",
@@ -2261,6 +2679,12 @@ async function run(argv, state, keepMs = 0) {
     if (remaining <= 0) return void 0;
     let [file, ...args] = argv;
     if (file === void 0) return void 0;
+    if (file === "git" && !(args.length === 4 && args[2] === "remote" && args[3] === "-v") && !(args.length === 5 && args[2] === "config" && args[3] === "--get-regexp" && args[4] === GH_RESOLVED)) {
+      return void 0;
+    }
+    if (file === "gh" && !(args.length === 5 && args[4] === "user" && /^[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?$/.test(args[3] ?? ""))) {
+      return void 0;
+    }
     if (file === "ssh" && args[0] === "-G") {
       folder = mkdtempSync(join6(tmpdir2(), "unbound-ssh-"));
       const end2 = argv.indexOf("--");
@@ -2329,8 +2753,8 @@ function expanded(body) {
       i++;
     } else if (body.startsWith("$(", i) || body[i] === "`") {
       i = body[i] === "$" ? parenEnd(body, i + 2) : backtickEnd(body, i + 1);
-      if (i < 0) return body.slice(0, at) + SUBSTITUTED;
-      out += SUBSTITUTED;
+      if (i < 0) return body.slice(0, at) + SUBSTITUTED2;
+      out += SUBSTITUTED2;
     } else {
       out += body[i];
     }
@@ -2340,25 +2764,25 @@ function expanded(body) {
 function readWord(text, start) {
   let i = start;
   while (i < text.length && (text[i] === " " || text[i] === "	")) i++;
-  let word = "";
+  let word2 = "";
   let quote;
   for (; i < text.length; i++) {
     const ch = text[i];
     if (quote !== void 0) {
       if (ch === quote) quote = void 0;
-      else if (ch === "\\" && quote === '"' && i + 1 < text.length) word += text[++i];
-      else word += ch;
+      else if (ch === "\\" && quote === '"' && i + 1 < text.length) word2 += text[++i];
+      else word2 += ch;
     } else if (ch === "'" || ch === '"') {
       quote = ch;
     } else if (ch === "\\" && i + 1 < text.length) {
-      word += text[++i];
+      word2 += text[++i];
     } else if (" 	\r\n;&|<>()".includes(ch)) {
       break;
     } else {
-      word += ch;
+      word2 += ch;
     }
   }
-  return [word, i];
+  return [word2, i];
 }
 var arithmeticEnds = /* @__PURE__ */ new Map();
 function arithmeticEnd(text, start) {
@@ -2407,7 +2831,7 @@ function parenEnd(text, start) {
   let quote;
   const cases = [];
   const heredocs = [];
-  let word = "";
+  let word2 = "";
   let last = "";
   let atStart = true;
   for (let i = start; i < text.length; i++) {
@@ -2416,10 +2840,10 @@ function parenEnd(text, start) {
       if (ch === "'") quote = void 0;
     } else if (ch === "\\") {
       i++;
-      word += "\0";
+      word2 += "\0";
     } else if (ch === "`" && backtickEnd(text, i + 1) > 0) {
       i = backtickEnd(text, i + 1);
-      word += "\0";
+      word2 += "\0";
     } else if (quote === '"') {
       if (ch === '"') quote = void 0;
       else if (text.startsWith("$(", i)) {
@@ -2428,24 +2852,24 @@ function parenEnd(text, start) {
       }
     } else if (ch === "'" || ch === '"') {
       quote = ch;
-      word += "\0";
-    } else if (text.startsWith("((", i) && (atStart || last === "for") && (word === "" || word === "for" || LEADING_WORDS.has(word)) && arithmeticEnd(text, i + 1) > 0) {
+      word2 += "\0";
+    } else if (text.startsWith("((", i) && (atStart || last === "for") && (word2 === "" || word2 === "for" || LEADING_WORDS.has(word2)) && arithmeticEnd(text, i + 1) > 0) {
       i = arithmeticEnd(text, i + 1);
-      word += "\0";
+      word2 += "\0";
     } else if (text.startsWith("$((", i) && arithmeticEnd(text, i + 2) > 0) {
       i = arithmeticEnd(text, i + 2);
-      word += "\0";
-    } else if (ch === "#" && word === "") {
+      word2 += "\0";
+    } else if (ch === "#" && word2 === "") {
       i = text.indexOf("\n", i) - 1;
       if (i < 0) return -1;
     } else if (!" 	\r\n;&|()<>".includes(ch)) {
-      word += ch;
+      word2 += ch;
     } else {
-      if (word !== "") {
-        atStart = caseWord(word, atStart, cases);
-        last = word;
+      if (word2 !== "") {
+        atStart = caseWord(word2, atStart, cases);
+        last = word2;
       }
-      word = "";
+      word2 = "";
       if (text.startsWith("<<<", i)) {
         i += 2;
       } else if (text.startsWith("<<", i)) {
@@ -2482,11 +2906,11 @@ function heredocsEnd(text, start, heredocs) {
   }
   return i;
 }
-function caseWord(word, atStart, cases) {
-  if (word === "case" && atStart) cases.push("head");
-  else if (word === "in" && cases.at(-1) === "head") cases[cases.length - 1] = "pattern";
-  else if (word === "esac" && cases.length > 0 && cases.at(-1) !== "head") cases.pop();
-  else return LEADING_WORDS.has(word);
+function caseWord(word2, atStart, cases) {
+  if (word2 === "case" && atStart) cases.push("head");
+  else if (word2 === "in" && cases.at(-1) === "head") cases[cases.length - 1] = "pattern";
+  else if (word2 === "esac" && cases.length > 0 && cases.at(-1) !== "head") cases.pop();
+  else return LEADING_WORDS.has(word2);
   return false;
 }
 function arithmeticParts(text) {
@@ -2626,7 +3050,7 @@ var Lexer = class _Lexer {
     } else if (ch === "$" && text[i + 1] === "'") {
       const found = ansiC(text, i + 2);
       if (found === void 0) return false;
-      for (const c of found[0]) this.word += c < "" ? SUBSTITUTED : this.literal(c);
+      for (const c of found[0]) this.word += c < "" ? SUBSTITUTED2 : this.literal(c);
       [this.inWord, this.i] = [true, found[1]];
     } else if (ch === "'" || ch === '"') {
       this.quote = ch;
@@ -2650,7 +3074,7 @@ var Lexer = class _Lexer {
     } else if (ch === " " || ch === "	" || ch === "\r") {
       this.endWord();
     } else if (ch === "~" && this.inWord && this.word === "") {
-      this.word += SUBSTITUTED;
+      this.word += SUBSTITUTED2;
     } else {
       this.word += this.mark(ch);
       this.inWord = true;
@@ -2695,7 +3119,7 @@ var Lexer = class _Lexer {
       this.items.push(...items);
       this.marker(")");
     }
-    this.word += SUBSTITUTED;
+    this.word += SUBSTITUTED2;
     this.inWord = true;
     this.i = end2;
     return true;
@@ -2857,29 +3281,29 @@ var Lexer = class _Lexer {
   endWord() {
     if (!this.inWord) return;
     const marked = this.word;
-    const word = unmark(marked);
+    const word2 = unmark(marked);
     const state = this.cases.at(-1);
     this.word = "";
     this.inWord = false;
     this.param = 0;
     this.dollar = -1;
     const atStart = this.argv.every((w) => LEADING_WORDS.has(w));
-    if (word === "-p" && this.argv.at(-1) === "time" && atStart) return;
+    if (word2 === "-p" && this.argv.at(-1) === "time" && atStart) return;
     if (state === "head") {
-      if (word === "in") this.cases[this.cases.length - 1] = "pattern";
+      if (word2 === "in") this.cases[this.cases.length - 1] = "pattern";
     } else if (state === "pattern") {
-      if (word === "esac") this.esac();
-    } else if (word === "case" && atStart) {
+      if (word2 === "esac") this.esac();
+    } else if (word2 === "case" && atStart) {
       this.flush();
       this.marker("case", this.before);
       this.cases.push("head");
-    } else if (word === "esac" && atStart && state === "body") {
+    } else if (word2 === "esac" && atStart && state === "body") {
       this.esac();
-    } else if (word === "do" && this.loopHeader()) {
+    } else if (word2 === "do" && this.loopHeader()) {
       this.endCommand(";");
-      this.argv.push(word);
-    } else if (isAssignment(word) && this.argv.every((w) => isAssignment(w) || LEADING_WORDS.has(w))) {
-      this.argv.push(word);
+      this.argv.push(word2);
+    } else if (isAssignment(word2) && this.argv.every((w) => isAssignment(w) || LEADING_WORDS.has(w))) {
+      this.argv.push(word2);
     } else {
       const expanded2 = braces(marked).map(unmark);
       this.argv.push(...expanded2.length === 1 ? expanded2 : expanded2.filter((w) => w !== ""));
@@ -2935,34 +3359,34 @@ var Lexer = class _Lexer {
     this.io = [];
   }
 };
-function braces(word) {
-  for (let start = word.indexOf(""); start >= 0; start = word.indexOf("", start + 1)) {
+function braces(word2) {
+  for (let start = word2.indexOf(""); start >= 0; start = word2.indexOf("", start + 1)) {
     let depth = 0;
     let end2 = -1;
     const commas = [];
-    for (let j = start; j < word.length && end2 < 0; j++) {
-      if (word[j] === "") depth++;
-      else if (word[j] === "") depth--;
-      if (word[j] === "" && depth === 1) commas.push(j);
+    for (let j = start; j < word2.length && end2 < 0; j++) {
+      if (word2[j] === "") depth++;
+      else if (word2[j] === "") depth--;
+      if (word2[j] === "" && depth === 1) commas.push(j);
       if (depth === 0) end2 = j;
     }
     if (end2 < 0) continue;
     const bounds = [start, ...commas, end2];
-    const parts = commas.length > 0 ? bounds.slice(1).map((bound, k) => word.slice(bounds[k] + 1, bound)) : sequence(word.slice(start + 1, end2));
+    const parts = commas.length > 0 ? bounds.slice(1).map((bound, k) => word2.slice(bounds[k] + 1, bound)) : sequence(word2.slice(start + 1, end2));
     if (parts === void 0) continue;
-    const tails = braces(word.slice(end2 + 1));
+    const tails = braces(word2.slice(end2 + 1));
     const out = [];
     for (const whole of parts) {
       for (const part of braces(whole)) {
         for (const tail of tails) {
           if (out.length >= MAX_WORDS) return out;
-          out.push(word.slice(0, start) + part + tail);
+          out.push(word2.slice(0, start) + part + tail);
         }
       }
     }
     return out;
   }
-  return [word];
+  return [word2];
 }
 function sequence(body) {
   const match = /^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?$/.exec(body);
@@ -2986,8 +3410,8 @@ function words(text) {
 }
 function envValue(env, processEnv, key) {
   if (key in env) return env[key];
-  if (UNKNOWN_ENV in env) return SUBSTITUTED;
-  return CLEAN_ENV in env || !processEnv[key] ? "" : SUBSTITUTED;
+  if (UNKNOWN_ENV in env) return SUBSTITUTED2;
+  return CLEAN_ENV in env || !processEnv[key] ? "" : SUBSTITUTED2;
 }
 function isAssignment(token) {
   const eq = token.indexOf("=");
@@ -2998,12 +3422,12 @@ function appends(argv, shell) {
   const out = [...argv];
   const bare = argv.every(isAssignment);
   for (let i = 0; i < out.length && isAssignment(out[i]); i++) {
-    const word = out[i];
-    let name = word.slice(0, word.indexOf("="));
-    let value = word.slice(word.indexOf("=") + 1);
+    const word2 = out[i];
+    let name = word2.slice(0, word2.indexOf("="));
+    let value = word2.slice(word2.indexOf("=") + 1);
     if (name.endsWith("+")) {
       name = name.slice(0, -1);
-      value = (bare ? given.get(name) ?? variable(shell, name)[0] ?? "" : SUBSTITUTED) + value;
+      value = (bare ? given.get(name) ?? variable(shell, name)[0] ?? "" : SUBSTITUTED2) + value;
       out[i] = `${name}=${value}`;
     }
     given.set(name, value);
@@ -3018,9 +3442,9 @@ function cdWords(args) {
   const folders = [...args];
   let letters = "";
   while (folders[0]?.startsWith("-") && folders[0] !== "-") {
-    const option = folders.shift();
-    if (option === "--") break;
-    letters += option.slice(1);
+    const option2 = folders.shift();
+    if (option2 === "--") break;
+    letters += option2.slice(1);
   }
   return [letters, folders];
 }
@@ -3038,17 +3462,17 @@ function cdTarget(args, cwd, shell, given) {
   const folder = [...landed][0];
   return folder === void 0 ? [void 0, void 0] : [folder, 0];
 }
-function tilde(word, shell) {
-  if (word.startsWith(LITERAL_TILDE)) return `~${word.slice(1)}`;
-  if (!word.startsWith("~")) return word;
-  const head = word.split("/")[0];
+function tilde(word2, shell) {
+  if (word2.startsWith(LITERAL_TILDE)) return `~${word2.slice(1)}`;
+  if (!word2.startsWith("~")) return word2;
+  const head = word2.split("/")[0];
   const home = head === "~" ? variable(shell, "HOME")[0] : void 0;
-  const known = !!home && !home.includes("$") && !home.includes(SUBSTITUTED);
-  return (known ? home : SUBSTITUTED) + word.slice(head.length);
+  const known = !!home && !home.includes("$") && !home.includes(SUBSTITUTED2);
+  return (known ? home : SUBSTITUTED2) + word2.slice(head.length);
 }
-function assignedTilde(word, shell) {
-  const at = word.indexOf("=");
-  return `${word.slice(0, at + 1)}${word.slice(at + 1).split(":").map((part) => tilde(part, shell)).join(":")}`;
+function assignedTilde(word2, shell) {
+  const at = word2.indexOf("=");
+  return `${word2.slice(0, at + 1)}${word2.slice(at + 1).split(":").map((part) => tilde(part, shell)).join(":")}`;
 }
 var READERS = ["read", "mapfile", "readarray", "getopts", "printf"];
 function readNames(name, args) {
@@ -3060,7 +3484,7 @@ function readNames(name, args) {
   return /* @__PURE__ */ new Set([...names, name === "read" ? "REPLY" : "MAPFILE"]);
 }
 function cdPath(folders, shell, given) {
-  const known = (value) => !!value && !value.includes("$") && !value.includes(SUBSTITUTED);
+  const known = (value) => !!value && !value.includes("$") && !value.includes(SUBSTITUTED2);
   const folder = folders[0];
   if (folder === void 0) {
     const home = "HOME" in given ? given.HOME : variable(shell, "HOME")[0];
@@ -3068,7 +3492,7 @@ function cdPath(folders, shell, given) {
   }
   const cdpath = "CDPATH" in given ? given.CDPATH : variable(shell, "CDPATH")[0];
   const searched = !!cdpath && folder !== "-" && !folder.startsWith("/") && !folder.startsWith("~") && ![".", ".."].includes(folder.split("/")[0]);
-  if (searched || [..."$*?[", SUBSTITUTED].some((c) => folder.includes(c))) return void 0;
+  if (searched || [..."$*?[", SUBSTITUTED2].some((c) => folder.includes(c))) return void 0;
   return folder.startsWith("~") ? `./${folder}` : folder;
 }
 function isFile(path) {
@@ -3111,8 +3535,8 @@ function namedSegments(list) {
     const first = argv.find((w) => !isAssignment(w));
     const name = first === void 0 ? void 0 : programName(first);
     if (name === void 0 || LOOKS.has(name)) continue;
-    for (const word of argv) {
-      const segments = word.split("/").filter((segment) => segment !== "");
+    for (const word2 of argv) {
+      const segments = word2.split("/").filter((segment) => segment !== "");
       for (const segment of MAKES_PARENTS.has(name) ? segments : segments.slice(-1)) names.add(segment);
     }
   }
@@ -3227,21 +3651,21 @@ function changes(shell, saved) {
 function forget(shell, names) {
   for (const name of names) {
     if (name === "") shell.cwd = void 0;
-    else shell.vars[name] = [SUBSTITUTED, void 0];
+    else shell.vars[name] = [SUBSTITUTED2, void 0];
   }
 }
 function variable(shell, name) {
   const set = shell.vars[name];
   if (set !== void 0) return set;
-  if (UNKNOWN_ENV in shell.vars) return [SUBSTITUTED, void 0];
+  if (UNKNOWN_ENV in shell.vars) return [SUBSTITUTED2, void 0];
   const inherited = !(CLEAN_ENV in shell.vars) && shell.processEnv[name] !== void 0;
-  const value = name === "HOME" || name === "CDPATH" ? shell.processEnv[name] : SUBSTITUTED;
+  const value = name === "HOME" || name === "CDPATH" ? shell.processEnv[name] : SUBSTITUTED2;
   return [inherited ? value : void 0, inherited];
 }
 function exportedEnv(shell) {
   const env = {};
   for (const [name, [value, exported]] of Object.entries(shell.vars)) {
-    env[name] = exported === void 0 ? SUBSTITUTED : exported && value !== void 0 ? value : "";
+    env[name] = exported === void 0 ? SUBSTITUTED2 : exported && value !== void 0 ? value : "";
   }
   return env;
 }
@@ -3455,34 +3879,34 @@ function jump(name, args, shell) {
   if (name === "continue") frame.continued = frame.continued === true || sure ? true : void 0;
 }
 function keyword(argv, item, shell) {
-  const [word = "", ...rest] = argv;
+  const [word2 = "", ...rest] = argv;
   const { frames } = shell;
-  if (word === "{" || word === "if" || LOOPS.includes(word)) {
-    openFrame(word, shell.pipe.runs, shell, { kind: "cmd", argv, before: "", after: item.after, io: item.io });
-    if (LOOPS.includes(word)) {
+  if (word2 === "{" || word2 === "if" || LOOPS.includes(word2)) {
+    openFrame(word2, shell.pipe.runs, shell, { kind: "cmd", argv, before: "", after: item.after, io: item.io });
+    if (LOOPS.includes(word2)) {
       const frame = frames.at(-1);
-      [frame.iterates, frame.repeats, frame.forever, frame.counter] = loop(word, rest, shell);
+      [frame.iterates, frame.repeats, frame.forever, frame.counter] = loop(word2, rest, shell);
       touched(frame, loopCommands(frame, shell, shell.ends.get(`${shell.at},${item.argv.length - argv.length}`)?.[1]));
-      const name = word === "for" || word === "select" ? rest[0] ?? "" : "";
+      const name = word2 === "for" || word2 === "select" ? rest[0] ?? "" : "";
       if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && frame.iterates !== false) {
-        shell.vars[name] = [SUBSTITUTED, autoExport(shell, variable(shell, name)[1])];
+        shell.vars[name] = [SUBSTITUTED2, autoExport(shell, variable(shell, name)[1])];
       }
     }
-    return word === "for" || word === "select" ? [] : rest;
+    return word2 === "for" || word2 === "select" ? [] : rest;
   }
-  if (word === "!" || word === "function" || word === "time") {
-    if (word === "!") shell.pipe.negate = !shell.pipe.negate;
-    else if (word === "function") shell.function = rest[0] ?? "";
+  if (word2 === "!" || word2 === "function" || word2 === "time") {
+    if (word2 === "!") shell.pipe.negate = !shell.pipe.negate;
+    else if (word2 === "function") shell.function = rest[0] ?? "";
     shell.pipe.leading = true;
-    return word === "function" ? rest.slice(1) : rest;
+    return word2 === "function" ? rest.slice(1) : rest;
   }
-  if (word === "}" || word === "fi" || word === "done") {
-    const frame = pop(frames, word === "}" ? ["{"] : word === "fi" ? ["if"] : LOOPS);
+  if (word2 === "}" || word2 === "fi" || word2 === "done") {
+    const frame = pop(frames, word2 === "}" ? ["{"] : word2 === "fi" ? ["if"] : LOOPS);
     if (frame !== void 0) {
       stepSubstitutions(frame, shell);
       const ends = endless(frame, shell);
       doubtful(frame, shell);
-      settle(frame, { kind: "cmd", argv: [word], before: item.before, after: "", io: item.io }, shell);
+      settle(frame, { kind: "cmd", argv: [word2], before: item.before, after: "", io: item.io }, shell);
       if (ends) jump("exit", [], shell);
     }
     shell.closed = frame;
@@ -3490,19 +3914,19 @@ function keyword(argv, item, shell) {
   }
   const top = frames.at(-1);
   if (top !== void 0) {
-    branch(word, top, shell);
-    top.cond = word === "elif";
+    branch(word2, top, shell);
+    top.cond = word2 === "elif";
   }
   pipeline("", runs(shell), shell);
   return rest;
 }
-function loop(word, rest, shell) {
-  if (word === "for" && rest[0]?.startsWith("((")) return counted(rest[0]);
-  if (word !== "for" && word !== "select") return [void 0, true, false, void 0];
+function loop(word2, rest, shell) {
+  if (word2 === "for" && rest[0]?.startsWith("((")) return counted(rest[0]);
+  if (word2 !== "for" && word2 !== "select") return [void 0, true, false, void 0];
   const listed = rest[1] === "in" ? rest.slice(2) : shell.args;
-  const literal = word === "for" && (listed ?? []).some((w) => !w.includes("$") && !w.includes(SUBSTITUTED));
-  const plain = listed?.length === 1 && ![..."$*?[", SUBSTITUTED].some((c) => listed[0].includes(c));
-  return [literal ? true : listed?.length === 0 ? false : void 0, word !== "for" || !plain, false, void 0];
+  const literal = word2 === "for" && (listed ?? []).some((w) => !w.includes("$") && !w.includes(SUBSTITUTED2));
+  const plain = listed?.length === 1 && ![..."$*?[", SUBSTITUTED2].some((c) => listed[0].includes(c));
+  return [literal ? true : listed?.length === 0 ? false : void 0, word2 !== "for" || !plain, false, void 0];
 }
 var TESTS = {
   "<": (a, b) => a < b,
@@ -3512,9 +3936,9 @@ var TESTS = {
   "==": (a, b) => a === b,
   "!=": (a, b) => a !== b
 };
-function counted(word) {
+function counted(word2) {
   const unknown = [void 0, true, false, void 0];
-  const parts = word.endsWith("))") ? (arithmeticParts(word.slice(2, -2)) ?? []).map((p) => p.trim()) : [];
+  const parts = word2.endsWith("))") ? (arithmeticParts(word2.slice(2, -2)) ?? []).map((p) => p.trim()) : [];
   if (parts.length !== 3) return unknown;
   const [init, check, step] = parts;
   const start = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0|[1-9][0-9]*)$/.exec(init);
@@ -3580,9 +4004,9 @@ function ownCommands(list) {
 function touched(frame, commands) {
   const name = frame.counter;
   if (name === void 0) return;
-  for (const word of (commands ?? [[name]]).flat()) {
-    for (let at = word.indexOf(name); at >= 0; at = word.indexOf(name, at + 1)) {
-      const [before, after] = [word.slice(0, at), word.slice(at + name.length)];
+  for (const word2 of (commands ?? [[name]]).flat()) {
+    for (let at = word2.indexOf(name); at >= 0; at = word2.indexOf(name, at + 1)) {
+      const [before, after] = [word2.slice(0, at), word2.slice(at + name.length)];
       const whole = !/[A-Za-z0-9_]/.test(before.slice(-1) + after.slice(0, 1));
       if (whole && !(before.endsWith("$") || before.endsWith("${") && after.startsWith("}"))) {
         [frame.repeats, frame.forever] = [true, false];
@@ -3595,13 +4019,13 @@ function leaves(commands, shell, called, seen) {
   for (const words2 of commands) {
     let lead = words2.filter((w) => !KEYWORDS.has(w) && !isAssignment(w));
     while (lead[0] === "command" || lead[0] === "builtin") lead = lead.slice(1);
-    const word = lead[0];
-    if (word === void 0) continue;
+    const word2 = lead[0];
+    if (word2 === void 0) continue;
     const count = lead[1] ?? "1";
-    if (["break", "eval", "source", "."].includes(word) || word === "return" && !called || word === "continue" && !(/^\d+$/.test(count) && Number(count) <= 1)) return true;
-    const known = shell.functions.get(word);
-    if (known !== void 0 && !seen.has(word)) {
-      seen.add(word);
+    if (["break", "eval", "source", "."].includes(word2) || word2 === "return" && !called || word2 === "continue" && !(/^\d+$/.test(count) && Number(count) <= 1)) return true;
+    const known = shell.functions.get(word2);
+    if (known !== void 0 && !seen.has(word2)) {
+      seen.add(word2);
       if (leaves(ownCommands(known[0]), shell, true, seen)) return true;
     }
   }
@@ -3611,8 +4035,8 @@ function endless(frame, shell) {
   const commands = LOOPS.includes(frame.kind) ? loopCommands(frame, shell, shell.at) : void 0;
   return commands !== void 0 && frame.forever && frame.base !== false && !leaves(commands, shell, false, /* @__PURE__ */ new Set());
 }
-function arithmetic(word) {
-  const inner = word.startsWith("((") && word.endsWith("))") ? word.slice(2, -2).trim() : "";
+function arithmetic(word2) {
+  const inner = word2.startsWith("((") && word2.endsWith("))") ? word2.slice(2, -2).trim() : "";
   return /^(?:0+|[1-9][0-9]*)$/.test(inner) ? Number(/^0+$/.test(inner)) : void 0;
 }
 function marker(item, shell) {
@@ -3674,17 +4098,17 @@ var SET_OPTIONS = { allexport: ALLEXPORT, errexit: ERREXIT, pipefail: PIPEFAIL }
 var SET_FLAGS = { a: "allexport", e: "errexit" };
 function zshOptions(name) {
   const plain = name.toLowerCase().replaceAll("_", "");
-  return Object.entries(SET_OPTIONS).filter(([option]) => plain === option || plain === `no${option}`).map(([, key]) => key);
+  return Object.entries(SET_OPTIONS).filter(([option2]) => plain === option2 || plain === `no${option2}`).map(([, key]) => key);
 }
 function setOptions(name, args, shell) {
   let i = 0;
   while (name === "set" && /^[-+]/.test(args[i] ?? "") && !["-", "--", "+"].includes(args[i])) {
     const arg = args[i++];
     for (const flag of arg.slice(1)) {
-      const option = flag === "o" ? args[i++] ?? "" : SET_FLAGS[flag] ?? "";
-      const key = Object.hasOwn(SET_OPTIONS, option) ? SET_OPTIONS[option] : void 0;
+      const option2 = flag === "o" ? args[i++] ?? "" : SET_FLAGS[flag] ?? "";
+      const key = Object.hasOwn(SET_OPTIONS, option2) ? SET_OPTIONS[option2] : void 0;
       if (key !== void 0) shell.vars[key] = [arg[0] === "-" ? "1" : "", true];
-      else forget(shell, new Set(zshOptions(option)));
+      else forget(shell, new Set(zshOptions(option2)));
     }
   }
   if (name !== "set") forget(shell, new Set(args.flatMap(zshOptions)));
@@ -3700,9 +4124,9 @@ function unset(args, shell) {
     const value = variable(shell, name)[0];
     const known = shell.functions.get(name);
     const exported = variable(shell, name)[1];
-    if (!args.includes("-f") && isLent(exported)) shell.vars[name] = [exported === LENT[1] ? SUBSTITUTED : void 0, exported];
+    if (!args.includes("-f") && isLent(exported)) shell.vars[name] = [exported === LENT[1] ? SUBSTITUTED2 : void 0, exported];
     else if (!args.includes("-f")) shell.vars[name] = [void 0, false];
-    const unsetsFunction = args.includes("-f") || !args.includes("-v") && (value === void 0 || value.includes(SUBSTITUTED));
+    const unsetsFunction = args.includes("-f") || !args.includes("-v") && (value === void 0 || value.includes(SUBSTITUTED2));
     if (known === void 0 || !unsetsFunction) continue;
     if (sure && args.includes("-f")) shell.functions.delete(name);
     else shell.functions.set(name, [known[0], true]);
@@ -3713,13 +4137,13 @@ function declare(name, args, shell) {
   let off = "";
   let i = 0;
   for (; i < args.length && /^[-+]./.test(args[i]); i++) {
-    const option = args[i];
-    if (option === "--") {
+    const option2 = args[i];
+    if (option2 === "--") {
       i++;
       break;
     }
-    if (option[0] === "-") on += option.slice(1);
-    else off += option.slice(1);
+    if (option2[0] === "-") on += option2.slice(1);
+    else off += option2.slice(1);
   }
   const plain = (name === "declare" || name === "typeset") && shell.floor === void 0 && /^x*$/.test(on + off) && !(on !== "" && off !== "");
   const sure = shell.pipe.runs === true && !doubt(shell.pipe);
@@ -3729,7 +4153,7 @@ function declare(name, args, shell) {
     const lent = variable(shell, key.replace(/\+$/, ""))[1];
     const exportedLocal = name === "local" && on.includes("x") && off === "" && eq >= 0 && !key.endsWith("+");
     if (isLent(lent) && name !== "readonly" && !(on + off).includes("g")) {
-      shell.vars[key.replace(/\+$/, "")] = [exportedLocal ? arg.slice(eq + 1) : SUBSTITUTED, lent];
+      shell.vars[key.replace(/\+$/, "")] = [exportedLocal ? arg.slice(eq + 1) : SUBSTITUTED2, lent];
       continue;
     }
     if (exportedLocal) {
@@ -3779,11 +4203,11 @@ function shellFlags(args) {
     else if (!arg.startsWith("--")) {
       for (const flag of arg.slice(1)) {
         letters.add(flag);
-        const option = flag === "o" || flag === "O" ? args[i++] ?? "" : SHELL_FLAGS[flag] ?? "";
-        const spelled = Object.hasOwn(ZSH_SPELLINGS, option.toLowerCase().replaceAll("_", "")) ? ZSH_SPELLINGS[option.toLowerCase().replaceAll("_", "")] : void 0;
-        const known = Object.values(SHELL_FLAGS).includes(option) || option === "pipefail";
-        if (flag !== "O" && known) options[option] = arg[0] === "-" ? "1" : "";
-        else if (flag !== "O" && spelled !== void 0) options[spelled] = SUBSTITUTED;
+        const option2 = flag === "o" || flag === "O" ? args[i++] ?? "" : SHELL_FLAGS[flag] ?? "";
+        const spelled = Object.hasOwn(ZSH_SPELLINGS, option2.toLowerCase().replaceAll("_", "")) ? ZSH_SPELLINGS[option2.toLowerCase().replaceAll("_", "")] : void 0;
+        const known = Object.values(SHELL_FLAGS).includes(option2) || option2 === "pipefail";
+        if (flag !== "O" && known) options[option2] = arg[0] === "-" ? "1" : "";
+        else if (flag !== "O" && spelled !== void 0) options[spelled] = SUBSTITUTED2;
       }
     }
   }
@@ -3956,9 +4380,9 @@ function psStored(block) {
 function psUncommented(text) {
   let out = "";
   let quote;
-  let word = true;
+  let word2 = true;
   for (let i = 0; i < text.length; ) {
-    if (word && quote === void 0 && (text.startsWith("<#", i) || text[i] === "#")) {
+    if (word2 && quote === void 0 && (text.startsWith("<#", i) || text[i] === "#")) {
       const block = text.startsWith("<#", i);
       const end2 = block ? text.indexOf("#>", i + 2) : text.indexOf("\n", i);
       i = end2 < 0 ? text.length : block ? end2 + 2 : end2;
@@ -3969,11 +4393,11 @@ function psUncommented(text) {
     if (ch === "`" && quote !== "'") {
       out += text.slice(i, i + 2);
       i += 2;
-      word = false;
+      word2 = false;
       continue;
     }
     quote = quote !== void 0 ? ch === quote ? void 0 : quote : ch === "'" || ch === '"' ? ch : void 0;
-    word = quote === void 0 && " 	\r\n;|&(){}".includes(ch);
+    word2 = quote === void 0 && " 	\r\n;|&(){}".includes(ch);
     out += ch;
     i++;
   }
@@ -4028,20 +4452,20 @@ function hashtableEnd(text, start) {
 function lend(shell, assignments) {
   const before = /* @__PURE__ */ new Map();
   const flags = /* @__PURE__ */ new Map();
-  for (const word of assignments) {
-    const at = word.indexOf("=");
-    const name = word.slice(0, at);
+  for (const word2 of assignments) {
+    const at = word2.indexOf("=");
+    const name = word2.slice(0, at);
     if (!before.has(name)) {
       before.set(name, shell.vars[name]);
       flags.set(name, LENT[variable(shell, name)[0] !== void 0 ? 1 : 0]);
     }
-    shell.vars[name] = [word.slice(at + 1), flags.get(name)];
+    shell.vars[name] = [word2.slice(at + 1), flags.get(name)];
   }
   return before;
 }
 function takeBack(shell, before) {
   for (const [name, entry] of before) {
-    if (!isLent((shell.vars[name] ?? [void 0, void 0])[1])) shell.vars[name] = [SUBSTITUTED, void 0];
+    if (!isLent((shell.vars[name] ?? [void 0, void 0])[1])) shell.vars[name] = [SUBSTITUTED2, void 0];
     else if (entry === void 0) delete shell.vars[name];
     else shell.vars[name] = entry;
   }
@@ -4091,13 +4515,13 @@ function soften(outside, shell) {
 }
 function simple(words2, item, before, shell, depth) {
   const layer = [before === "|", item.after === "|", item.io];
-  const lead = words2.findIndex((word) => !isAssignment(word));
+  const lead = words2.findIndex((word2) => !isAssignment(word2));
   const assigned = lead < 0 ? words2.length : lead;
-  const expanded2 = [...words2.slice(0, assigned).map((word) => assignedTilde(word, shell)), ...words2.slice(assigned)];
-  const substituted = expanded2.some((word) => word.includes(SUBSTITUTED));
+  const expanded2 = [...words2.slice(0, assigned).map((word2) => assignedTilde(word2, shell)), ...words2.slice(assigned)];
+  const substituted = expanded2.some((word2) => word2.includes(SUBSTITUTED2));
   const argv = appends(expanded2, shell);
   const subshell = item.after === "|" || item.after === "&" ? true : before === "|" ? void 0 : false;
-  const called = argv.find((word) => !isAssignment(word));
+  const called = argv.find((word2) => !isAssignment(word2));
   const known = called === void 0 ? void 0 : shell.functions.get(called);
   if (known !== void 0) {
     const outer = shell.args;
@@ -4168,8 +4592,8 @@ function simple(words2, item, before, shell, depth) {
     const options = SHELLS.has(name) ? shellFlags(args)[2] : {};
     const ownKeys = Object.values(SET_OPTIONS);
     const nested = Object.fromEntries(Object.entries(env).filter(([key]) => !ownKeys.includes(key)));
-    for (const [option, value] of Object.entries(options)) {
-      if (option !== "noexec") nested[SET_OPTIONS[option]] = value;
+    for (const [option2, value] of Object.entries(options)) {
+      if (option2 !== "noexec") nested[SET_OPTIONS[option2]] = value;
     }
     if (name === PS_STORED) nested[PS_STORED] = "";
     const items = script === void 0 ? read : scriptStdin(inner, lexer, read);
@@ -4198,7 +4622,7 @@ function replaceShell(argv, subshell, shell) {
   if (replacing !== false) jumpFrom("exit", [], replacing === true || subshell === true ? subshell : void 0, shell);
 }
 function execsThrough(argv) {
-  let rest = argv.filter((word) => !isAssignment(word));
+  let rest = argv.filter((word2) => !isAssignment(word2));
   let behindCommand = false;
   while (rest.length > 0 && ["command", "builtin", "time", "-p", "--"].includes(rest[0])) {
     behindCommand ||= rest[0] === "command";
@@ -4261,14 +4685,14 @@ function compoundEnds(list) {
     if (kind === "(" || kind === "$(" || kind === "case") opened.push(`${at},0`);
     else if ((kind === ")" || kind === "esac") && opened.length > 0) ends.set(opened.pop(), [after, at]);
     for (let k = 0; kind === "cmd" && k < argv.length && KEYWORDS.has(argv[k]); ) {
-      const word = argv[k];
-      if ((word === "}" || word === "fi" || word === "done") && opened.length > 0) {
+      const word2 = argv[k];
+      if ((word2 === "}" || word2 === "fi" || word2 === "done") && opened.length > 0) {
         ends.set(opened.pop(), [k === argv.length - 1 ? after : "", at]);
-      } else if (word === "{" || word === "if" || LOOPS.includes(word)) {
+      } else if (word2 === "{" || word2 === "if" || LOOPS.includes(word2)) {
         opened.push(`${at},${k}`);
-        if (word === "for" || word === "select") break;
+        if (word2 === "for" || word2 === "select") break;
       }
-      k += word === "function" ? 2 : 1;
+      k += word2 === "function" ? 2 : 1;
     }
   });
   return ends;
@@ -4357,7 +4781,7 @@ function urlHost(url, schemes) {
 }
 function proxySetting(env, processEnv, name) {
   if (name in env) return env[name];
-  if (UNKNOWN_ENV in env) return SUBSTITUTED;
+  if (UNKNOWN_ENV in env) return SUBSTITUTED2;
   return CLEAN_ENV in env ? void 0 : processEnv[name];
 }
 function proxiedEnv(env, processEnv) {
@@ -4398,8 +4822,8 @@ function curl(args, env = {}, processEnv = {}, state) {
     const [urls, [sends, uploads, local, config, resolver], overrides, globoff, next, [kind, noproxy], scheme] = curlRequest(args, i);
     if (urls === void 0) return [];
     configured ||= config;
-    pins.push(...overrides.filter(([option]) => option === "--resolve").map(([, value]) => value));
-    const connects = overrides.filter(([option]) => option === "--connect-to").map(([, value]) => value);
+    pins.push(...overrides.filter(([option2]) => option2 === "--resolve").map(([, value]) => value));
+    const connects = overrides.filter(([option2]) => option2 === "--connect-to").map(([, value]) => value);
     for (const [index, written] of (local ? [] : urls).entries()) {
       const out = sends || index < uploads;
       const url = scheme && !/^\s*[a-z][a-z0-9+.-]*:\/\//i.test(written) ? `${scheme}://${written.trim()}` : written;
@@ -4433,7 +4857,7 @@ var CURL_RESOLVERS = /* @__PURE__ */ new Set(
   ["--doh-url", "--dns-servers", "--dns-interface", "--dns-ipv4-addr", "--dns-ipv6-addr"]
 );
 function curlrc(env, state) {
-  const setting = (key) => key in env ? env[key] : UNKNOWN_ENV in env ? SUBSTITUTED : CLEAN_ENV in env ? void 0 : state.env[key];
+  const setting = (key) => key in env ? env[key] : UNKNOWN_ENV in env ? SUBSTITUTED2 : CLEAN_ENV in env ? void 0 : state.env[key];
   const places = [
     ["CURL_HOME", "", false],
     ["XDG_CONFIG_HOME", "", false],
@@ -4448,7 +4872,7 @@ function curlrc(env, state) {
     const value = setting(key);
     xdg ||= key === "XDG_CONFIG_HOME" && value !== void 0;
     if (!value || plain && xdg) continue;
-    if (value.includes(SUBSTITUTED)) return "";
+    if (value.includes(SUBSTITUTED2)) return "";
     for (const name of plain ? ["curlrc"] : platform.windows ? [".curlrc", "_curlrc"] : [".curlrc"]) {
       if (regularFile(join6(value + append, name))) return join6(value + append, name);
     }
@@ -4488,8 +4912,8 @@ function curlrcHasUnsafe(path) {
       }
       continue;
     }
-    const option = curlLong(name.startsWith("--") ? name : `--${name}`).slice(2);
-    if (!CURLRC_SAFE.has(option.startsWith("no-") ? option.slice(3) : option)) return true;
+    const option2 = curlLong(name.startsWith("--") ? name : `--${name}`).slice(2);
+    if (!CURLRC_SAFE.has(option2.startsWith("no-") ? option2.slice(3) : option2)) return true;
   }
   return false;
 }
@@ -4500,10 +4924,10 @@ function curlGuess(url) {
 var WGETRC_SAFE = new Set("tries timeout dnstimeout connecttimeout readtimeout waitretry wait randomwait retryconnrefused verbose quiet progress showprogress dotstyle dotbytes dotsperline dotspacing serverresponse continue timestamping noclobber passiveftp robots checkcertificate cacertificate cadirectory limitrate adjustextension contentdisposition iri localencoding remoteencoding useragent cache dirstruct cutdirs logfile".split(" "));
 var WGETRC_SYSTEM = ["/etc/wgetrc", "/usr/local/etc/wgetrc", "/opt/homebrew/etc/wgetrc"];
 function wgetrcUnsafe(env, state) {
-  const setting = (key) => key in env ? env[key] : UNKNOWN_ENV in env ? SUBSTITUTED : CLEAN_ENV in env ? void 0 : state.env[key];
+  const setting = (key) => key in env ? env[key] : UNKNOWN_ENV in env ? SUBSTITUTED2 : CLEAN_ENV in env ? void 0 : state.env[key];
   const named = setting("WGETRC");
   const home = setting("HOME") || state.home;
-  if (`${named ?? ""}${home ?? ""}`.includes(SUBSTITUTED)) return true;
+  if (`${named ?? ""}${home ?? ""}`.includes(SUBSTITUTED2)) return true;
   if (named && !isAbsolute3(named)) return true;
   const paths = platform.windows ? [] : WGETRC_SYSTEM.filter(regularFile);
   if (named && !regularFile(named)) return true;
@@ -4634,14 +5058,14 @@ function curlDial(url, connects, pins) {
   return [addresses2[0] ?? target[0], addresses2];
 }
 function prefixed(name, options) {
-  const word = name.slice(2);
-  const hits = word === "" || options.has(word) ? [word] : [...options].filter((option) => option.startsWith(word));
+  const word2 = name.slice(2);
+  const hits = word2 === "" || options.has(word2) ? [word2] : [...options].filter((option2) => option2.startsWith(word2));
   return hits.length === 1 ? `--${hits[0]}` : hits.length > 1 ? "" : name;
 }
 function curlLong(name) {
-  const word = name.slice(2).toLowerCase();
-  if (word === "" || /^(no|expand)-/.test(word)) return word === "" ? name : `--${word}`;
-  return prefixed(`--${word}`, CURL_LONG_OPTIONS);
+  const word2 = name.slice(2).toLowerCase();
+  if (word2 === "" || /^(no|expand)-/.test(word2)) return word2 === "" ? name : `--${word2}`;
+  return prefixed(`--${word2}`, CURL_LONG_OPTIONS);
 }
 function curlRequest(args, start) {
   const urls = [];
@@ -4772,14 +5196,14 @@ function sshArgs(name, args, switches = /* @__PURE__ */ new Set()) {
     let flag;
     let value;
     [flag, value, i] = shortOption(arg, args, i, valueFlags, switches);
-    const option = ((value ?? "").trim().split(/[\s=]/)[0] ?? "").toLowerCase();
-    if (flag === "-o" && option === "stdinnull") {
+    const option2 = ((value ?? "").trim().split(/[\s=]/)[0] ?? "").toLowerCase();
+    if (flag === "-o" && option2 === "stdinnull") {
       const said = ((value ?? "").trim().split(/[\s=]+/).at(-1) ?? "").toLowerCase();
       const meaning = { yes: "yes", true: "yes", no: "no", false: "no" };
       const setting = Object.hasOwn(meaning, said) ? meaning[said] : "bad";
       if (setting === "bad" || !switches.has("StdinNull=yes") && !switches.has("StdinNull=no")) switches.add(`StdinNull=${setting}`);
     }
-    if (value && identityFlags.includes(flag.slice(1)) && (flag !== "-o" || SSH_IDENTITY_OPTIONS.has(option))) {
+    if (value && identityFlags.includes(flag.slice(1)) && (flag !== "-o" || SSH_IDENTITY_OPTIONS.has(option2))) {
       passthrough.push(flag === "-P" ? "-p" : flag, value);
     }
     if (flag === "-Q" || flag === "-O") switches.add(`${flag}=${(value ?? "").trim().toLowerCase()}`);
@@ -4909,7 +5333,7 @@ function socatTarget(address) {
   const [body = "", ...options] = address.split(/,(?![^[]*\])/);
   const [first = "", ...fields] = body.split(/:(?![^[]*\])/);
   const kind = first.toLowerCase();
-  const optionNames = new Set(options.map((option) => option.split("=")[0].trim().toLowerCase()));
+  const optionNames = new Set(options.map((option2) => option2.split("=")[0].trim().toLowerCase()));
   const shapes = {
     proxy: [3, 1, true],
     "proxy-connect": [3, 1, true],
@@ -5116,43 +5540,43 @@ function globTargets(full) {
 }
 function configWords(line) {
   const out = [];
-  let word = "";
+  let word2 = "";
   let inWord = false;
   let quote;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     const next = line[i + 1];
     if (ch === "\\" && next !== void 0 && (`'"\\`.includes(next) || quote === void 0 && next === " ")) {
-      word += next;
+      word2 += next;
       inWord = true;
       i++;
     } else if (quote !== void 0) {
       if (ch === quote) quote = void 0;
-      else word += ch;
+      else word2 += ch;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
       inWord = true;
     } else if (ch === " " || ch === "	") {
-      if (inWord) out.push(word);
-      word = "";
+      if (inWord) out.push(word2);
+      word2 = "";
       inWord = false;
     } else if (ch === "#" && !inWord) {
       break;
     } else {
-      word += ch;
+      word2 += ch;
       inWord = true;
     }
   }
   if (quote !== void 0) return void 0;
-  if (inWord) out.push(word);
+  if (inWord) out.push(word2);
   return out;
 }
 function matchExecs(words2) {
   for (let i = 0; i < words2.length; ) {
-    const word = words2[i];
-    const criterion = word.split("=")[0]?.toLowerCase().replace(/^!/, "") ?? "";
+    const word2 = words2[i];
+    const criterion = word2.split("=")[0]?.toLowerCase().replace(/^!/, "") ?? "";
     if (criterion === "exec") return true;
-    i += word.includes("=") || ["all", "canonical", "final"].includes(criterion) ? 1 : 2;
+    i += word2.includes("=") || ["all", "canonical", "final"].includes(criterion) ? 1 : 2;
   }
   return false;
 }
@@ -5162,8 +5586,8 @@ function configLine(line, bases, homes) {
   if (lineWords === void 0) return void 0;
   if (lineWords.length === 0) return [false, []];
   const [first = "", ...rest] = lineWords;
-  const [word = "", attached = ""] = first.split(/=(.*)/s);
-  const keyword2 = word.toLowerCase();
+  const [word2 = "", attached = ""] = first.split(/=(.*)/s);
+  const keyword2 = word2.toLowerCase();
   const args = (attached ? [attached, ...rest] : rest).map((w) => w.replace(/^=+/, "")).filter(Boolean);
   if (keyword2 === "match" && matchExecs(args)) return void 0;
   if (keyword2 === "canonicalizehostname" && ["yes", "always"].includes((args[0] ?? "").toLowerCase())) return void 0;
@@ -5272,15 +5696,15 @@ ${state.callText}`;
   const rest = text.replace(/-F\s*\S+/g, " ");
   return names.some((name) => name !== "" && namesWord(rest.toLowerCase(), name.toLowerCase()));
 }
-function namesWord(text, word) {
+function namesWord(text, word2) {
   const part = /[\w.-]/;
-  for (let at = text.indexOf(word); at >= 0; at = text.indexOf(word, at + 1)) {
-    if (!part.test(text[at - 1] ?? " ") && !part.test(text[at + word.length] ?? " ")) return true;
+  for (let at = text.indexOf(word2); at >= 0; at = text.indexOf(word2, at + 1)) {
+    if (!part.test(text[at - 1] ?? " ") && !part.test(text[at + word2.length] ?? " ")) return true;
   }
   return false;
 }
 async function sshHostname(destination, options, cwd, state) {
-  if (options.some((v, i) => options[i - 1] === "-F" && (v.startsWith("~") || v.startsWith(SUBSTITUTED)))) return ["", false];
+  if (options.some((v, i) => options[i - 1] === "-F" && (v.startsWith("~") || v.startsWith(SUBSTITUTED2)))) return ["", false];
   if (sshConfigNamed(options, state)) return ["", true];
   const resolved = options.map((value, i) => {
     if (options[i - 1] !== "-F") return value;
@@ -5490,8 +5914,10 @@ var NEVER_RAN = /* @__PURE__ */ new Set(["deny", "unavailable"]);
 function transferCommand(command2) {
   return command2.length > MAX_CHARS ? command2.slice(0, MAX_CHARS + 1) : command2;
 }
-async function resolveTransfers(calls, cwd, opts = {}) {
+async function resolveShellFacts(calls, cwd, opts = {}) {
   const transfers = /* @__PURE__ */ new Map();
+  const ghRepos = /* @__PURE__ */ new Map();
+  const fromCheckout = [];
   try {
     const now = opts.now ?? Date.now;
     const state = {
@@ -5517,9 +5943,13 @@ async function resolveTransfers(calls, cwd, opts = {}) {
       callText: "",
       curlrc: /* @__PURE__ */ new Map(),
       resolvConf: opts.resolvConf ?? "/etc/resolv.conf",
-      completed: /* @__PURE__ */ new Map()
+      completed: /* @__PURE__ */ new Map(),
+      remotes: /* @__PURE__ */ new Map()
     };
     for (const call of calls) {
+      if (call.ran !== false && !(typeof call.decision === "string" && NEVER_RAN.has(call.decision)) && typeof call.tool_name === "string" && FILE_WRITERS.has(call.tool_name) && writesGitConfig(call.tool_input)) {
+        for (const id of fromCheckout.splice(0)) ghRepos.delete(id);
+      }
       const input = call.tool_input;
       const command2 = typeof call.transfer_command === "string" ? call.transfer_command : input !== null && typeof input === "object" && !Array.isArray(input) ? input.command : void 0;
       if (typeof call.tool_name !== "string" || !SHELL_TOOLS.has(call.tool_name)) continue;
@@ -5528,10 +5958,128 @@ async function resolveTransfers(calls, cwd, opts = {}) {
       const script = call.tool_name === "powershell" ? powershellText(command2) : command2;
       const transfer = await transferOf(script, cwd, state, call.ran !== "maybe");
       if (transfer !== void 0) transfers.set(call.tool_use_id, transfer);
+      if (/\b(?:gh|git)\b/i.test(script) || GIT_CONFIG_NAMED.test(script)) await ghReposOf(script, call.tool_use_id, cwd, state, call.ran !== "maybe", [ghRepos, fromCheckout]);
     }
   } catch {
   }
-  return transfers;
+  return { transfers, ghRepos };
+}
+var GH_RESOLVED = "^(remote\\..*\\.gh-resolved|core\\.repositoryformatversion)$";
+var FILE_WRITERS = /* @__PURE__ */ new Set(["edit", "write"]);
+var GIT_CONFIG_NAMED = /(?<![\w.-])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)(?![\w.-])/i;
+var GIT_CONFIG_FILE = /(?:^|[\\/])(?:\.gitconfig|\.git[\\/]config|git[\\/]config)$/i;
+var GH_STEERING = /^(?:GIT_DIR|GIT_WORK_TREE|GIT_CONFIG_.*|GIT_CEILING_DIRECTORIES|HOME|XDG_CONFIG_HOME|GH_CONFIG_DIR)$/;
+var REMOTE_EDITS = /* @__PURE__ */ new Set(["add", "set-url", "rename", "remove", "rm"]);
+var GIT_VALUE_OPTIONS = /* @__PURE__ */ new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--exec-path",
+  "--config-env",
+  "--super-prefix"
+]);
+function writesGitConfig(input) {
+  const path = input !== null && typeof input === "object" ? input.path : void 0;
+  return typeof path === "string" && GIT_CONFIG_FILE.test(path);
+}
+function movesRemote(args) {
+  let at = 0;
+  while (at < args.length && args[at].startsWith("-")) at += GIT_VALUE_OPTIONS.has(args[at]) ? 2 : 1;
+  const rest = args.slice(at + 1);
+  if (args[at] === "remote") return REMOTE_EDITS.has(rest.find((arg) => !arg.startsWith("-")) ?? "");
+  if (args[at] !== "config") return false;
+  const reads = ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "get", "list"];
+  return !rest.some((arg) => reads.includes(arg)) && rest.some((arg) => /^(?:remote|url|branch|include)/i.test(arg));
+}
+async function ghReposOf(command2, id, cwd, state, sure, [ghRepos, fromCheckout]) {
+  let calls;
+  try {
+    calls = walk(new Lexer(command2).read() ?? [], cwd, {}, state.env, 0);
+  } catch {
+    return;
+  }
+  const found = [];
+  const withdraw = () => {
+    for (const moved of fromCheckout.splice(0)) ghRepos.delete(moved);
+    found.splice(0, found.length, ...found.filter(([, checkout]) => !checkout));
+  };
+  for (const call of calls) {
+    const args = call.args.map(unmark);
+    if (call.name === "git" && movesRemote(args) || call.name === "gh" && movesCheckout(args)) {
+      withdraw();
+      if (call.name === "git") continue;
+    }
+    if (call.name !== "gh" || !sure || call.unsure === true || call.otherUser) continue;
+    if (UNKNOWN_ENV in call.env || Object.keys(call.env).some((name) => GH_STEERING.test(name))) continue;
+    const read = (name) => {
+      const value = (name in call.env ? call.env[name] ?? "" : CLEAN_ENV in call.env ? "" : state.env[name] ?? "").trim();
+      return /[\s$\x00-\x1f]/.test(value) ? [void 0, false] : [value || void 0, true];
+    };
+    const repo = await ghRepoOf(args, read, (pick) => checkoutRepo(call.cwd, state, read, pick), () => signedIn("github.com", state));
+    if (repo !== void 0) found.push(repo);
+  }
+  if (GIT_CONFIG_NAMED.test(command2)) withdraw();
+  const [first] = found;
+  if (first === void 0) return;
+  ghRepos.set(id, first[0]);
+  if (first[1]) fromCheckout.push(id);
+}
+async function signedIn(host, state) {
+  return (await lookupOnce(["gh", "config", "get", "-h", host, "user"], state) ?? "").trim() !== "";
+}
+async function checkoutRepo(cwd, state, env, pick) {
+  if (cwd === void 0) return void 0;
+  const remotes = checkoutRemotes(await lookupOnce(["git", "-C", cwd, "remote", "-v"], state));
+  if (pick === "single" && remotes.length > 1) return void 0;
+  let url = remotes[0]?.[1];
+  let resolved;
+  if (pick === "resolved" && remotes.length > 0) {
+    const out = await lookupOnce(["git", "-C", cwd, "config", "--get-regexp", GH_RESOLVED], state);
+    if (out === void 0 || out.trim() === "") return void 0;
+    const marks = /* @__PURE__ */ new Map();
+    for (const line of out.split(/\r?\n/)) {
+      const space = line.indexOf(" ");
+      const key = space < 0 ? line : line.slice(0, space);
+      const lowered = key.toLowerCase();
+      if (lowered.startsWith("remote.") && lowered.endsWith(".gh-resolved")) {
+        marks.set(key.slice("remote.".length, -".gh-resolved".length), space < 0 ? "" : line.slice(space + 1).trim());
+      }
+    }
+    const marked = remotes.find(([name]) => marks.has(name));
+    if (marked !== void 0) {
+      const found = marks.get(marked[0]);
+      if (found === "" || /[\s\x00-\x1f]/.test(found)) return void 0;
+      [url, resolved] = [marked[1], found];
+    }
+  }
+  const parts = url === void 0 ? void 0 : remoteParts(url);
+  if (parts === void 0) return void 0;
+  const fromUrl = parts[2];
+  const mapped = await mappedHost(url, cwd, state);
+  const [ghHost, known] = env("GH_HOST");
+  const hosts = /* @__PURE__ */ new Set();
+  for (const [, remote2] of remotes) hosts.add((await mappedHost(remote2, cwd, state) ?? "").toLowerCase());
+  if (!known || hosts.size > 1 || mapped === void 0) return void 0;
+  if (ghHost !== void 0 && mapped.toLowerCase() !== ghHost.toLowerCase()) return void 0;
+  if (ghHost === void 0 && mapped.toLowerCase() !== "github.com" && !await signedIn(mapped, state)) {
+    return void 0;
+  }
+  const repo = resolved !== void 0 && resolved !== "base" ? resolved.split("/") : fromUrl;
+  return repo?.length === 2 ? [mapped, repo[0], repo[1]] : void 0;
+}
+async function mappedHost(url, cwd, state) {
+  const parts = remoteParts(url);
+  if (parts === void 0) return void 0;
+  const [host, ssh] = parts;
+  const mapped = ssh ? (await sshHostname(host, [], cwd, state))[0] : host;
+  return ssh && !mapped.includes(".") ? void 0 : mapped;
+}
+async function lookupOnce(argv, state) {
+  const key = argv.join("\0");
+  if (!state.remotes.has(key)) state.remotes.set(key, await run(argv, state));
+  return state.remotes.get(key);
 }
 
 // packages/pi/src/agentEnd.ts
@@ -5572,17 +6120,18 @@ function dispatchTurnLog(record, cwd, assistantText, label2, deps) {
   try {
     const completedAtMs = (deps.now ?? Date.now)();
     const dispatchedAtMs = completedAtMs;
-    const post = (transfers) => deps.client.postTurnLog(
+    const post = ({ transfers, ghRepos }) => deps.client.postTurnLog(
       buildTurnLogBody(record, {
         cwd,
         completedAtMs,
         assistantText,
         ...deps.apiKey === void 0 ? {} : { apiKey: deps.apiKey },
         ...deps.accountIdentity === void 0 ? {} : { accountIdentity: deps.accountIdentity },
-        transfers
+        transfers,
+        ...ghRepos === void 0 ? {} : { ghRepos }
       })
     );
-    void resolveTransfers(record.tool_calls ?? [], cwd).catch(() => /* @__PURE__ */ new Map()).then(post).then((ok) => {
+    void resolveShellFacts(record.tool_calls ?? [], cwd).catch(() => ({ transfers: /* @__PURE__ */ new Map() })).then(post).then((ok) => {
       if (ok) return;
       deps.telemetry?.reportTurnLogFailure({
         errorClass: "TurnLogFailed",

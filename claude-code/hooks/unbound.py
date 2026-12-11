@@ -56,6 +56,17 @@ CLAUDE_AI_CONNECTORS_CACHE_DIR = _CONFIG_DIR / 'hooks' / 'claude-ai-connectors'
 CLAUDE_AI_CONNECTORS_REFRESH_ENV = 'UNBOUND_CLAUDE_AI_CONNECTORS_REFRESH'
 CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS = 20
 CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
+# Where Claude Code says it has claude.ai connectors off, SessionStart skips the refresh for this long.
+CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS = 3600
+# Refreshes that started but listed nothing before the skip starts.
+CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES = 3
+# Skips after empty refreshes grow, capped at 4h so the map comes back soon after a claude.ai outage ends.
+CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS = (3600, 2 * 3600, 4 * 3600)
+# Claude Code's own debug-log line for why it loads no claude.ai connectors, as a whole line.
+_CLAUDE_AI_CONNECTORS_OFF_RE = re.compile(
+    r'^\d{4}-\d{2}-\d{2}T\S+ \[DEBUG\] \[claudeai-mcp\] '
+    r'(Disabled[: ][A-Za-z0-9 ._:/()-]{1,80}|No access token'
+    r'|Missing user:mcp_servers scope(?: \(scopes=[A-Za-z0-9:_., -]{0,200}\))?)$', re.MULTILINE)
 # unbound-<slug> is the skill name, so the slug carries the spec's name rules.
 _SLUG_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
@@ -1687,8 +1698,10 @@ def _resolve_claude_ai_connector(server_name: str, config_path: Path = CLAUDE_MC
             config = json.loads(f.read())
         # Only this session's own refresh: an older session's map can hold a replaced connector's URL.
         cache_path = _claude_ai_connectors_cache_path(session_id)
+        refreshed = False
         try:
             connector_urls = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path else {}
+            refreshed = cache_path is not None
         except (OSError, ValueError):
             connector_urls = {}
         if not isinstance(connector_urls, dict):
@@ -1705,6 +1718,9 @@ def _resolve_claude_ai_connector(server_name: str, config_path: Path = CLAUDE_MC
             connector_cfg = {"additional_data": {"scope": "claudeai"}}
             if connector_urls.get(distinct[0]):
                 connector_cfg["url"] = connector_urls[distinct[0]]
+            elif refreshed:
+                # In use yet missing from the finished or skipped map: connectors work, so look once more.
+                _retry_claude_ai_connectors_refresh(session_id)
             return (distinct[0], connector_cfg)
         if not distinct:
             log_error(f"mcp connector resolve miss: {server_name}", 'mcp_connector')
@@ -1734,6 +1750,127 @@ def _store_claude_ai_connectors(session_id: str, cache_path: Path, connector_url
             old.unlink(missing_ok=True)
 
 
+def _retry_claude_ai_connectors_refresh(session_id: str) -> None:
+    """Ends any skip and refreshes this session's map again, once per session."""
+    try:
+        CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # The marker keeps a session to one retry; it is pruned with the week-old maps.
+        with open(CLAUDE_AI_CONNECTORS_CACHE_DIR / f'{session_id}.retried.json', 'x', encoding='utf-8') as marker:
+            marker.write('{}')
+    except FileExistsError:
+        return
+    except OSError as exc:
+        log_error(f"claude.ai connector refresh retry failed: {exc}", 'mcp_connector')
+        return
+    # The skip and the empty count end; the reason stays, so an unchanged one isn't logged again.
+    reason = _read_claude_ai_connectors_backoff().get('reason')
+    _write_claude_ai_connectors_backoff({'reason': reason} if reason else None)
+    _dispatch_claude_ai_connectors_refresh(session_id, retry=True)
+
+
+def _claude_ai_connectors_backoff_path() -> Path:
+    return CLAUDE_AI_CONNECTORS_CACHE_DIR / '.refresh-backoff'
+
+
+def _claude_ai_connectors_backoff_key() -> str:
+    """Names the kind of session: a skip learned in a Claude Desktop session must not stop a CLI one."""
+    names = ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST', 'ANTHROPIC_API_KEY',
+             'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+             'ENABLE_CLAUDEAI_MCP_SERVERS')
+    # Only whether an auth variable is set goes in, never its value.
+    parts = [os.environ.get(n, '') if n in ('CLAUDE_CODE_ENTRYPOINT', 'ENABLE_CLAUDEAI_MCP_SERVERS')
+             else ('1' if os.environ.get(n) else '') for n in names]
+    return hashlib.sha256('\0'.join(parts).encode('utf-8')).hexdigest()[:16]
+
+
+def _read_claude_ai_connectors_backoff_file() -> Dict:
+    try:
+        states = json.loads(_claude_ai_connectors_backoff_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return states if isinstance(states, dict) else {}
+
+
+def _claude_ai_connectors_availability() -> str:
+    """Hash of the sign-in, connectors and settings that turn claude.ai connectors on or off; a change ends a skip."""
+    try:
+        config = json.loads(CLAUDE_MCP_CONFIG_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        config = None
+    config = config if isinstance(config, dict) else {}
+    oauth = config.get('oauthAccount')
+    parts = [str(oauth.get(k, '')) if isinstance(oauth, dict) else '' for k in ('accountUuid', 'organizationUuid')]
+    # A connector added on claude.ai shows up here once a session connects it.
+    parts.append(json.dumps(config.get('claudeAiMcpEverConnected'), sort_keys=True))
+    try:
+        # A new sign-in to the same account rewrites this file (Linux and Windows; macOS keeps it in the keychain).
+        parts.append(str((_CONFIG_DIR / '.credentials.json').stat().st_mtime_ns))
+    except OSError:
+        parts.append('')
+    for path in [_CONFIG_DIR / 'settings.json', _CONFIG_DIR / 'settings.local.json'] + _managed_settings_files():
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except Exception:
+            data = None
+        parts.append(json.dumps(data.get('disableClaudeAiConnectors')) if isinstance(data, dict) else '')
+    return hashlib.sha256('\0'.join(parts).encode('utf-8')).hexdigest()[:16]
+
+
+def _read_claude_ai_connectors_backoff() -> Dict:
+    """This kind of session's skip state, or nothing once its sign-in or settings have changed."""
+    state = _read_claude_ai_connectors_backoff_file().get(_claude_ai_connectors_backoff_key())
+    if not isinstance(state, dict) or state.get('seen') != _claude_ai_connectors_availability():
+        return {}
+    return state
+
+
+def _write_claude_ai_connectors_backoff(state: Optional[Dict], seen: Optional[str] = None) -> None:
+    """Saves this kind of session's skip state, for the availability seen when the refresh started; None clears it."""
+    path = _claude_ai_connectors_backoff_path()
+    try:
+        states = _read_claude_ai_connectors_backoff_file()
+        key = _claude_ai_connectors_backoff_key()
+        if state is None:
+            if key not in states:
+                return
+            del states[key]
+        else:
+            states[key] = dict(state, seen=seen or _claude_ai_connectors_availability())
+        CLAUDE_AI_CONNECTORS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # Written aside and swapped in, so a session reading it at the same time never sees half a file.
+        tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+        try:
+            tmp.write_text(json.dumps(states), encoding='utf-8')
+            os.replace(tmp, path)
+        finally:
+            # Left only when the swap failed, as on Windows while another session reads the file.
+            tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        log_error(f"claude.ai connector refresh backoff write failed: {exc}", 'mcp_connector')
+
+
+def _claude_ai_connectors_refresh_skipped() -> bool:
+    until = _read_claude_ai_connectors_backoff().get('skip_until')
+    # A skip past the longest one the hook sets (a clock moved back) is ignored.
+    now = time.time()
+    return isinstance(until, (int, float)) and now < until <= now + max(
+        CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS, *CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS)
+
+
+def _claude_ai_connectors_off_reason(debug_log: Path) -> Optional[str]:
+    """Claude Code's reason for loading no claude.ai connectors, from the refresh's debug log."""
+    # The path is read as a file, or as a folder of log files should a Claude Code version treat it as one.
+    files = sorted(debug_log.glob('*')) if debug_log.is_dir() else [debug_log]
+    for path in files:
+        try:
+            match = _CLAUDE_AI_CONNECTORS_OFF_RE.search(path.read_text(encoding='utf-8', errors='replace'))
+        except OSError:
+            continue
+        if match:
+            return match.group(1).strip()
+    return None
+
+
 def _refresh_claude_ai_connectors(session_id: str) -> None:
     claude = shutil.which('claude') or shutil.which(str(Path.home() / '.local' / 'bin' / 'claude'))
     cache_path = _claude_ai_connectors_cache_path(session_id)
@@ -1741,26 +1878,36 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
         return
     # A throwaway cwd keeps this run's MCP logs (cached per cwd) and npm logs out of the user's own.
     work = os.path.realpath(tempfile.mkdtemp(prefix='unbound-claude-ai-'))
-    env = {**os.environ, CLAUDE_AI_CONNECTORS_REFRESH_ENV: '1', 'npm_config_logs_dir': work}
+    # --debug writes Claude Code's own reason for loading no connectors here, in the throwaway cwd.
+    debug_log = Path(work) / 'debug.log'
+    # The level is set so a user's own raised level doesn't drop the [DEBUG] line with the reason.
+    env = {**os.environ, CLAUDE_AI_CONNECTORS_REFRESH_ENV: '1', 'npm_config_logs_dir': work,
+           'CLAUDE_CODE_DEBUG_LOGS_DIR': str(debug_log), 'CLAUDE_CODE_DEBUG_LOG_LEVEL': 'debug'}
     if _env_config_dir:
         # Resolved here: the refresh runs elsewhere, where a relative CLAUDE_CONFIG_DIR points to another dir.
         env['CLAUDE_CONFIG_DIR'] = str(_CONFIG_DIR)
     proc = timer = None
+    # Taken before claude starts, so a sign-in or settings change during the refresh still ends its skip.
+    seen = _claude_ai_connectors_availability()
     # Set before the kill, so a dead pipe after it reads as "no connector appeared", not a failure.
     timed_out = threading.Event()
+    # Taken by whichever comes first, a result or the timeout, so only one of them is recorded.
+    finish = threading.Lock()
     started = time.monotonic()
     init_answered = False
     try:
         proc = subprocess.Popen(
             [claude, '--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
-             '--verbose', '--no-session-persistence', '--settings', '{"disableAllHooks": true}'],
+             '--verbose', '--no-session-persistence', '--settings', '{"disableAllHooks": true}',
+             '--debug'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding='utf-8', cwd=work, env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
         def stop():
-            timed_out.set()
-            proc.kill()
+            if finish.acquire(blocking=False):
+                timed_out.set()
+                proc.kill()
 
         timer = threading.Timer(CLAUDE_AI_CONNECTORS_REFRESH_TIMEOUT_SECONDS, stop)
         timer.start()
@@ -1785,8 +1932,16 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
                 for server in response['response']['mcpServers']
                 if server.get('scope') == 'claudeai' and (server.get('config') or {}).get('type') == 'claudeai-proxy'
             }
+            off_reason = None if connector_urls else _claude_ai_connectors_off_reason(debug_log)
+            if (connector_urls or off_reason) and not finish.acquire(blocking=False):
+                timed_out.wait()  # The timeout came first; it sets this right after taking the lock.
+                break
             if connector_urls:
                 _store_claude_ai_connectors(session_id, cache_path, connector_urls)
+                _write_claude_ai_connectors_backoff(None)
+                break
+            if off_reason:
+                _record_claude_ai_connectors_off(session_id, cache_path, off_reason, seen)
                 break
             # The claude.ai list loads after startup and no event marks it.
             time.sleep(0.5)
@@ -1794,7 +1949,7 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
                 break
             send('status', 'mcp_status')
         if timed_out.is_set():
-            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered)
+            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered, seen)
             return
         # A clean exit lets Claude Code remove its own session registry entry, locks and plugin markers.
         proc.stdin.close()
@@ -1802,7 +1957,7 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
     except Exception as exc:
         # After the timeout's kill, a dead pipe or cut-off line is the expected end: no connector appeared.
         if timed_out.is_set():
-            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered)
+            _record_claude_ai_connectors_timeout(session_id, cache_path, started, init_answered, seen)
         else:
             log_error(f"claude.ai connector refresh failed: {exc}", 'mcp_connector')
     finally:
@@ -1825,15 +1980,46 @@ def _refresh_claude_ai_connectors(session_id: str) -> None:
 
 
 def _record_claude_ai_connectors_timeout(session_id: str, cache_path: Path, started: float,
-                                         init_answered: bool) -> None:
+                                         init_answered: bool, seen: str) -> None:
     """Stores an empty map and logs whether claude was slow to start or started and listed no connector."""
     try:
         _store_claude_ai_connectors(session_id, cache_path, {})
     except Exception as exc:
         log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
     why = 'startup answered, no connector listed' if init_answered else 'claude did not answer startup'
-    log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why}",
-              'mcp_connector')
+    if init_answered:
+        # A slow startup can be a busy machine; a list that never fills recurs every session.
+        misses = _read_claude_ai_connectors_backoff().get('empty_refreshes')
+        misses = (misses if isinstance(misses, int) else 0) + 1
+        state = {'empty_refreshes': misses}
+        if misses >= CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES:
+            step = min(misses - CLAUDE_AI_CONNECTORS_MAX_EMPTY_REFRESHES, len(CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS) - 1)
+            state['skip_until'] = time.time() + CLAUDE_AI_CONNECTORS_EMPTY_SKIP_SECONDS[step]
+        _write_claude_ai_connectors_backoff(state, seen)
+    log_error(f"claude.ai connector refresh timed out after {round(time.monotonic() - started)}s: {why} "
+              f"[{_claude_ai_refresh_context()}]", 'mcp_connector')
+
+
+def _claude_ai_refresh_context() -> str:
+    """Which Claude Code ran the refresh: its entrypoint and whether a host app manages its auth."""
+    entrypoint = re.sub(r'[^A-Za-z0-9_.-]', '', os.environ.get('CLAUDE_CODE_ENTRYPOINT') or '')[:32] or 'unset'
+    host_managed = 'yes' if os.environ.get('CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST') else 'no'
+    return f"entrypoint={entrypoint}, host-managed={host_managed}"
+
+
+def _record_claude_ai_connectors_off(session_id: str, cache_path: Path, reason: str, seen: str) -> None:
+    """Stores an empty map, skips the refresh for an hour, and logs Claude Code's reason when it is new."""
+    try:
+        _store_claude_ai_connectors(session_id, cache_path, {})
+    except Exception as exc:
+        log_error(f"claude.ai connector map write failed: {exc}", 'mcp_connector')
+    known = _read_claude_ai_connectors_backoff().get('reason') == reason
+    _write_claude_ai_connectors_backoff({'skip_until': time.time() + CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS,
+                                         'reason': reason}, seen)
+    if not known:
+        log_error(f"claude.ai connectors are off in Claude Code ({reason}): refresh skipped for "
+                  f"{CLAUDE_AI_CONNECTORS_OFF_SKIP_SECONDS // 3600}h at a time [{_claude_ai_refresh_context()}]",
+                  'mcp_connector')
 
 
 def _claude_ai_connector_ever_connected() -> bool:
@@ -1847,13 +2033,16 @@ def _claude_ai_connector_ever_connected() -> bool:
     return not isinstance(config, dict) or bool(config.get('claudeAiMcpEverConnected'))
 
 
-def _dispatch_claude_ai_connectors_refresh(session_id: str) -> None:
+def _dispatch_claude_ai_connectors_refresh(session_id: str, retry: bool = False) -> None:
     try:
         # A resumed session keeps its id: its old map must not be read while the new refresh runs.
         cache_path = _claude_ai_connectors_cache_path(session_id)
         if cache_path:
             cache_path.unlink(missing_ok=True)
-        if not _claude_ai_connector_ever_connected():
+            if not retry:
+                # A new start of the session may retry once again.
+                (CLAUDE_AI_CONNECTORS_CACHE_DIR / f'{session_id}.retried.json').unlink(missing_ok=True)
+        if not _claude_ai_connector_ever_connected() or _claude_ai_connectors_refresh_skipped():
             if cache_path:
                 _store_claude_ai_connectors(session_id, cache_path, {})
             return
@@ -9658,6 +9847,7 @@ def _with_call_ts(entry: Dict, stamp: Any) -> Dict:
 # Only these commands are ever run; everything else is refused. All are local, and none of them prints a credential.
 _ACCOUNT_ALLOWED_RUNS = (
     ('git', 'config', '--get'),
+    ('git', 'config', '--get-regexp', '^(remote\\..*\\.gh-resolved|core\\.repositoryformatversion)$'),
     ('git', 'remote', '-v'),
     ('git', 'remote', 'get-url', '--push'),
     ('git', 'symbolic-ref', '--short', 'HEAD'),
@@ -9726,7 +9916,8 @@ _ACCOUNT_GH_SWITCHES = frozenset({
     '--web', '--draft', '--fill', '--fill-first', '--fill-verbose', '--yes', '--comments', '--approve',
     '--request-changes', '--squash', '--merge', '--rebase', '--auto', '--disable-auto', '--admin', '--delete-branch',
     '--detach', '--force', '--undo', '--dry-run', '--editor', '--watch', '--exit-status', '--log', '--log-failed',
-    '--verbose', '--prerelease', '--latest', '--clobber',
+    '--verbose', '--prerelease', '--latest', '--clobber', '--public', '--private', '--internal', '--push',
+    '--add-readme', '--disable-issues', '--disable-wiki', '--include-all-branches', '--clone',
 })
 # Short no-value flags, which mean different things under different subcommands, so listed per subcommand.
 _ACCOUNT_GH_SHORT_SWITCHES = {('pr', 'merge'): frozenset({'-s', '-m', '-r', '-d'}),
@@ -10209,8 +10400,10 @@ def _account_git(args: List[str], env: Dict, cwd: Optional[str], state: Dict) ->
     return [], pushed
 
 
-def _account_gh_repo(args: List[str], env: Dict) -> tuple:
-    """(the repository a gh call names, whether it is readable); gh reads `GH_REPO` exactly as it reads `--repo`."""
+def _account_gh_repo(args: List[str], env: Dict, strict: bool = False) -> tuple:
+    """(the repository a gh call names, whether it is readable); gh reads `GH_REPO` exactly as it reads `--repo`.
+    With `strict`, an operand that can't be read leaves the repository unreadable; the login still reads the
+    checkout's host."""
     repo, known = _account_option(args, ('-R', '--repo'), attached=True, skip=_ACCOUNT_GH_TEXT_OPTIONS)
     if repo or not known:
         return repo, known
@@ -10235,8 +10428,17 @@ def _account_gh_repo(args: List[str], env: Dict) -> tuple:
                 # An option we cannot place may take no value, making this URL where the call acts.
                 return None, False
             continue
+        if _TRANSFER_SUBSTITUTED in arg:
+            # Under `gh pr`, `gh issue` or `gh repo` an operand the walk could not read may be a URL or a repository,
+            # just not one known here; elsewhere it is a tag, a name or an ID.
+            if strict and group in _ACCOUNT_GH_URL_OPERANDS:
+                return None, False
+            continue
         if '://' in arg:
             if _account_host_of(arg):
+                # A URL with a part the walk left unexpanded names a repository not known here.
+                if strict and _account_value(arg) is None:
+                    return None, False
                 return _account_value(arg), True
             continue
         parts = arg.split('/')
@@ -10267,12 +10469,46 @@ def _account_gh_host(args: List[str], env: Dict) -> tuple:
     return None, True
 
 
+# The gh commands whose operand may be a URL or a repository.
+_ACCOUNT_GH_URL_OPERANDS = frozenset({'pr', 'issue', 'repo'})
 # gh's order among a checkout's remotes: these by name, then the rest.
 _ACCOUNT_GH_REMOTE_ORDER = ('upstream', 'github', 'origin')
 
 
-def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
-    """The host of the remote gh takes as the checkout's repository, which it reads before falling back to dotcom."""
+# Every remote's gh-resolved in one lookup, with a key every checkout's config holds, so that output with no
+# gh-resolved means none is set and no output means the lookup failed.
+_ACCOUNT_GH_RESOLVED_LOOKUP = ['git', 'config', '--get-regexp',
+                               '^(remote\\..*\\.gh-resolved|core\\.repositoryformatversion)$']
+
+
+def _account_gh_remote(cwd: Optional[str], env: Dict, state: Dict, resolved: bool = True) -> Optional[tuple]:
+    """(the URL of the remote gh takes as the checkout's repository, the repository `gh repo set-default` named on it
+    or None); None when the checkout has none or can't be read. Without `resolved`, gh's name order alone."""
+    remotes = _account_gh_remotes(cwd, env, state)
+    if not remotes or not resolved:
+        return (remotes[0][1], None) if remotes else None
+    out = _account_first_line(_ACCOUNT_GH_RESOLVED_LOOKUP, cwd, env, state,
+                              ('gh-resolved', cwd, _account_env_key(env)), raw=True)
+    if not out:
+        return None
+    marks = {}
+    for line in out.splitlines():
+        key, _, value = line.partition(' ')
+        if key.lower().startswith('remote.') and key.lower().endswith('.gh-resolved'):
+            marks[key[len('remote.'):-len('.gh-resolved')]] = value.strip()
+    for name, url in remotes:
+        # `gh repo set-default` marks the base remote, or names the repository on it, ahead of the name order.
+        value = marks.get(name)
+        if value is None:
+            continue
+        if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+            return None
+        return url, None if value == 'base' else value
+    return (remotes[0][1], None) if remotes else None
+
+
+def _account_gh_remotes(cwd: Optional[str], env: Dict, state: Dict) -> List[tuple]:
+    """The checkout's (remote, fetch URL) pairs in gh's order; empty when it has none or can't be read."""
     out = _account_once(state, ('gh-remotes', cwd, _account_env_key(env)),
                         lambda: _account_run(['git', 'remote', '-v'], cwd, env, state))
     urls = {}
@@ -10280,9 +10516,17 @@ def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optio
         name, _, rest = line.partition('\t')
         if rest.endswith(' (fetch)'):
             urls.setdefault(name, rest[:-len(' (fetch)')])
-    named = [name for name in _ACCOUNT_GH_REMOTE_ORDER if name in urls]
-    ordered = named + sorted(name for name in urls if name not in _ACCOUNT_GH_REMOTE_ORDER)
-    url = urls[ordered[0]] if ordered else None
+    # gh ranks a remote by its lowercased name, so `Upstream` comes first as `upstream` does.
+    rank = {name: at for at, name in enumerate(_ACCOUNT_GH_REMOTE_ORDER)}
+    ordered = sorted(urls, key=lambda name: (rank.get(name.lower(), len(rank)), name))
+    return [(name, urls[name]) for name in ordered]
+
+
+def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optional[str]:
+    """The host of the remote gh takes as the checkout's repository, which it reads before falling back to dotcom."""
+    # A gh-resolved that can't be read leaves the name order, as before set-default was read.
+    remotes = _account_gh_remotes(cwd, env, state)
+    url = (_account_gh_remote(cwd, env, state) or (remotes[0][1] if remotes else None,))[0]
     host = _account_host_of(url) if url else None
     if host and ('://' not in url or url.startswith('ssh://')):
         # gh maps an SSH host alias through the SSH config — `git@github-personal:…` to github.com — so the
@@ -10292,45 +10536,319 @@ def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optio
     return host
 
 
+def _account_gh_on_checkout(args: List[str]) -> bool:
+    """Whether a gh call that names no repository acts on the checkout's: `gh repo list`, `create`, `clone` and the
+    template lookups act on none, so its remote decides nothing."""
+    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+    action = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
+    # An org, user or owner option moves the call off any repository, so gh resolves none.
+    if any((arg == option or arg.startswith(option + '=' if option.startswith('--') else option))
+           and (not at or args[at - 1] not in _ACCOUNT_GH_OFF_REPO_VALUES)
+           for option in _ACCOUNT_GH_OFF_REPO.get(group, ()) for at, arg in enumerate(args)):
+        return False
+    # `gh attestation` needs `--owner` or `--repo`, and never reads the checkout; a group with no action only prints
+    # help, `gh browse` aside, which is an action itself.
+    return group in _ACCOUNT_GH_REPO_SCOPED and group != 'attestation' and (bool(action) or group == 'browse') and not (
+        group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
+
+
+# The options that make a repository command act on an org, a user or an owner instead.
+_ACCOUNT_GH_OFF_REPO = {'secret': ('--org', '-o', '--user', '-u'), 'variable': ('--org', '-o'),
+                        'ruleset': ('--org', '-o')}
+# Their other options that take a value, which is never that option even when spelled like one (`--body -oX`).
+_ACCOUNT_GH_OFF_REPO_VALUES = _ACCOUNT_GH_TEXT_OPTIONS | {'-e', '--env', '-r', '--repos', '-a', '--app', '-v',
+                                                          '--visibility'}
+
+
 def _account_gh(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> tuple:
-    """(the GitHub account a gh call acted as, no repository); empty when a token in the environment signs it in."""
+    """(the GitHub account a gh call acted as, the repository it acted on with whether the checkout decided it)."""
+    return _account_gh_login(args, env, cwd, state), _account_gh_acted_on(args, env, cwd, state)
+
+
+def _account_gh_login(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> list:
+    """The GitHub account a gh call acted as; empty when a token in the environment signs it in."""
     # A repository the command names is resolved against gh's own host, not against whatever this folder
     # happens to point at; only a call that names none falls back to the checkout's remote.
     repo_named, readable = _account_gh_repo(args, env)
     named, known = _account_gh_host(args, env)
     if not readable or not known:
-        return [], None
-    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
-    action = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0]
-    # `gh repo list`, `create`, `clone` and the template lookups act on no checkout, so its remote decides nothing.
-    checkout = repo_named is None and group in _ACCOUNT_GH_REPO_SCOPED and not (
-        group == 'repo' and action in ('list', 'create', 'clone', 'gitignore', 'license'))
+        return []
+    checkout = repo_named is None and _account_gh_on_checkout(args)
     if named is None and checkout and not isinstance(cwd, str):
         # gh reads the checkout's remote before GH_HOST, and an unknown folder cannot be read, so every
         # remaining answer would be a guess at an enterprise host.
-        return [], None
+        return []
     fallback, fallback_known = _account_known('GH_HOST', env)
     if not fallback_known:
-        return [], None
+        return []
     remote_host = None if named else (_account_gh_remote_host(cwd, env, state) if checkout else None)
     host = named or remote_host or fallback or 'github.com'
     if not host:
-        return [], None
+        return []
     lowered = host.lower()
     dotcom = lowered in ('github.com', 'github.localhost') or lowered.endswith(('.github.com', '.ghe.com'))
     for name in (_ACCOUNT_GH_TOKENS if dotcom else _ACCOUNT_GHE_TOKENS):
         # A value the walk could not read is not an absent one: it still signs the call in as whoever owns it.
         value, known = _account_known(name, env)
         if value or not known:
-            return [], None
+            return []
     # Keyed by folder too: a relative GH_CONFIG_DIR or XDG_CONFIG_HOME names a different config in each.
     login = _account_first_line(['gh', 'config', 'get', '-h', host, 'user'], cwd, env, state,
                                 ('gh-user', host, cwd, _account_env_key(env)))
     # The login gh holds for the host, which `gh auth switch` changes for every later call; a host the checkout's
     # remotes decide, found or not, also moves with a later remote change.
     active = ('github', 'git-remote') if checkout and not named else True
-    return ([{'platform': 'github', 'host': host, 'login': login, 'source': 'command', '_active': active}]
-            if login else []), None
+    return [{'platform': 'github', 'host': host, 'login': login, 'source': 'command', '_active': active}] if login else []
+
+
+# GitHub's own spelling of an owner or a repository, so a placeholder, a file reference or a stray word is never sent.
+_ACCOUNT_GH_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
+# A GraphQL query that looks up `repository(owner: $owner, name: $name)`, so the two fields name that repository.
+_ACCOUNT_GH_REPOSITORY_QUERY = re.compile(
+    r'\brepository\s*\(\s*(?:owner\s*:\s*\$owner\s*,?\s*name\s*:\s*\$name|name\s*:\s*\$name\s*,?\s*owner\s*:\s*\$owner)\s*\)')
+# GraphQL's strings, block strings and `#` comments: text in them selects no field.
+_ACCOUNT_GH_GRAPHQL_TEXT = re.compile(r'"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*')
+# `gh api`'s field options, by whether gh fills the `{owner}` and `{repo}` placeholders in their value: only `-F`'s.
+_ACCOUNT_GH_API_FIELDS = {'-F': True, '--field': True, '-f': False, '--raw-field': False}
+_ACCOUNT_GH_PLACEHOLDERS = ('{owner}', '{repo}')
+
+
+def _account_gh_acted_on(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> Optional[tuple]:
+    """(the repository a gh call acted on, whether the checkout's remote decided it), in gh's own order: the one it
+    names, else the checkout's for a command that acts on it; None when it acts on none or can't be told."""
+    group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
+    action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
+    # A help request acts on no repository; `-h` is the host under `gh auth` and the homepage under `gh repo create`
+    # and `edit`. Either word as an option's value (`--title -h`) is that value.
+    helps = {'--help'} if group == 'auth' or (group == 'repo' and action in ('create', 'edit')) else {'--help', '-h'}
+    if any(arg in helps and (not at or args[at - 1] not in _ACCOUNT_GH_TEXT_OPTIONS) for at, arg in enumerate(args)):
+        return None
+    if group == 'api':
+        return _account_gh_api_repo(args, after, env, cwd, state)
+    operand, readable = _account_gh_repo_operand(rest) if (
+        group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND) else (None, True)
+    # These actions have no `-R`, so gh refuses a call that gives one.
+    if not readable or (group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND and any(
+            arg in ('-R', '--repo') or arg.startswith(('-R', '--repo=')) for arg in rest)):
+        return None
+    # GH_REPO steers only a command that would otherwise read the checkout, never `gh repo list` or `create`.
+    if operand:
+        named, readable = operand, True
+    elif group == 'repo' and action not in _ACCOUNT_GH_REPO_OPERAND and action != 'create':
+        # Their words are names or files (`gh repo deploy-key add keys/id.pub`), never the repository.
+        named, readable = _account_option(args, ('-R', '--repo'), attached=True, skip=_ACCOUNT_GH_TEXT_OPTIONS)
+    else:
+        named, readable = _account_gh_repo(args, {**(env or {}), 'GH_REPO': ''}, strict=True)
+    if not readable:
+        return None
+    # gh reads GH_REPO only where it takes `-R`, which the operand actions don't.
+    if not named and _account_gh_on_checkout(args) and not (group == 'repo' and action in _ACCOUNT_GH_REPO_OPERAND):
+        named, readable = _account_known('GH_REPO', env)
+        if not readable:
+            return None
+    if named:
+        repo, checkout = _account_gh_named_repo(named, env, cwd, state), False
+    else:
+        on_checkout = _account_gh_on_checkout(args)
+        repo, checkout = _account_gh_checkout_repo(cwd, env, state, group) if on_checkout else None, True
+    text = _account_gh_repo_text(*repo) if repo else None
+    return (text, checkout) if text else None
+
+
+# `gh repo` actions whose operand is the repository; gh reads one without a slash as the signed-in user's.
+_ACCOUNT_GH_REPO_OPERAND = frozenset({'view', 'delete', 'archive', 'unarchive', 'edit', 'sync', 'clone', 'fork',
+                                      'set-default'})
+# Their options that take no value, and those that take one; after any other, the next word can't be placed.
+_ACCOUNT_GH_REPO_SWITCHES = frozenset({'-w', '--web', '-y', '--yes', '--clone', '--remote', '--default-branch-only',
+                                       '--force', '-v', '--view', '--unset', '--confirm'})
+_ACCOUNT_GH_REPO_VALUES = frozenset({'-b', '--branch', '--json', '-q', '--jq', '-t', '--template', '-s', '--source',
+                                     '--remote-name', '--org', '--fork-name', '--upstream-remote-name', '-d',
+                                     '--description', '-h', '--homepage', '--add-topic', '--remove-topic',
+                                     '--default-branch', '--visibility'})
+
+
+def _account_gh_repo_operand(rest: List[str]) -> tuple:
+    """(the repository a `gh repo` action names as its operand, whether it can be told); a bare REPO is the signed-in
+    user's, which can't be read offline."""
+    unplaced, literal = False, False
+    for at, arg in enumerate(rest):
+        before = rest[at - 1] if at else ''
+        if literal:
+            pass
+        elif arg == '--':
+            # Every word after it is an operand, an option's spelling included.
+            literal = True
+            continue
+        elif arg.startswith('-'):
+            continue
+        elif before.startswith('-') and '=' not in before and before not in _ACCOUNT_GH_REPO_SWITCHES:
+            unplaced = unplaced or before not in _ACCOUNT_GH_REPO_VALUES
+            continue
+        if _TRANSFER_SUBSTITUTED in arg or '/' not in arg:
+            return None, False
+        return _account_value(arg), _account_value(arg) is not None
+    return None, not unplaced
+
+
+def _account_gh_api_repo(args: List[str], after: List[str], env: Dict, cwd: Optional[str],
+                         state: Dict) -> Optional[tuple]:
+    """The repository a `gh api` call names, only through gh's placeholders or a GraphQL call's `owner` and `name`
+    fields: an endpoint without placeholders is a path gh sends as it is, which may name a repository or none."""
+    fields, endpoint, typed_values = {}, None, []
+    for at, arg in enumerate(after):
+        before = after[at - 1] if at else ''
+        if before in _ACCOUNT_GH_API_FIELDS:
+            typed, field = _ACCOUNT_GH_API_FIELDS[before], arg
+        elif arg.split('=', 1)[0] in ('--field', '--raw-field') and '=' in arg:
+            typed, field = arg.startswith('--field'), arg.split('=', 1)[1]
+        elif arg[:2] in ('-f', '-F') and len(arg) > 2:
+            typed, field = arg[:2] == '-F', arg[2:]
+        else:
+            # The endpoint: the first word that is no option's value.
+            if endpoint is None and not arg.startswith('-') and before not in _ACCOUNT_GH_TEXT_OPTIONS | {'--hostname'}:
+                endpoint = arg
+            continue
+        key, _, value = field.partition('=')
+        if typed:
+            typed_values.append(value)
+        if key in ('owner', 'name', 'query', 'operationName'):
+            fields[key] = (value, typed)
+    host = _account_gh_api_host(args, env, cwd, state)
+    if not host:
+        return None
+    templated = bool(endpoint) and any(mark in endpoint for mark in _ACCOUNT_GH_PLACEHOLDERS)
+    base, checkout = None, False
+    if templated or any(mark in value for value in typed_values for mark in _ACCOUNT_GH_PLACEHOLDERS):
+        # gh fills them from GH_REPO, else from the checkout's remote.
+        named, known = _account_known('GH_REPO', env)
+        if not known:
+            return None
+        base, checkout = (_account_gh_named_repo(named, env, cwd, state), False) if named else (
+            _account_gh_checkout_repo(cwd, env, state), True)
+        # The request goes to the API host, so a repository on another host is not the one it reached.
+        if base is None or base[0].lower() != host.lower():
+            return None
+    if templated:
+        repo = _account_gh_endpoint_repo(_account_gh_fill(endpoint, True, base), host)
+    elif endpoint == 'graphql' and 'owner' in fields and 'name' in fields and 'operationName' not in fields and not any(
+            arg == '--input' or arg.startswith('--input=') for arg in after) and (
+            _account_gh_looks_up_repository(fields.get('query', ('', False))[0])):
+        # An operationName picks one of several operations, which may not be the one that looks the repository up;
+        # with `--input` the body is that file, and the fields only go to the query string.
+        owner, name = (_account_gh_fill(*fields[key], base) for key in ('owner', 'name'))
+        repo = _account_gh_repo_text(host, owner, name)
+    else:
+        repo = None
+    return (repo, checkout) if repo else None
+
+
+def _account_gh_looks_up_repository(query: str) -> bool:
+    """Whether a GraphQL query selects `repository(owner: $owner, name: $name)` outside its strings and comments; an
+    unclosed string leaves the rest unreadable, and a `@skip` or `@include` may drop the lookup, so neither selects
+    it."""
+    selected = _ACCOUNT_GH_GRAPHQL_TEXT.sub(' ', query)
+    return '"' not in selected and not re.search(r'@\s*(?:skip|include)\b', selected) and bool(
+        _ACCOUNT_GH_REPOSITORY_QUERY.search(selected))
+
+
+def _account_gh_endpoint_repo(endpoint: str, host: str) -> Optional[str]:
+    """The repository a REST endpoint addresses as `repos/OWNER/REPO/…`; None for any other path."""
+    parts = endpoint.split('?', 1)[0].strip('/').split('/')
+    return _account_gh_repo_text(host, parts[1], parts[2]) if len(parts) >= 3 and parts[0] == 'repos' else None
+
+
+def _account_gh_fill(value: str, typed: bool, base: Optional[tuple]) -> str:
+    """A `gh api` field's value with gh's placeholders filled from the repository they stand for."""
+    if not typed or not base:
+        return value
+    return value.replace('{owner}', base[1]).replace('{repo}', base[2])
+
+
+def _account_gh_api_host(args: List[str], env: Dict, cwd: Optional[str], state: Dict) -> Optional[str]:
+    """The host a `gh api` call talks to: `--hostname`, else gh's default host; None when unreadable."""
+    host, known = _account_option(args, ('--hostname',), skip=_ACCOUNT_GH_TEXT_OPTIONS)
+    if host or not known:
+        return host
+    return _account_gh_default_host(env, cwd, state)
+
+
+def _account_gh_default_host(env: Dict, cwd: Optional[str], state: Dict) -> Optional[str]:
+    """gh's default host: GH_HOST, else the one host hosts.yml holds, else github.com; None when it can't be told."""
+    host, known = _account_known('GH_HOST', env)
+    if not known or host:
+        return host if known else None
+    # A github.com login means hosts.yml holds it, so it is not one enterprise host alone.
+    login = _account_first_line(['gh', 'config', 'get', '-h', 'github.com', 'user'], cwd, env, state,
+                                ('gh-user', 'github.com', cwd, _account_env_key(env)))
+    return 'github.com' if login else None
+
+
+def _account_gh_named_repo(named: str, env: Dict, cwd: Optional[str], state: Dict) -> Optional[tuple]:
+    """(host, owner, name) of a repository written as gh takes one: `OWNER/REPO` on gh's default host,
+    `HOST/OWNER/REPO` or a URL."""
+    if '://' in named:
+        host = _account_host_of(named)
+        try:
+            path = _transfer_url_split(named).path
+        except ValueError:
+            # A malformed URL (`https://[x/o/r`) names no repository gh could read.
+            return None
+        # gh reads the first two path segments as they are, so `//r/pull/1` names no owner.
+        parts = path.split('/')[1:3]
+        if len(parts) == 2 and parts[1].endswith('.git'):
+            parts[1] = parts[1][:-4]
+    else:
+        parts = named.split('/')
+        host = parts.pop(0) if len(parts) == 3 else _account_gh_default_host(env, cwd, state)
+    return (host, parts[0], parts[1]) if host and len(parts) == 2 and all(parts) else None
+
+
+def _account_gh_checkout_repo(cwd: Optional[str], env: Dict, state: Dict, group: str = '') -> Optional[tuple]:
+    """(host, owner, name) of the remote gh takes as the checkout's repository; None when it can't be read. `gh
+    variable` and `gh secret` take gh's name order without set-default, and `gh secret` refuses more than one remote."""
+    if group == 'secret' and len(_account_gh_remotes(cwd, env, state)) > 1:
+        return None
+    url, resolved = _account_gh_remote(cwd, env, state, group not in ('secret', 'variable')) or (None, None)
+    host = _account_gh_mapped_host(url, cwd, state) if url else None
+    fallback, known = _account_known('GH_HOST', env)
+    # gh drops the remotes not on GH_HOST, or on hosts it isn't signed in to, before set-default or its name order;
+    # which hosts it is signed in to can't be read here, so a pick among remotes across hosts is left unknown.
+    hosts = {(_account_gh_mapped_host(remote, cwd, state) or '').lower()
+             for _name, remote in _account_gh_remotes(cwd, env, state)}
+    if not known or len(hosts) > 1:
+        return None
+    if host and fallback and host.lower() != fallback.lower():
+        return None
+    # gh always knows GH_HOST, whose login may come from an enterprise token in the environment.
+    if host and not fallback and not _account_gh_signs_in(host, cwd, env, state):
+        return None
+    repo = (resolved if resolved != 'base' else None) or (_account_repo_of(url) if host else None)
+    parts = repo.split('/') if host and repo else []
+    return (host, parts[0], parts[1]) if len(parts) == 2 else None
+
+
+def _account_gh_mapped_host(url: str, cwd: Optional[str], state: Dict) -> Optional[str]:
+    """The host a remote URL reaches, an SSH alias as the host it stands for; None when that can't be told."""
+    host = _account_host_of(url)
+    if host and ('://' not in url or url.startswith('ssh://')):
+        # An SSH alias that can't be looked up could stand for any host, and one ssh leaves dotless names none.
+        host = _transfer_ssh_hostname(host, [], cwd, state)[0]
+        host = host if '.' in host else None
+    return host
+
+
+def _account_gh_signs_in(host: str, cwd: Optional[str], env: Dict, state: Dict) -> bool:
+    """Whether gh can sign in to a checkout's host, or refuses the call: github.com, or a host it holds a login for,
+    a ghe.com tenant included."""
+    return host.lower() == 'github.com' or bool(_account_first_line(
+        ['gh', 'config', 'get', '-h', host, 'user'], cwd, env, state, ('gh-user', host, cwd, _account_env_key(env))))
+
+
+def _account_gh_repo_text(host: str, owner: str, name: str) -> Optional[str]:
+    """A repository as `owner/repo`, or `host/owner/repo` off github.com; None when a part isn't a GitHub name."""
+    if not all(_ACCOUNT_GH_NAME.match(part) for part in (owner, name)) or not _account_value(host):
+        return None
+    return '%s/%s' % (owner, name) if host.lower() == 'github.com' else '%s/%s/%s' % (host, owner, name)
 
 
 def _account_aws_env_profile(env: Dict) -> Optional[str]:
@@ -10809,9 +11327,11 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
     None."""
     if program == 'gh' and '--help' not in args:
         group, after = _account_cobra_subcommand(args, _ACCOUNT_GH_SWITCH_OPTIONS)
-        if group == 'auth' and _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)[0] in (
-                'switch', 'login', 'logout'):
+        action, rest = _account_cobra_subcommand(after, _ACCOUNT_GH_SWITCH_OPTIONS)
+        if group == 'auth' and action in ('switch', 'login', 'logout'):
             return 'github'
+        if group == 'repo' and _account_gh_moves_checkout(action, rest):
+            return 'gh-default'
     if program == 'git':
         subcommand, after = _account_subcommand(args, _ACCOUNT_GIT_VALUE_OPTIONS)
         edit = _account_subcommand(after, _ACCOUNT_GIT_VALUE_OPTIONS)[0] if subcommand == 'remote' else ''
@@ -10839,6 +11359,8 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
             return 'git-remote'
         if written([at for at, arg in enumerate(after) if _ACCOUNT_REMOTE_KEY.match(arg)]):
             return 'git-remote'
+        if written([at for at, arg in enumerate(after) if _ACCOUNT_GH_RESOLVED_KEY.match(arg)]):
+            return 'gh-default'
     if program == 'kubectl':
         subcommand, after = _account_cobra_subcommand(args, _ACCOUNT_KUBE_SWITCHES)
         action = _account_cobra_subcommand(after, _ACCOUNT_KUBE_SWITCHES)[0] if subcommand == 'config' else ''
@@ -10880,6 +11402,20 @@ def _account_switches(program: str, args: List[str]) -> Optional[str]:
     return None
 
 
+def _account_gh_moves_checkout(action: str, rest: List[str]) -> bool:
+    """Whether a `gh repo` action changes the remote gh resolves the checkout to: `set-default` writes it (`--view`
+    only prints it, `-h` is help), `create --source` and `fork --remote` or a fork of the checkout add a remote."""
+    if action == 'set-default':
+        return not {'-v', '--view', '-h'} & set(rest)
+    if action == 'create':
+        return any(arg in ('-s', '--source') or arg.startswith(('-s', '--source=')) for arg in rest)
+    if action != 'fork':
+        return False
+    # A fork of the checkout itself, named by no operand, adds the fork as a remote too.
+    return _account_gh_repo_operand(rest)[0] is None or any(
+        arg == '--remote' or arg.startswith('--remote=') for arg in rest)
+
+
 _ACCOUNT_KUBE_WRITERS = frozenset({'kubectx', 'minikube', 'kind', 'k3d', 'eksctl'})
 _ACCOUNT_KUBE_WRITE_WORD = re.compile(r'^(?:get-credentials|[\w-]*kubeconfig|use-context|set-context)$', re.I)
 
@@ -10889,6 +11425,8 @@ _ACCOUNT_REMOTE_EDITS = frozenset({'add', 'set-url', 'rename', 'remove', 'rm'})
 _ACCOUNT_REMOTE_KEY = re.compile(
     r'^(?:remote\.(?P<remote>.+)\.(?:url|pushurl)|url\..+\.(?:insteadof|pushinsteadof)'
     r'|branch\..+\.(?:remote|pushremote)|remote\.pushdefault)$', re.IGNORECASE)
+# The key `gh repo set-default` writes, which moves the repository gh reads from the checkout.
+_ACCOUNT_GH_RESOLVED_KEY = re.compile(r'^remote\..+\.gh-resolved$', re.IGNORECASE)
 _ACCOUNT_INCLUDE_KEY = re.compile(r'^include(?:if\..+)?\.path$', re.IGNORECASE)
 
 
@@ -11045,7 +11583,7 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
         # and the hook's ambient environment decide who ran it.
         items = _TransferLexer(command).read() or []
         shell = _transfer_shell(_account_chain_ran(items) if succeeded and sure else items, cwd, {}, 0)
-        found, pushes, named = [], [], []
+        found, pushes, named, gh_repos = [], [], [], []
         state['account_implicit_call'] = []
         # Accounts are read when the turn ends, so one an earlier call took from the active configuration is the
         # switched one if a later call switched it. Those earlier accounts are dropped then, in place.
@@ -11056,8 +11594,9 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             edited |= _account_call_writes(program, args, state)
             switched = _account_switches(program, args)
             # Run as another user, a switch changes that user's configuration, not ours; only a git write to this
-            # repository's config, which both read, still moves our pushes.
-            if switched and other_user and (switched not in ('git-remote', 'git-branch', 'git-include') or any(
+            # repository's config, which both read, still moves our pushes and the repository gh reads.
+            local = ('git-remote', 'git-branch', 'git-include', 'gh-default')
+            if switched and other_user and (switched not in local or any(
                     arg in ('--global', '--system', '-f', '--file', '-C', '--git-dir')
                     or arg.startswith(('--file=', '--git-dir=')) for arg in args)):
                 switched = None
@@ -11080,6 +11619,18 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 # A gh login read from the checkout's remote host moves with the remote.
                 moving = {'git-remote'} if switched != 'git-branch' else set()
                 hit = [item for item in taken if item[0] in moving]
+                for _key, accounts, account in hit:
+                    if account in accounts:
+                        accounts.remove(account)
+                taken[:] = [item for item in taken if item not in hit]
+                if moving:
+                    gh_repos[:] = [repo for repo in gh_repos if not repo[1]]
+                    _account_withdraw_gh_repos(state)
+            elif switched == 'gh-default':
+                # Moves what the checkout resolves to, like a remote change, and nothing a push reached.
+                gh_repos[:] = [repo for repo in gh_repos if not repo[1]]
+                _account_withdraw_gh_repos(state)
+                hit = [item for item in taken if item[0] == 'git-remote']
                 for _key, accounts, account in hit:
                     if account in accounts:
                         accounts.remove(account)
@@ -11108,6 +11659,10 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             implicit_call = state['account_implicit_call']
             before = len(implicit_call)
             accounts, reached = handler(args, env, call_cwd, state)
+            if program == 'gh':
+                # The repository a gh call acted on is no push, so it rides under its own key.
+                gh_repos.extend([reached] if reached else [])
+                reached = None
             # A push named outright stays known whatever branch a bare push to the same place in this call followed.
             named.extend(push for push in reached or [] if push not in implicit_call[before:])
             implicit_call[:] = [push for push in implicit_call if push not in named]
@@ -11129,6 +11684,8 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
             _account_switch_all(edited, state)
             if 'git' in edited:
                 pushes = []
+            if edited & {'git', 'git-remote'}:
+                gh_repos = [repo for repo in gh_repos if not repo[1]]
         resolved = {}
         if found:
             resolved['accounts'] = found
@@ -11140,6 +11697,10 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 resolved['pushed_remote'] = pushed_remote
             if len(pushes) > 1:
                 resolved['pushed'] = [{'repo': repo, 'remote': remote} for repo, remote in pushes]
+        if gh_repos:
+            resolved['gh_repo'] = gh_repos[0][0]
+            # Popped by _with_accounts, which remembers the entry so a later remote change can withdraw it.
+            resolved['_gh_repo_checkout'] = gh_repos[0][1]
         return resolved or None
     except Exception:
         return None
@@ -11149,11 +11710,21 @@ def _with_accounts(entry: Dict, resolved: Optional[Dict], state: Optional[Dict] 
     """The tool_use entry with the accounts its call acted as, and the repository a push reached; given the turn's
     state, a push is remembered so a later remote change in the turn can withdraw it."""
     if resolved:
+        checkout = resolved.pop('_gh_repo_checkout', False)
         entry.update(resolved)
+        if state is not None and checkout:
+            # Read from the checkout's remote when the turn ends, so a later remote change leaves it unknown.
+            state.setdefault('account_gh_checkout', []).append(entry)
         if state is not None and resolved.get('pushed_repo'):
             # With the pushes its branch's config chose, which only a later branch change moves.
             state.setdefault('account_pushes', []).append((entry, list(state.get('account_implicit_call') or [])))
     return entry
+
+
+def _account_withdraw_gh_repos(state: Dict) -> None:
+    """Drop every repository an earlier gh call in the turn took from the checkout's remote, which has since moved."""
+    for entry in state.pop('account_gh_checkout', []):
+        entry.pop('gh_repo', None)
 
 
 def _account_withdraw(entry: Dict, moved) -> None:
@@ -11283,6 +11854,8 @@ def _account_switch_all(keys: set, state: Dict) -> None:
         for entry, _implicit in held:
             _account_withdraw(entry, lambda _repo, _remote: True)
         held[:] = [(entry, implicit) for entry, implicit in held if entry.get('pushed_repo')]
+    if 'git-remote' in keys:
+        _account_withdraw_gh_repos(state)
     hit = [item for item in taken if item[0] in keys]
     for _key, accounts, account in hit:
         if account in accounts:

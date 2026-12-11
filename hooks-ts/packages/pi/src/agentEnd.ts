@@ -36,7 +36,7 @@
 import type { AccountIdentity } from "../../core/src/accountIdentity.ts";
 import type { ApiClient } from "../../core/src/client.ts";
 import type { Telemetry } from "../../core/src/telemetry.ts";
-import { resolveTransfers, type Transfer } from "../../core/src/transfer.ts";
+import { resolveShellFacts, type Transfer } from "../../core/src/transfer.ts";
 import { buildTurnLogBody, shouldPostTurn } from "../../core/src/turnLog.ts";
 import type { TurnRecord, TurnStore, TurnToolCall } from "../../core/src/turn.ts";
 
@@ -154,7 +154,7 @@ function dispatchTurnLog(
   try {
     const completedAtMs = (deps.now ?? Date.now)();
     const dispatchedAtMs = completedAtMs;
-    const post = (transfers: ReadonlyMap<string, Transfer>): Promise<boolean> =>
+    const post = ({ transfers, ghRepos }: { transfers: ReadonlyMap<string, Transfer>; ghRepos?: ReadonlyMap<string, string> }): Promise<boolean> =>
       deps.client.postTurnLog(
         buildTurnLogBody(record, {
           cwd,
@@ -163,12 +163,13 @@ function dispatchTurnLog(
           ...(deps.apiKey === undefined ? {} : { apiKey: deps.apiKey }),
           ...(deps.accountIdentity === undefined ? {} : { accountIdentity: deps.accountIdentity }),
           transfers,
+          ...(ghRepos === undefined ? {} : { ghRepos }),
         }),
       );
 
     // The whole point of the file: dispatched, not awaited. Transfer lookups ride the same detached chain.
-    void resolveTransfers(record.tool_calls ?? [], cwd)
-      .catch(() => new Map<string, Transfer>())
+    void resolveShellFacts(record.tool_calls ?? [], cwd)
+      .catch(() => ({ transfers: new Map<string, Transfer>() }))
       .then(post)
       .then((ok) => {
         if (ok) return;
