@@ -138,6 +138,19 @@ function Find-Python {
     return $null
 }
 
+# Only SYSTEM and Administrators may use the folder: drop inherited ACEs (Users may add
+# files under a subfolder of %TEMP%) so nobody else can plant a module next to the script.
+function Lock-PrivateDirectory {
+    param([string]$Path)
+
+    try {
+        $null = & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 # Download the Python onboard script
 function Get-OnboardScript {
     param([string]$Url)
@@ -186,13 +199,29 @@ function Main {
     # Download the Python script
     $scriptContent = Get-OnboardScript -Url $ONBOARD_PY_URL
 
-    # Create a temporary file for the Python script
-    $tempFile = [System.IO.Path]::GetTempFileName()
-    $tempPyFile = [System.IO.Path]::ChangeExtension($tempFile, ".py")
+    # A private folder with an unguessable name, so no other local user can plant or swap
+    # the installer this runs as admin. New-Item fails if the path already exists.
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("unbound-onboard-" + [System.IO.Path]::GetRandomFileName())
+    try {
+        $null = New-Item -ItemType Directory -Path $tempDir
+    } catch {
+        Exit-WithError "Failed to create a temporary directory: $_"
+    }
+    if (-not (Lock-PrivateDirectory -Path $tempDir)) {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        Exit-WithError "Failed to restrict access to the temporary directory $tempDir"
+    }
+    $tempPyFile = Join-Path $tempDir "onboard.py"
 
     try {
-        # Write the Python script to temp file
-        [System.IO.File]::WriteAllText($tempPyFile, $scriptContent, [System.Text.Encoding]::UTF8)
+        # CreateNew: fail rather than write into a file that is already there
+        $stream = [System.IO.File]::Open($tempPyFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $writer = New-Object System.IO.StreamWriter($stream, [System.Text.Encoding]::UTF8)
+        try {
+            $writer.Write($scriptContent)
+        } finally {
+            $writer.Dispose()
+        }
 
         # Build arguments for the Python script
         $pythonArgs = @($tempPyFile)
@@ -266,13 +295,8 @@ function Main {
 
     } finally {
         Remove-Item Env:UNBOUND_MDM_KEY -ErrorAction SilentlyContinue
-        # Clean up temporary files
-        if (Test-Path $tempFile) {
-            Remove-Item $tempFile -ErrorAction SilentlyContinue
-        }
-        if (Test-Path $tempPyFile) {
-            Remove-Item $tempPyFile -ErrorAction SilentlyContinue
-        }
+        # Clean up the private temp directory and the script in it
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # Return the exit code
