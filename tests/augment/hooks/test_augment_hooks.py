@@ -1143,6 +1143,28 @@ class TestMdmManagedSettings(unittest.TestCase):
         names = {r["toolName"] for r in data["toolPermissions"]}
         self.assertEqual(names, {"launch-process", "bash", "mcp:.*"})
 
+    def test_windows_managed_hook_runs_isolated_and_upgrades_old_launcher(self):
+        """The ProgramData hook folder is user-writable, so the launcher passes -I (the
+        script's folder stays off sys.path). An earlier `py -3 "<script>"` entry is moved
+        onto it; a foreign hook is left alone."""
+        script = self.managed / "hooks" / "unbound.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("# stub")
+        foreign = {"type": "command", "command": "py -3 other.py", "timeout": 5}
+        (self.managed / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": ".*", "hooks": [{"type": "command", "command": f'py -3 "{script}"', "timeout": 60}]},
+            {"matcher": ".*", "hooks": [foreign]},
+        ]}}))
+        with patch.object(self.mdm.platform, "system", return_value="Windows"), \
+                patch.object(self.mdm.shutil, "which", return_value="C:\\Windows\\py.exe"), \
+                patch.object(self.mdm, "download_file", return_value=True):
+            self.assertTrue(self.mdm.setup_managed_hooks())
+        hooks = self._settings()["hooks"]
+        self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["command"], f'py -3 -I "{script}"')
+        self.assertEqual(hooks["PreToolUse"][1]["hooks"], [foreign])
+        self.assertEqual(len(hooks["PreToolUse"]), 2)
+        self.assertEqual(hooks["Stop"][0]["hooks"][0]["command"], f'py -3 -I "{script}"')
+
     def test_managed_merges_hooks_preserves_foreign(self):
         """FIX 1: settings.json is shared with the org's own Augment config, so
         setup MERGES per-entry — a foreign PreToolUse hook is preserved and ours

@@ -433,7 +433,7 @@ def _dispatch_skills_sync(api_key):
             script = os.path.abspath(__file__)
             if not os.path.isfile(script):
                 return
-            command = [sys.executable, script, '--sync-skills']
+            command = [sys.executable, '-I', script, '--sync-skills']
         kwargs = {
             'stdin': subprocess.DEVNULL,
             'stdout': subprocess.DEVNULL,

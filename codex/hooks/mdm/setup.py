@@ -964,7 +964,9 @@ def setup_managed_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
         # "Application Support"). On Windows, invoke via `py -3` (falling back
         # to `python`) so the hook can actually execute the .py file.
         if system == "windows":
-            launcher = "py -3" if shutil.which("py") else "python"
+            # -I: ProgramData is user-writable; isolated mode keeps the script's folder
+            # (and PYTHON* env vars) off sys.path so a planted module can't load.
+            launcher = "py -3 -I" if shutil.which("py") else "python -I"
             hook_command = f'{launcher} "{script_path}"'
         else:
             hook_command = f'"{script_path}"'

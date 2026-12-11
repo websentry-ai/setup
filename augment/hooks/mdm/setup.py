@@ -1048,7 +1048,9 @@ def setup_managed_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
         # PowerShell so the quoted launcher parses correctly.
         is_windows = system == "windows"
         if is_windows:
-            launcher = "py -3" if shutil.which("py") else "python"
+            # -I: ProgramData is user-writable; isolated mode keeps the script's folder
+            # (and PYTHON* env vars) off sys.path so a planted module can't load.
+            launcher = "py -3 -I" if shutil.which("py") else "python -I"
             hook_command = f'{launcher} "{script_path}"'
             extra = {"shell": "powershell"}
         else:
@@ -1074,6 +1076,14 @@ def setup_managed_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
                 )
                 if not our_hook_exists:
                     existing_config.extend(new_config)
+                elif is_windows:
+                    # Move an earlier Windows install of our script onto the current launcher.
+                    for item in existing_config:
+                        item_hooks = item.get("hooks") if isinstance(item, dict) else None
+                        for hook in item_hooks if isinstance(item_hooks, list) else []:
+                            cmd = hook.get("command") if isinstance(hook, dict) else None
+                            if isinstance(cmd, str) and str(script_path) in cmd:
+                                hook["command"] = hook_command
             elif existing_config is None:
                 settings["hooks"][event] = new_config
             # A foreign non-list hooks[event] is left untouched — never clobber an
