@@ -16,6 +16,8 @@ import webbrowser
 from pathlib import Path
 from typing import Tuple, Optional, Dict, List
 import threading
+import hmac
+import secrets
 import http.server
 import socketserver
 import socket
@@ -231,6 +233,7 @@ def remove_env_var(var_name: str) -> Tuple[str, str]:
 def run_callback_server(frontend_url: str) -> Optional[Dict[str, any]]:
     result: Dict[str, any] = {"method": None, "path": None, "query": None, "headers": None, "body": None}
     done_evt = threading.Event()
+    state = secrets.token_urlsafe(32)
 
     class CallbackHandler(http.server.BaseHTTPRequestHandler):
         def _finish(self, code: int = 200, message: bytes = b"Logged in successfully! You can close this tab.") -> None:
@@ -245,12 +248,15 @@ def run_callback_server(frontend_url: str) -> Optional[Dict[str, any]]:
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            query = dict(urllib.parse.parse_qsl(parsed.query))
+            if parsed.path != "/callback" or not hmac.compare_digest(query.get("state", ""), state):
+                self._finish(code=400, message=b"Invalid callback.")
+                return
             result["method"] = "GET"
             result["path"] = self.path
-            result["query"] = dict(urllib.parse.parse_qsl(parsed.query))
+            result["query"] = query
             result["headers"] = {k: v for k, v in self.headers.items()}
             result["body"] = None
-            query = result["query"]
             if "error" in query:
                 self._finish(code=400, message=f"Setup failed: {query['error'][:200]}\nPlease try again or contact support.".encode())
             else:
@@ -266,7 +272,7 @@ def run_callback_server(frontend_url: str) -> Optional[Dict[str, any]]:
     try:
         httpd = _CallbackServer(("127.0.0.1", 0), CallbackHandler)
         port = httpd.server_address[1]
-        callback_url = f"http://127.0.0.1:{port}/callback"
+        callback_url = f"http://127.0.0.1:{port}/callback?state={state}"
 
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()

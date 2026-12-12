@@ -10,6 +10,8 @@ import webbrowser
 from pathlib import Path
 from typing import Tuple, Optional
 import threading
+import hmac
+import secrets
 import http.server
 import socketserver
 import json
@@ -198,6 +200,7 @@ def run_callback_server(frontend_url: str) -> Optional[str]:
     """Run a local HTTP server to receive the OAuth callback. Returns the API key or None."""
     api_key_holder = [None]
     done_evt = threading.Event()
+    state = secrets.token_urlsafe(32)
 
     class CallbackHandler(http.server.BaseHTTPRequestHandler):
         def _finish(self, code=200, message=b"Logged in successfully! You can close this tab."):
@@ -214,7 +217,7 @@ def run_callback_server(frontend_url: str) -> Optional[str]:
             parsed = urllib.parse.urlparse(self.path)
             query = dict(urllib.parse.parse_qsl(parsed.query))
 
-            if parsed.path != "/callback" or "api_key" not in query:
+            if parsed.path != "/callback" or not hmac.compare_digest(query.get("state", ""), state) or "api_key" not in query:
                 self._finish(code=400, message=b"Unexpected request. Please complete the OAuth flow in your browser.")
                 return
 
@@ -231,7 +234,7 @@ def run_callback_server(frontend_url: str) -> Optional[str]:
     try:
         httpd = _CallbackServer(("127.0.0.1", 0), CallbackHandler)
         _, port = httpd.server_address
-        callback_url = f"http://127.0.0.1:{port}/callback"
+        callback_url = f"http://127.0.0.1:{port}/callback?state={state}"
 
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
