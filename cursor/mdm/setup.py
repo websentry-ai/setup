@@ -922,6 +922,16 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     debug_print(f"Hooks JSON path: {hooks_json}")
     debug_print(f"Script path: {script_path}")
 
+    # Lock before downloading: the hook runs as every Cursor user, so only root may write here.
+    # Warn rather than abort, so a chmod failure never leaves the hook uninstalled.
+    try:
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(hooks_dir, 0o755)
+        debug_print(f"Set hooks directory permissions to 755")
+        print("✅ Set hooks directory permissions")
+    except Exception as e:
+        print(f"⚠️  Could not set directory permissions: {e}")
+
     print("\n📥 Downloading hooks configuration...")
     if not download_file(HOOKS_URL, temp_hooks_json):
         return False, False
@@ -941,6 +951,11 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         debug_print(f"Failed to handle hooks.json: {e}")
         return False, False
     print("✅ hooks.json downloaded")
+    # Always reset: it picks the command every Cursor user runs, and an old file may be group-writable.
+    try:
+        os.chmod(hooks_json, 0o644)
+    except Exception as e:
+        print(f"⚠️  Could not set hooks.json permissions: {e}")
 
     print("📥 Downloading unbound.py script...")
     if not download_file(SCRIPT_URL, script_path, gateway_url):
@@ -948,19 +963,11 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     print("✅ unbound.py downloaded")
 
     try:
-        current_mode = script_path.stat().st_mode
-        os.chmod(script_path, current_mode | 0o111)
+        # Explicit 0755: the copied old mode may be group-writable, and a fresh curl file follows the umask.
+        os.chmod(script_path, 0o755)
         print("✅ Made unbound.py executable")
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
-
-    # Set proper permissions for hooks directory (allow users to write logs)
-    try:
-        os.chmod(hooks_dir, 0o775)
-        debug_print(f"Set hooks directory permissions to 775")
-        print("✅ Set hooks directory permissions")
-    except Exception as e:
-        print(f"⚠️  Could not set directory permissions: {e}")
 
     return True, hooks_changed
 
