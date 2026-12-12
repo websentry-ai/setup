@@ -949,7 +949,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     try:
         current_mode = script_path.stat().st_mode
-        os.chmod(script_path, current_mode | 0o111)
+        # Executable for all, writable by root only: download_file copies the old mode, which may be group-writable.
+        os.chmod(script_path, (current_mode | 0o111) & ~0o022)
         print("✅ Made unbound.py executable")
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
