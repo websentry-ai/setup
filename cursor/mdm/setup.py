@@ -922,6 +922,16 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     debug_print(f"Hooks JSON path: {hooks_json}")
     debug_print(f"Script path: {script_path}")
 
+    # Lock before downloading: the hook runs as every Cursor user, so only root may write here.
+    # Warn rather than abort, so a chmod failure never leaves the hook uninstalled.
+    try:
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(hooks_dir, 0o755)
+        debug_print(f"Set hooks directory permissions to 755")
+        print("✅ Set hooks directory permissions")
+    except Exception as e:
+        print(f"⚠️  Could not set directory permissions: {e}")
+
     print("\n📥 Downloading hooks configuration...")
     if not download_file(HOOKS_URL, temp_hooks_json):
         return False, False
@@ -953,14 +963,6 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         print("✅ Made unbound.py executable")
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
-
-    # Only root may write here: the hook runs as every Cursor user, and logs go to ~/.cursor/hooks.
-    try:
-        os.chmod(hooks_dir, 0o755)
-        debug_print(f"Set hooks directory permissions to 755")
-        print("✅ Set hooks directory permissions")
-    except Exception as e:
-        print(f"⚠️  Could not set directory permissions: {e}")
 
     return True, hooks_changed
 
