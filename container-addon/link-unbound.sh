@@ -21,11 +21,13 @@ for h in /root /home/*; do
   # We only COUNT real-file replacements here to surface them in the summary log (not skip).
   [ -e "$dest" ] && [ ! -L "$dest" ] && replaced=$((replaced+1))
   mkdir -p "$h/.unbound" 2>/dev/null || continue
-  ln -sf "$SRC" "$dest" 2>/dev/null || continue
-  u=$(stat -c %u "$h" 2>/dev/null) && g=$(stat -c %g "$h" 2>/dev/null) && {
-    chown "$u:$g" "$h/.unbound" 2>/dev/null || true
-    chown -h "$u:$g" "$dest" 2>/dev/null || true
-  }
+  u=$(stat -c %u "$h" 2>/dev/null) && g=$(stat -c %g "$h" 2>/dev/null) || continue
+  # Work inside the verified real directory, so swapping .unbound for a symlink now cannot redirect ln or chown.
+  (
+    cd "$h/.unbound" 2>/dev/null && [ "$(pwd -P)" = "$(cd "$h" && pwd -P)/.unbound" ] || exit 1
+    ln -sf "$SRC" config.json 2>/dev/null || exit 1
+    chown -h "$u:$g" . config.json 2>/dev/null || true
+  ) || continue
   linked=$((linked+1))
 done
 echo "unbound-hooks: linked host config into $linked home(s) (replaced $replaced local file(s))"
