@@ -954,10 +954,10 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
 
-    # Set proper permissions for hooks directory (allow users to write logs)
+    # Only root may write here: the hook runs as every Cursor user, and logs go to ~/.cursor/hooks.
     try:
-        os.chmod(hooks_dir, 0o775)
-        debug_print(f"Set hooks directory permissions to 775")
+        os.chmod(hooks_dir, 0o755)
+        debug_print(f"Set hooks directory permissions to 755")
         print("✅ Set hooks directory permissions")
     except Exception as e:
         print(f"⚠️  Could not set directory permissions: {e}")
