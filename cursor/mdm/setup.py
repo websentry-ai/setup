@@ -834,7 +834,9 @@ def rewrite_hook_commands_for_windows(hooks_json_path: Path, script_path: Path) 
     except Exception as e:
         debug_print(f"Failed to parse hooks.json for Windows rewrite: {e}")
         return
-    launcher = "py -3" if shutil.which("py") else "python"
+    # -I: the hooks folder is under ProgramData, where any user can add files; isolated
+    # mode keeps the script's folder (and PYTHON* env vars) off sys.path.
+    launcher = "py -3 -I" if shutil.which("py") else "python -I"
     new_command = f'{launcher} "{script_path}"'
     hooks = data.get("hooks", {}) if isinstance(data, dict) else {}
     for event_hooks in hooks.values() if isinstance(hooks, dict) else []:
