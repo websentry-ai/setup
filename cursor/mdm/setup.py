@@ -948,9 +948,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     print("✅ unbound.py downloaded")
 
     try:
-        current_mode = script_path.stat().st_mode
-        # Executable for all, writable by root only: download_file copies the old mode, which may be group-writable.
-        os.chmod(script_path, (current_mode | 0o111) & ~0o022)
+        # Explicit 0755: the copied old mode may be group-writable, and a fresh curl file follows the umask.
+        os.chmod(script_path, 0o755)
         print("✅ Made unbound.py executable")
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
