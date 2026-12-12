@@ -12,6 +12,8 @@ fi
 linked=0; replaced=0
 for h in /root /home/*; do
   [ -d "$h" ] || continue
+  # A symlinked .unbound could point root's writes and chown at any path; skip it.
+  [ -L "$h/.unbound" ] && continue
   dest="$h/.unbound/config.json"
   # INTENTIONAL OVERRIDE: ln -sf below replaces whatever is at $dest, including a real
   # (non-symlink) config a user/image placed. This is by design for an enforcement tool —
