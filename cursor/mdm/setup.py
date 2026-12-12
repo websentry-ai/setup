@@ -951,6 +951,11 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         debug_print(f"Failed to handle hooks.json: {e}")
         return False, False
     print("✅ hooks.json downloaded")
+    # Always reset: it picks the command every Cursor user runs, and an old file may be group-writable.
+    try:
+        os.chmod(hooks_json, 0o644)
+    except Exception as e:
+        print(f"⚠️  Could not set hooks.json permissions: {e}")
 
     print("📥 Downloading unbound.py script...")
     if not download_file(SCRIPT_URL, script_path, gateway_url):
