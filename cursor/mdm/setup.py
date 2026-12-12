@@ -951,7 +951,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         debug_print(f"Failed to handle hooks.json: {e}")
         return False, False
     print("✅ hooks.json downloaded")
-    # Always reset: it picks the command every Cursor user runs, and an old file may be group-writable.
+    # The rename above swaps in a new root-owned file, so no old owner or symlink survives here.
+    # Always reset its mode: it picks the command every Cursor user runs.
     try:
         os.chmod(hooks_json, 0o644)
     except Exception as e:
@@ -963,6 +964,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     print("✅ unbound.py downloaded")
 
     try:
+        # download_file renames in a new root-owned file, so no old owner or symlink survives here.
         # Explicit 0755: the copied old mode may be group-writable, and a fresh curl file follows the umask.
         os.chmod(script_path, 0o755)
         print("✅ Made unbound.py executable")
