@@ -28,7 +28,8 @@ for h in /root /home/*; do
     cd "$h/.unbound" 2>/dev/null && [ "$(pwd -P)" = "$(cd "$h" && pwd -P)/.unbound" ] || exit 1
     # -n: a config.json symlinked to a directory is replaced, never followed.
     ln -sfn "$SRC" config.json 2>/dev/null || exit 1
-    chown -h "$u:$g" . config.json 2>/dev/null || true
+    # Directory only: a symlink's owner is unused, and chown on config.json could be raced with a hardlink.
+    chown -h "$u:$g" . 2>/dev/null || true
   ) || continue
   linked=$((linked+1))
 done
