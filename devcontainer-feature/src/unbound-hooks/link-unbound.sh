@@ -20,6 +20,7 @@ for h in /root /home/*; do
   # the host-mounted config must win so a local file can't shadow the enforced credential.
   # We only COUNT real-file replacements here to surface them in the summary log (not skip).
   [ -e "$dest" ] && [ ! -L "$dest" ] && replaced=$((replaced+1))
+  # mkdir(2) never follows a final symlink, so a swapped .unbound makes this fail, not create elsewhere.
   mkdir -p "$h/.unbound" 2>/dev/null || continue
   u=$(stat -c %u "$h" 2>/dev/null) && g=$(stat -c %g "$h" 2>/dev/null) || continue
   # Work inside the verified real directory, so swapping .unbound for a symlink now cannot redirect ln or chown.
