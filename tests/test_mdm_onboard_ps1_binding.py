@@ -121,9 +121,11 @@ _ACL_STUB = (
     'print("STUB-RAN " + " ".join(sys.argv[1:]))\n'
     'print("STUB-ISOLATED %d" % sys.flags.isolated)\n'
     'print("STUB-DIR " + d)\n'
-    'sddl = subprocess.run(["powershell.exe", "-NoProfile", "-Command", "(Get-Acl -LiteralPath \'" + d + "\').Sddl"],\n'
-    '                      capture_output=True, text=True, check=False).stdout.strip()\n'
-    'print("STUB-SDDL " + sddl)\n'
+    # .NET rather than Get-Acl, which fails to load when the runner's PSModulePath is pwsh's.
+    'cmd = "(New-Object System.IO.DirectoryInfo(\'" + d + "\')).GetAccessControl().Sddl"\n'
+    'sddl = subprocess.run(["powershell.exe", "-NoProfile", "-Command", cmd],\n'
+    '                      capture_output=True, text=True, check=False)\n'
+    'print("STUB-SDDL " + (sddl.stdout.strip() or sddl.stderr.strip().replace("\\n", " ")))\n'
 )
 
 

@@ -146,12 +146,18 @@ $PRIVATE_DIR_SIDS = @("S-1-5-18", "S-1-5-32-544")
 function Get-PrivateDirectoryProblem {
     param([string]$Path)
 
+    # .NET, not Get-Item/Get-Acl: an MDM agent or a pwsh parent can hand us a PSModulePath
+    # whose Microsoft.PowerShell.Security this PowerShell cannot load.
+    $dir = New-Object System.IO.DirectoryInfo($Path)
+    if (-not $dir.Exists) { return "is not a directory" }
     # A junction in its place would send the write and the run somewhere else.
-    $item = Get-Item -LiteralPath $Path -Force
-    if (-not $item.PSIsContainer) { return "is not a directory" }
-    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return "is a reparse point" }
+    if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return "is a reparse point" }
+    if ($PSVersionTable.PSEdition -eq "Core") {
+        $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($dir)
+    } else {
+        $acl = $dir.GetAccessControl()
+    }
     $sidType = [System.Security.Principal.SecurityIdentifier]
-    $acl = Get-Acl -LiteralPath $Path
     if (-not $acl.AreAccessRulesProtected) { return "inherits its parent's ACL" }
     # Whoever owns the folder can rewrite its ACL, so one another user made is refused.
     $owner = $acl.GetOwner($sidType).Value
