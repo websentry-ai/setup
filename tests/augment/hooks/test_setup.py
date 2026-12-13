@@ -104,12 +104,13 @@ class TestCallbackHandler(unittest.TestCase):
             time.sleep(0.05)
             hit(f"{base}?api_key=planted")
             hit(f"{base}?state=wrong&api_key=planted")
+            hit(f"{base}?state=%C3%A9&api_key=planted")
             hit(callback_url.replace("/callback", "/other") + "&api_key=planted")
             hit(f"{callback_url}&api_key=real")
 
         with patch("webbrowser.open", side_effect=fake_browser_open):
             result = setup.run_callback_server("https://example.com")
-        self.assertEqual(codes, [400, 400, 400, 200])
+        self.assertEqual(codes, [400, 400, 400, 400, 200])
         self.assertEqual(result["query"]["api_key"], "real")
 
 

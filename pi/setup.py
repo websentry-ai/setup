@@ -597,6 +597,7 @@ def run_callback_server(frontend_url: str) -> Optional[dict]:
     """
     result = {"method": None, "path": None, "query": None, "headers": None, "body": None}
     done_evt = threading.Event()
+    # The state also rides in the browser launch argv, so it stops blind port probes, not a local user reading ps.
     state = secrets.token_urlsafe(32)
 
     class CallbackHandler(http.server.BaseHTTPRequestHandler):
@@ -614,7 +615,7 @@ def run_callback_server(frontend_url: str) -> Optional[dict]:
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             query = dict(urllib.parse.parse_qsl(parsed.query))
-            if parsed.path != "/callback" or not hmac.compare_digest(query.get("state", ""), state):
+            if parsed.path != "/callback" or not hmac.compare_digest(query.get("state", "").encode(), state.encode()):
                 self._finish(code=400, message=b"Invalid callback.")
                 return
             result["method"] = "GET"
