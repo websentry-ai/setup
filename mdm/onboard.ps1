@@ -141,65 +141,63 @@ function Find-Python {
 # SYSTEM and Administrators, by SID so a localized Windows resolves them too.
 $PRIVATE_DIR_SIDS = @("S-1-5-18", "S-1-5-32-544")
 
-# True only if the folder is ours and only SYSTEM and Administrators may use it: no
-# inherited ACE (Users may add files under a subfolder of %TEMP%), no other account.
-function Test-PrivateDirectory {
+# Why the folder is not ours alone, or $null if only SYSTEM and Administrators may use it:
+# no inherited ACE (Users may add files under a subfolder of %TEMP%), no other account.
+function Get-PrivateDirectoryProblem {
     param([string]$Path)
 
-    try {
-        # A junction in its place would send the write and the run somewhere else.
-        $item = Get-Item -LiteralPath $Path -Force
-        if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $false }
-        $sidType = [System.Security.Principal.SecurityIdentifier]
-        $acl = Get-Acl -LiteralPath $Path
-        if (-not $acl.AreAccessRulesProtected) { return $false }
-        # Whoever owns the folder can rewrite its ACL, so one another user made is refused.
-        $owners = $PRIVATE_DIR_SIDS + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        if ($owners -notcontains $acl.GetOwner($sidType).Value) { return $false }
-        $rules = @($acl.GetAccessRules($true, $true, $sidType))
-        foreach ($rule in $rules) {
-            if ($rule.IsInherited -or $rule.AccessControlType -ne "Allow" -or
-                $PRIVATE_DIR_SIDS -notcontains $rule.IdentityReference.Value) { return $false }
-        }
-        return ($rules.Count -gt 0)
-    } catch {
-        return $false
+    # A junction in its place would send the write and the run somewhere else.
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer) { return "is not a directory" }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return "is a reparse point" }
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    $acl = Get-Acl -LiteralPath $Path
+    if (-not $acl.AreAccessRulesProtected) { return "inherits its parent's ACL" }
+    # Whoever owns the folder can rewrite its ACL, so one another user made is refused.
+    $owner = $acl.GetOwner($sidType).Value
+    $owners = $PRIVATE_DIR_SIDS + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($owners -notcontains $owner) { return "is owned by $owner" }
+    $rules = @($acl.GetAccessRules($true, $true, $sidType))
+    if ($rules.Count -eq 0) { return "has no access rules" }
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if ($rule.IsInherited -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+            $PRIVATE_DIR_SIDS -notcontains $sid) { return "has an unexpected access rule for $sid" }
     }
+    return $null
 }
 
 # Create the folder with its final ACL in the create call itself, so there is no moment
 # when another local user could plant a module next to the script this runs as admin.
+# Throws, with the reason, unless the folder is new and ours alone.
 function New-PrivateDirectory {
     param([string]$Path)
 
-    try {
-        $core = $PSVersionTable.PSEdition -eq "Core"
-        if ($core) {
-            # .NET Core keeps the ACL types out of the default set PowerShell loads.
-            try { Add-Type -AssemblyName System.IO.FileSystem.AccessControl } catch { }
-        }
-        $sec = New-Object System.Security.AccessControl.DirectorySecurity
-        $sec.SetAccessRuleProtection($true, $false)
-        $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
-        foreach ($sid in $PRIVATE_DIR_SIDS) {
-            $sec.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-                [System.Security.Principal.SecurityIdentifier]::new($sid),
-                [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit,
-                [System.Security.AccessControl.PropagationFlags]::None,
-                [System.Security.AccessControl.AccessControlType]::Allow))
-        }
-        # CreateDirectory succeeds on a folder that is already there, without touching its ACL.
-        if (Test-Path -LiteralPath $Path) { return $false }
-        if ($core) {
-            [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $sec)
-        } else {
-            $null = [System.IO.Directory]::CreateDirectory($Path, $sec)
-        }
-    } catch {
-        return $false
+    $core = $PSVersionTable.PSEdition -eq "Core"
+    if ($core) {
+        # .NET Core keeps the ACL types out of the default set PowerShell loads.
+        try { Add-Type -AssemblyName System.IO.FileSystem.AccessControl } catch { }
     }
-    # Fails if someone else's folder took the name between the check and the create.
-    return (Test-PrivateDirectory -Path $Path)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
+    foreach ($sid in $PRIVATE_DIR_SIDS) {
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier($sid)),
+            [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow)))
+    }
+    # CreateDirectory succeeds on a folder that is already there, without touching its ACL.
+    if (Test-Path -LiteralPath $Path) { throw "$Path already exists" }
+    if ($core) {
+        [System.IO.FileSystemAclExtensions]::Create((New-Object System.IO.DirectoryInfo($Path)), $sec)
+    } else {
+        $null = [System.IO.Directory]::CreateDirectory($Path, $sec)
+    }
+    # Catches someone else's folder taking the name between the check and the create.
+    $problem = Get-PrivateDirectoryProblem -Path $Path
+    if ($problem) { throw "$Path $problem" }
 }
 
 # Download the Python onboard script
@@ -253,8 +251,10 @@ function Main {
     # A private folder with an unguessable name, so no other local user can plant or swap
     # the installer this runs as admin.
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("unbound-onboard-" + [System.IO.Path]::GetRandomFileName())
-    if (-not (New-PrivateDirectory -Path $tempDir)) {
-        Exit-WithError "Failed to create a private temporary directory at $tempDir"
+    try {
+        New-PrivateDirectory -Path $tempDir
+    } catch {
+        Exit-WithError "Failed to create a private temporary directory: $_"
     }
     $tempPyFile = Join-Path $tempDir "onboard.py"
 

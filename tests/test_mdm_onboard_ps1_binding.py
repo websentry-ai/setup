@@ -37,7 +37,7 @@ def _run_onboard(tmp_path, args: str, as_scriptblock: bool = False, stub_code: s
         "function Invoke-WebRequest { param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing)\n"
         f"  [pscustomobject]@{{ Content = (Get-Content -Raw -LiteralPath '{stub}') }} }}\n"
         "$ErrorActionPreference = 'Stop'\n"
-        f"try {{ & {target} {args} }} catch {{ Write-Output \"ERROR-ID $($_.FullyQualifiedErrorId)\"; exit 1 }}\n"
+        f"try {{ & {target} {args} }} catch {{ Write-Output \"ERROR-ID $($_.FullyQualifiedErrorId) $($_.Exception.Message)\"; exit 1 }}\n"
         "exit $LASTEXITCODE\n"
     )
     proc = subprocess.run(
