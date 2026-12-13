@@ -11,7 +11,10 @@ import hashlib
 import getpass
 import uuid
 import json
+import ntpath
+import posixpath
 import re
+import shlex
 import tempfile
 import time
 import signal
@@ -115,8 +118,8 @@ _OUR_TOOL_PERMISSION_IDENTITIES = {
 
 def _hook_command_matches(existing_cmd: str, hook_command: str, script_path: Path, is_windows: bool) -> bool:
     """An existing hook entry is ours if its command matches our python hook
-    (exactly, or — on Windows, where it's wrapped in a `py -3 "..."` launcher —
-    by script path) OR references the /opt/unbound hook binary. Without the binary
+    (exactly, or — on Windows, where it's wrapped in a `py -3 -I "..."` launcher —
+    via _runs_managed_script) OR references the /opt/unbound hook binary. Without the binary
     case a binary-install hook is never recognized, so clear leaves it behind and
     orphans the managed config. Mirrors augment/hooks/setup.py."""
     if not isinstance(existing_cmd, str) or not existing_cmd:
@@ -127,7 +130,38 @@ def _hook_command_matches(existing_cmd: str, hook_command: str, script_path: Pat
         return True
     if "/opt/unbound/" in existing_cmd and "unbound-hook" in existing_cmd:
         return True
-    return is_windows and str(script_path) in existing_cmd
+    return is_windows and _runs_managed_script(existing_cmd, script_path, is_windows)
+
+
+# Flags our Windows launchers emit: `py -3 [-I] "<script>"` / `python [-I] "<script>"`.
+_LAUNCHER_FLAGS = {"py": {"-3", "-I"}, "python": {"-I"}}
+
+
+def _runs_managed_script(cmd: str, script_path: Path, is_windows: bool) -> bool:
+    """True only for a command in the exact shape we write: an optional py/python
+    launcher with a subset of our own flags, then our script path as the sole
+    argument. A command that only mentions the path (`foo.exe "<script>"`, a
+    `<script>.backup` file) is someone else's hook and is never rewritten."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    try:
+        # posix=False on Windows: quoted paths stay one token and backslashes survive.
+        tokens = shlex.split(cmd, posix=not is_windows)
+    except ValueError:
+        return False
+    tokens = [t for t in (t.strip().strip('"').strip("'") for t in tokens) if t]
+    if not tokens:
+        return False
+    pathmod = ntpath if is_windows else posixpath
+    if len(tokens) > 1:
+        launcher = pathmod.basename(tokens[0]).lower()
+        if launcher.endswith(".exe"):
+            launcher = launcher[:-4]
+        allowed = _LAUNCHER_FLAGS.get(launcher)
+        if allowed is None or not set(tokens[1:-1]) <= allowed:
+            return False
+    norm = lambda p: pathmod.normcase(pathmod.normpath(p))
+    return norm(tokens[-1]) == norm(str(script_path))
 
 
 def normalize_url(value: str) -> str:
@@ -1082,7 +1116,7 @@ def setup_managed_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
                         item_hooks = item.get("hooks") if isinstance(item, dict) else None
                         for hook in item_hooks if isinstance(item_hooks, list) else []:
                             cmd = hook.get("command") if isinstance(hook, dict) else None
-                            if isinstance(cmd, str) and str(script_path) in cmd:
+                            if _runs_managed_script(cmd, script_path, is_windows):
                                 hook["command"] = hook_command
             elif existing_config is None:
                 settings["hooks"][event] = new_config

@@ -115,3 +115,19 @@ def test_mdm_keeps_a_foreign_handler_that_shares_a_group_with_ours(tmp_path, mon
 def test_a_quoted_key_inside_a_comment_does_not_count(codex):
     (codex[0] / "requirements.toml").write_text('# "allow_managed_hooks_only" = true\nallow_managed_hooks_only = false\n')
     assert setup.managed_hooks_only() is None
+
+
+def test_mdm_replaces_only_commands_that_run_our_script(tmp_path, monkeypatch):
+    """An earlier Windows `py -3 "<ours>"` entry moves onto `py -3 -I`; a foreign hook that
+    only mentions our path (as an argument, or as `unbound.py.backup`) is kept."""
+    monkeypatch.setattr(mdm, "get_managed_settings_dir", lambda: tmp_path)
+    monkeypatch.setattr(mdm, "download_file", lambda _u, dest, *_: Path(dest).write_text("#") or True)
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(mdm.shutil, "which", lambda _n: "C:\\Windows\\py.exe")
+    ours = str(tmp_path / "hooks" / "unbound.py")
+    foreign = [f'py -3 "{ours}.backup"', f'/usr/local/bin/audit --watch "{ours}"']
+    groups = [{"hooks": [{"type": "command", "command": c}]} for c in [f'py -3 "{ours}"'] + foreign]
+    (tmp_path / "hooks.json").write_text(json.dumps({"hooks": {"Stop": groups}}))
+    assert mdm.setup_managed_hooks() is True
+    stop = json.loads((tmp_path / "hooks.json").read_text())["hooks"]["Stop"]
+    assert [g["hooks"][0]["command"] for g in stop] == foreign + [f'py -3 -I "{ours}"']

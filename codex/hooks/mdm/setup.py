@@ -1189,17 +1189,13 @@ def configure_codex_hooks_for_user(username: str, home_dir: Path, gateway_url: s
 
 
 def _is_unbound_hook_command(cmd: str, script_path: Path) -> bool:
-    """A hook command is ours if it points at OUR managed python hook
-    (script_path) or the /opt/unbound hook binary. Both forms are recognized so a
-    binary-install hook is stripped on clear instead of being orphaned. Matches the
-    specific script path (NOT a bare 'unbound.py' substring) and requires both the
-    install prefix and the binary name, so a foreign hook in a shared/Enterprise
-    config that merely references some other unbound.py / mentions /opt/unbound/
-    isn't stripped."""
-    if not isinstance(cmd, str) or not cmd:
-        # A non-string command is not ours; the checks below would raise on it.
-        return False
-    return str(script_path) in cmd or ("/opt/unbound/" in cmd and "unbound-hook" in cmd)
+    """A hook command is ours if it RUNS our managed python hook (script_path,
+    optionally behind a py/python launcher) or the /opt/unbound hook binary. Both
+    forms are recognized so a binary-install hook is stripped on clear instead of
+    being orphaned. The script must be the program run, not merely appear in the
+    command: a foreign hook passing our path as an argument, or naming
+    `<script_path>.backup`, is kept, since setup replaces every match."""
+    return _command_targets_hook(cmd, script_path)
 
 
 def clear_managed_hooks() -> str:
