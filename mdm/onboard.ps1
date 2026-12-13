@@ -147,6 +147,9 @@ function Test-PrivateDirectory {
     param([string]$Path)
 
     try {
+        # A junction in its place would send the write and the run somewhere else.
+        $item = Get-Item -LiteralPath $Path -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $false }
         $sidType = [System.Security.Principal.SecurityIdentifier]
         $acl = Get-Acl -LiteralPath $Path
         if (-not $acl.AreAccessRulesProtected) { return $false }
