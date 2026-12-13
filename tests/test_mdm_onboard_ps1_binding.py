@@ -6,6 +6,7 @@ URLs. Runs the real onboard.ps1 in Windows PowerShell with its python stage stub
 """
 
 import os
+import re
 import shutil
 import subprocess
 
@@ -22,11 +23,12 @@ _STUB = ('import os, sys\nprint("STUB-RAN " + " ".join(sys.argv[1:]))\n'
          'print("STUB-KEY " + os.environ.get("UNBOUND_MDM_KEY", "<unset>"))\n')
 
 
-def _run_onboard(tmp_path, args: str, as_scriptblock: bool = False) -> tuple[int, str]:
+def _run_onboard(tmp_path, args: str, as_scriptblock: bool = False, stub_code: str = _STUB,
+                 shell: str = "powershell.exe") -> tuple[int, str]:
     ps1 = tmp_path / "onboard.ps1"  # the script deletes itself, so run a copy
     shutil.copy(REPO / "mdm" / "onboard.ps1", ps1)
     stub = tmp_path / "stub.py"
-    stub.write_text(_STUB)
+    stub.write_text(stub_code)
     # The documented one-liner fallback runs the downloaded text as a script block.
     target = f"([scriptblock]::Create((Get-Content -Raw -LiteralPath '{ps1}')))" if as_scriptblock else f"'{ps1}'"
     runner = tmp_path / "runner.ps1"
@@ -39,7 +41,7 @@ def _run_onboard(tmp_path, args: str, as_scriptblock: bool = False) -> tuple[int
         "exit $LASTEXITCODE\n"
     )
     proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
+        [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
         capture_output=True, text=True, timeout=120, check=False,
     )
     return proc.returncode, proc.stdout + proc.stderr
@@ -110,3 +112,40 @@ def test_only_a_clear_hands_the_admin_key_to_python_in_env(tmp_path, args, key):
     assert [line[len("STUB-KEY "):].strip() for line in out.splitlines() if line.startswith("STUB-KEY")] == [key]
     if "-Clear" in args:
         assert _forwarded(out) == ["--clear --initiated-by mdm"], "the key is never on argv"
+
+
+# The stub reports, while it runs, how python was started and the ACL of the folder it was written to.
+_ACL_STUB = (
+    'import os, subprocess, sys\n'
+    'd = os.path.dirname(os.path.abspath(__file__))\n'
+    'print("STUB-RAN " + " ".join(sys.argv[1:]))\n'
+    'print("STUB-ISOLATED %d" % sys.flags.isolated)\n'
+    'print("STUB-DIR " + d)\n'
+    'sddl = subprocess.run(["powershell.exe", "-NoProfile", "-Command", "(Get-Acl -LiteralPath \'" + d + "\').Sddl"],\n'
+    '                      capture_output=True, text=True, check=False).stdout.strip()\n'
+    'print("STUB-SDDL " + sddl)\n'
+)
+
+
+def _stub_value(out: str, tag: str) -> str:
+    values = [line[len(tag) + 1:].strip() for line in out.splitlines() if line.startswith(tag + " ")]
+    assert len(values) == 1, out
+    return values[0]
+
+
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh.exe"], ids=["windows-powershell", "powershell-7"])
+def test_installer_runs_isolated_from_a_private_folder_that_is_removed(tmp_path, shell):
+    if not shutil.which(shell):
+        pytest.skip(f"{shell} is not installed")
+    code, out = _run_onboard(tmp_path, "-ApiKey test-key", stub_code=_ACL_STUB, shell=shell)
+    assert code == 0, out
+    assert _forwarded(out) == ["--api-key test-key"], out
+    # -I: the script's folder is not on sys.path and PYTHON* variables are ignored.
+    assert _stub_value(out, "STUB-ISOLATED") == "1", out
+    # The DACL is protected (no inherited ACE) and grants only SYSTEM and Administrators.
+    dacl = re.search(r"D:([A-Z]*)((?:\([^)]*\))*)", _stub_value(out, "STUB-SDDL"))
+    assert dacl and "P" in dacl.group(1), out
+    aces = [ace.split(";") for ace in re.findall(r"\(([^)]*)\)", dacl.group(2))]
+    assert aces and all(ace[0] == "A" and "ID" not in ace[1] for ace in aces), out
+    assert sorted(ace[5] for ace in aces) == ["BA", "SY"], out
+    assert not os.path.exists(_stub_value(out, "STUB-DIR")), "the private folder is removed after the run"

@@ -138,17 +138,65 @@ function Find-Python {
     return $null
 }
 
-# Only SYSTEM and Administrators may use the folder: drop inherited ACEs (Users may add
-# files under a subfolder of %TEMP%) so nobody else can plant a module next to the script.
-function Lock-PrivateDirectory {
+# SYSTEM and Administrators, by SID so a localized Windows resolves them too.
+$PRIVATE_DIR_SIDS = @("S-1-5-18", "S-1-5-32-544")
+
+# True only if the folder is ours and only SYSTEM and Administrators may use it: no
+# inherited ACE (Users may add files under a subfolder of %TEMP%), no other account.
+function Test-PrivateDirectory {
     param([string]$Path)
 
     try {
-        $null = & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-        return ($LASTEXITCODE -eq 0)
+        $sidType = [System.Security.Principal.SecurityIdentifier]
+        $acl = Get-Acl -LiteralPath $Path
+        if (-not $acl.AreAccessRulesProtected) { return $false }
+        # Whoever owns the folder can rewrite its ACL, so one another user made is refused.
+        $owners = $PRIVATE_DIR_SIDS + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($owners -notcontains $acl.GetOwner($sidType).Value) { return $false }
+        $rules = @($acl.GetAccessRules($true, $true, $sidType))
+        foreach ($rule in $rules) {
+            if ($rule.IsInherited -or $rule.AccessControlType -ne "Allow" -or
+                $PRIVATE_DIR_SIDS -notcontains $rule.IdentityReference.Value) { return $false }
+        }
+        return ($rules.Count -gt 0)
     } catch {
         return $false
     }
+}
+
+# Create the folder with its final ACL in the create call itself, so there is no moment
+# when another local user could plant a module next to the script this runs as admin.
+function New-PrivateDirectory {
+    param([string]$Path)
+
+    try {
+        $core = $PSVersionTable.PSEdition -eq "Core"
+        if ($core) {
+            # .NET Core keeps the ACL types out of the default set PowerShell loads.
+            try { Add-Type -AssemblyName System.IO.FileSystem.AccessControl } catch { }
+        }
+        $sec = New-Object System.Security.AccessControl.DirectorySecurity
+        $sec.SetAccessRuleProtection($true, $false)
+        $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
+        foreach ($sid in $PRIVATE_DIR_SIDS) {
+            $sec.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                [System.Security.Principal.SecurityIdentifier]::new($sid),
+                [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit,
+                [System.Security.AccessControl.PropagationFlags]::None,
+                [System.Security.AccessControl.AccessControlType]::Allow))
+        }
+        # CreateDirectory succeeds on a folder that is already there, without touching its ACL.
+        if (Test-Path -LiteralPath $Path) { return $false }
+        if ($core) {
+            [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $sec)
+        } else {
+            $null = [System.IO.Directory]::CreateDirectory($Path, $sec)
+        }
+    } catch {
+        return $false
+    }
+    # Fails if someone else's folder took the name between the check and the create.
+    return (Test-PrivateDirectory -Path $Path)
 }
 
 # Download the Python onboard script
@@ -200,16 +248,10 @@ function Main {
     $scriptContent = Get-OnboardScript -Url $ONBOARD_PY_URL
 
     # A private folder with an unguessable name, so no other local user can plant or swap
-    # the installer this runs as admin. New-Item fails if the path already exists.
+    # the installer this runs as admin.
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("unbound-onboard-" + [System.IO.Path]::GetRandomFileName())
-    try {
-        $null = New-Item -ItemType Directory -Path $tempDir
-    } catch {
-        Exit-WithError "Failed to create a temporary directory: $_"
-    }
-    if (-not (Lock-PrivateDirectory -Path $tempDir)) {
-        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-        Exit-WithError "Failed to restrict access to the temporary directory $tempDir"
+    if (-not (New-PrivateDirectory -Path $tempDir)) {
+        Exit-WithError "Failed to create a private temporary directory at $tempDir"
     }
     $tempPyFile = Join-Path $tempDir "onboard.py"
 
@@ -223,8 +265,9 @@ function Main {
             $writer.Dispose()
         }
 
-        # Build arguments for the Python script
-        $pythonArgs = @($tempPyFile)
+        # Build arguments for the Python script. -I (isolated): the script's folder is not
+        # on sys.path and PYTHON* variables are ignored; onboard.py imports only the stdlib.
+        $pythonArgs = @("-I", $tempPyFile)
 
         if ($Clear) {
             $pythonArgs += "--clear"
