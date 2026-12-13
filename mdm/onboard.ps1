@@ -203,7 +203,11 @@ function New-PrivateDirectory {
     }
     # Catches someone else's folder taking the name between the check and the create.
     $problem = Get-PrivateDirectoryProblem -Path $Path
-    if ($problem) { throw "$Path $problem" }
+    if ($problem) {
+        # Nothing is in it yet. Not Remove-Item -Recurse: through a junction that would delete the target's files.
+        try { [System.IO.Directory]::Delete($Path) } catch { }
+        throw "$Path $problem"
+    }
 }
 
 # Download the Python onboard script
