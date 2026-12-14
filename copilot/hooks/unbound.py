@@ -11904,13 +11904,13 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
         file_path = (args.get('filePath') or args.get('path') or args.get('file_path')
                      or _extract_patch_target_path(args) or '')
         replacements = args.get('replacements') if isinstance(args.get('replacements'), list) else []
-        # The new text only: whole content or replacement strings, never the text replaced.
-        written = [args.get(key) for key in ('content', 'file_text', 'newString', 'new_str')] + [
-            item.get('newString') for item in replacements if isinstance(item, dict)]
+        # The new text only: whole content or replacement strings, never the text replaced; "" is a deletion.
+        written = [text for text in [args.get(key) for key in ('content', 'file_text', 'newString', 'new_str')] + [
+            item.get('newString') for item in replacements if isinstance(item, dict)] if isinstance(text, str)]
         entry = {
             'type': 'afterFileEdit',
             'file_path': file_path,
-            'content': '\n'.join(text for text in written if isinstance(text, str) and text) or result_content or '',
+            'content': '\n'.join(text for text in written if text) if written else result_content or '',
         }
         # A patch rides whole; the backend keeps its added lines.
         if isinstance(args.get('input'), str):

@@ -193,6 +193,7 @@ class TestCopilotPayload:
                                                            {"filePath": "a.py", "oldString": "OLD", "newString": "N2"}]},
          "N1\nN2"),
         ("str_replace", {"path": "a.py", "old_str": "OLD", "new_str": "NEW"}, "NEW"),
+        ("replace_string_in_file", {"filePath": "a.py", "oldString": "OLD", "newString": ""}, ""),
     ])
     def test_an_edit_carries_its_new_text_not_the_replaced_text(self, tmp_path, name, args, content):
         unbound = tool_module("copilot/hooks")
