@@ -202,10 +202,19 @@ function New-PrivateDirectory {
         $null = [System.IO.Directory]::CreateDirectory($Path, $sec)
     }
     # Catches someone else's folder taking the name between the check and the create.
-    $problem = Get-PrivateDirectoryProblem -Path $Path
+    # A check that throws is a refusal too, so the folder is removed on every path out.
+    try {
+        $problem = Get-PrivateDirectoryProblem -Path $Path
+    } catch {
+        $problem = "could not be checked: $_"
+    }
     if ($problem) {
         # Nothing is in it yet. Not Remove-Item -Recurse: through a junction that would delete the target's files.
-        try { [System.IO.Directory]::Delete($Path) } catch { }
+        try {
+            [System.IO.Directory]::Delete($Path)
+        } catch {
+            throw "$Path $problem. It was not removed ($_); delete it by hand."
+        }
         throw "$Path $problem"
     }
 }
