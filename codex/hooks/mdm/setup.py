@@ -1195,6 +1195,10 @@ def _is_unbound_hook_command(cmd: str, script_path: Path) -> bool:
     being orphaned. The script must be the program run, not merely appear in the
     command: a foreign hook passing our path as an argument, or naming
     `<script_path>.backup`, is kept, since setup replaces every match."""
+    # Per-user setup on macOS/Linux writes the bare path unquoted, which tokenising splits at a space.
+    if isinstance(cmd, str) and cmd and (
+            os.path.normcase(os.path.normpath(cmd.strip())) == os.path.normcase(os.path.normpath(str(script_path)))):
+        return True
     return _command_targets_hook(cmd, script_path)
 
 
