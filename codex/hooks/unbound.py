@@ -10320,8 +10320,10 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 ] + [
                     p for p in _ABS_PATH_RE.findall(json.dumps(tool_input)) if not _is_system_checkout_path(p)
                 ]
-                if not candidates and shell_dir:
-                    candidates = [shell_dir]
+                # apply_patch runs in the session folder, so an earlier command's cd does not move a relative patch.
+                fallback = session_cwd if name == 'apply_patch' else shell_dir
+                if not candidates and fallback:
+                    candidates = [fallback]
                 project, branch = _repo_for_paths(candidates, root_projects)
 
             tool_use = _with_call_ts({

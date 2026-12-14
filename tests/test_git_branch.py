@@ -199,7 +199,16 @@ class TestCopilotPayload:
         unbound = tool_module("copilot/hooks")
         mapped = unbound.map_copilot_tool(name, args, "The file was edited.", shell_state={"dir": str(tmp_path)},
                                           root_projects={})
+        # The mapper drops empty fields: a deletion writes no text, so its entry has nothing to audit.
         assert mapped.get("content", "") == content
+
+    def test_a_multi_file_replace_takes_its_path_and_repo_from_the_replacements(self, repo):
+        unbound = tool_module("copilot/hooks")
+        path = str(repo / "src" / "a.py")
+        mapped = unbound.map_copilot_tool("multi_replace_string_in_file", {"replacements": [
+            {"filePath": path, "oldString": "OLD", "newString": "NEW"}]}, "ok", shell_state={"dir": str(repo)},
+            root_projects={})
+        assert (mapped["file_path"], mapped["project"]) == (path, "acme/web")
 
     def test_a_patch_rides_whole_for_the_backend_to_read(self, tmp_path):
         unbound = tool_module("copilot/hooks")

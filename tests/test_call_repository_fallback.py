@@ -203,6 +203,24 @@ def test_a_codex_custom_apply_patch_is_kept_with_its_patch_text(repo, tmp_path):
     assert tu["project"] == "acme/web"
 
 
+def test_a_codex_relative_patch_after_a_cd_resolves_from_the_session_folder(repo, tmp_path):
+    hook = tool_module("codex/hooks")
+    other = _clone(tmp_path / "other", "acme/other")
+    transcript = tmp_path / "rollout.jsonl"
+    transcript.write_text("\n".join(json.dumps(line) for line in [
+        {"type": "response_item", "timestamp": "2026-08-20T10:00:00Z", "payload": {
+            "type": "function_call", "call_id": "c0", "name": "exec_command",
+            "arguments": json.dumps({"cmd": "cd %s" % other})}},
+        {"type": "response_item", "timestamp": "2026-08-20T10:00:01Z", "payload": {
+            "type": "function_call_output", "call_id": "c0", "output": "ok"}},
+        {"type": "response_item", "timestamp": "2026-08-20T10:00:02Z", "payload": {
+            "type": "custom_tool_call", "status": "completed", "name": "apply_patch", "call_id": "p1",
+            "input": "*** Begin Patch\n*** Add File: app.env\n+TOKEN=abc\n*** End Patch\n"}},
+    ]) + "\n")
+    tool_uses = hook.parse_codex_transcript_for_tools(str(transcript), session_cwd=str(repo))
+    assert [tu["project"] for tu in tool_uses if tu["tool_name"] == "apply_patch"] == ["acme/web"]
+
+
 def test_a_codex_git_dash_c_after_an_earlier_cd_resolves_from_where_the_call_ran(repo, tmp_path):
     other = _clone(tmp_path / "other", "acme/other")
     (repo / "app").mkdir()
