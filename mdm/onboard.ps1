@@ -138,6 +138,87 @@ function Find-Python {
     return $null
 }
 
+# SYSTEM and Administrators, by SID so a localized Windows resolves them too.
+$PRIVATE_DIR_SIDS = @("S-1-5-18", "S-1-5-32-544")
+
+# Why the folder is not ours alone, or $null if only SYSTEM and Administrators may use it:
+# no inherited ACE (Users may add files under a subfolder of %TEMP%), no other account.
+function Get-PrivateDirectoryProblem {
+    param([string]$Path)
+
+    # .NET, not Get-Item/Get-Acl: an MDM agent or a pwsh parent can hand us a PSModulePath
+    # whose Microsoft.PowerShell.Security this PowerShell cannot load.
+    $dir = New-Object System.IO.DirectoryInfo($Path)
+    if (-not $dir.Exists) { return "is not a directory" }
+    # A junction in its place would send the write and the run somewhere else.
+    if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return "is a reparse point" }
+    if ($PSVersionTable.PSEdition -eq "Core") {
+        $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($dir)
+    } else {
+        $acl = $dir.GetAccessControl()
+    }
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    if (-not $acl.AreAccessRulesProtected) { return "inherits its parent's ACL" }
+    # Whoever owns the folder can rewrite its ACL, so one another user made is refused.
+    $owner = $acl.GetOwner($sidType).Value
+    $owners = $PRIVATE_DIR_SIDS + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($owners -notcontains $owner) { return "is owned by $owner" }
+    $rules = @($acl.GetAccessRules($true, $true, $sidType))
+    if ($rules.Count -eq 0) { return "has no access rules" }
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if ($rule.IsInherited -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+            $PRIVATE_DIR_SIDS -notcontains $sid) { return "has an unexpected access rule for $sid" }
+    }
+    return $null
+}
+
+# Create the folder with its final ACL in the create call itself, so there is no moment
+# when another local user could plant a module next to the script this runs as admin.
+# Throws, with the reason, unless the folder is new and ours alone.
+function New-PrivateDirectory {
+    param([string]$Path)
+
+    $core = $PSVersionTable.PSEdition -eq "Core"
+    if ($core) {
+        # .NET Core keeps the ACL types out of the default set PowerShell loads.
+        try { Add-Type -AssemblyName System.IO.FileSystem.AccessControl } catch { }
+    }
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
+    foreach ($sid in $PRIVATE_DIR_SIDS) {
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier($sid)),
+            [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow)))
+    }
+    # CreateDirectory succeeds on a folder that is already there, without touching its ACL.
+    if (Test-Path -LiteralPath $Path) { throw "$Path already exists" }
+    if ($core) {
+        [System.IO.FileSystemAclExtensions]::Create((New-Object System.IO.DirectoryInfo($Path)), $sec)
+    } else {
+        $null = [System.IO.Directory]::CreateDirectory($Path, $sec)
+    }
+    # Catches someone else's folder taking the name between the check and the create.
+    # A check that throws is a refusal too, so the folder is removed on every path out.
+    try {
+        $problem = Get-PrivateDirectoryProblem -Path $Path
+    } catch {
+        $problem = "could not be checked: $_"
+    }
+    if ($problem) {
+        # Nothing is in it yet. Not Remove-Item -Recurse: through a junction that would delete the target's files.
+        try {
+            [System.IO.Directory]::Delete($Path)
+        } catch {
+            throw "$Path $problem. It was not removed ($_); delete it by hand."
+        }
+        throw "$Path $problem"
+    }
+}
+
 # Download the Python onboard script
 function Get-OnboardScript {
     param([string]$Url)
@@ -186,16 +267,29 @@ function Main {
     # Download the Python script
     $scriptContent = Get-OnboardScript -Url $ONBOARD_PY_URL
 
-    # Create a temporary file for the Python script
-    $tempFile = [System.IO.Path]::GetTempFileName()
-    $tempPyFile = [System.IO.Path]::ChangeExtension($tempFile, ".py")
+    # A private folder with an unguessable name, so no other local user can plant or swap
+    # the installer this runs as admin.
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("unbound-onboard-" + [System.IO.Path]::GetRandomFileName())
+    try {
+        New-PrivateDirectory -Path $tempDir
+    } catch {
+        Exit-WithError "Failed to create a private temporary directory: $_"
+    }
+    $tempPyFile = Join-Path $tempDir "onboard.py"
 
     try {
-        # Write the Python script to temp file
-        [System.IO.File]::WriteAllText($tempPyFile, $scriptContent, [System.Text.Encoding]::UTF8)
+        # CreateNew: fail rather than write into a file that is already there
+        $stream = [System.IO.File]::Open($tempPyFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $writer = New-Object System.IO.StreamWriter($stream, [System.Text.Encoding]::UTF8)
+        try {
+            $writer.Write($scriptContent)
+        } finally {
+            $writer.Dispose()
+        }
 
-        # Build arguments for the Python script
-        $pythonArgs = @($tempPyFile)
+        # Build arguments for the Python script. -I (isolated): the script's folder is not
+        # on sys.path and PYTHON* variables are ignored; onboard.py imports only the stdlib.
+        $pythonArgs = @("-I", $tempPyFile)
 
         if ($Clear) {
             $pythonArgs += "--clear"
@@ -266,13 +360,8 @@ function Main {
 
     } finally {
         Remove-Item Env:UNBOUND_MDM_KEY -ErrorAction SilentlyContinue
-        # Clean up temporary files
-        if (Test-Path $tempFile) {
-            Remove-Item $tempFile -ErrorAction SilentlyContinue
-        }
-        if (Test-Path $tempPyFile) {
-            Remove-Item $tempPyFile -ErrorAction SilentlyContinue
-        }
+        # Clean up the private temp directory and the script in it
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # Return the exit code
