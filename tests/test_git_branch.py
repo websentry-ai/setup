@@ -187,6 +187,26 @@ class TestCopilotPayload:
                                           "ok", shell_state={"dir": str(repo)}, root_projects={})
         assert (mapped["project"], mapped["git_branch"]) == ("acme/web", BRANCH)
 
+    @pytest.mark.parametrize("name,args,content", [
+        ("replace_string_in_file", {"filePath": "a.py", "oldString": "OLD", "newString": "NEW"}, "NEW"),
+        ("multi_replace_string_in_file", {"replacements": [{"filePath": "a.py", "oldString": "OLD", "newString": "N1"},
+                                                           {"filePath": "a.py", "oldString": "OLD", "newString": "N2"}]},
+         "N1\nN2"),
+        ("str_replace", {"path": "a.py", "old_str": "OLD", "new_str": "NEW"}, "NEW"),
+    ])
+    def test_an_edit_carries_its_new_text_not_the_replaced_text(self, tmp_path, name, args, content):
+        unbound = tool_module("copilot/hooks")
+        mapped = unbound.map_copilot_tool(name, args, "The file was edited.", shell_state={"dir": str(tmp_path)},
+                                          root_projects={})
+        assert mapped["content"] == content
+
+    def test_a_patch_rides_whole_for_the_backend_to_read(self, tmp_path):
+        unbound = tool_module("copilot/hooks")
+        patch_text = "*** Begin Patch\n*** Update File: a.py\n-OLD\n+NEW\n*** End Patch"
+        mapped = unbound.map_copilot_tool("apply_patch", {"input": patch_text}, "ok",
+                                          shell_state={"dir": str(tmp_path)}, root_projects={})
+        assert mapped["input"] == patch_text
+
     def test_unresolved_write_has_no_branch_key(self, tmp_path):
         unbound = tool_module("copilot/hooks")
         mapped = unbound.map_copilot_tool("write", {"filePath": str(tmp_path / "x.py"), "content": "x"},
