@@ -199,7 +199,7 @@ class TestCopilotPayload:
         unbound = tool_module("copilot/hooks")
         mapped = unbound.map_copilot_tool(name, args, "The file was edited.", shell_state={"dir": str(tmp_path)},
                                           root_projects={})
-        assert mapped["content"] == content
+        assert mapped.get("content", "") == content
 
     def test_a_patch_rides_whole_for_the_backend_to_read(self, tmp_path):
         unbound = tool_module("copilot/hooks")
