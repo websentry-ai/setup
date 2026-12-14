@@ -191,6 +191,18 @@ class TestCodexStartsEachCommandAfresh:
         assert _codex_calls(tmp_path, repo, [("apply_patch", {"input": patch_text})]) == [None]
 
 
+def test_a_codex_custom_apply_patch_is_kept_with_its_patch_text(repo, tmp_path):
+    hook = tool_module("codex/hooks")
+    patch_text = "*** Begin Patch\n*** Add File: %s\n+TOKEN=abc\n*** End Patch\n" % (repo / "app.env")
+    transcript = tmp_path / "rollout.jsonl"
+    transcript.write_text(json.dumps({"type": "response_item", "timestamp": "2026-08-20T10:00:00Z", "payload": {
+        "type": "custom_tool_call", "status": "completed", "name": "apply_patch", "call_id": "p1",
+        "input": patch_text}}) + "\n")
+    [tu] = hook.parse_codex_transcript_for_tools(str(transcript), session_cwd=str(repo))
+    assert (tu["tool_name"], tu["tool_input"], tu["tool_use_id"]) == ("apply_patch", {"input": patch_text}, "p1")
+    assert tu["project"] == "acme/web"
+
+
 def test_a_codex_git_dash_c_after_an_earlier_cd_resolves_from_where_the_call_ran(repo, tmp_path):
     other = _clone(tmp_path / "other", "acme/other")
     (repo / "app").mkdir()
