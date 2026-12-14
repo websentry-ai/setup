@@ -11902,7 +11902,7 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
         project, branch = _repo_for_paths([os.path.dirname(abs_path)] if abs_path else [], root_projects)
     elif name in WRITE_TOOLS or name in EDIT_TOOLS:
         replacements = args.get('replacements') if isinstance(args.get('replacements'), list) else []
-        # A multi-file replace names its paths per replacement; the first one stands for the call.
+        # One call, one entry: a replace across files keeps all its new text, attributed to its first file.
         file_path = (args.get('filePath') or args.get('path') or args.get('file_path')
                      or _extract_patch_target_path(args)
                      or next((item['filePath'] for item in replacements
@@ -11910,6 +11910,7 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
         # The new text only: whole content or replacement strings, never the text replaced; "" is a deletion.
         written = [text for text in [args.get(key) for key in ('content', 'file_text', 'newString', 'new_str')] + [
             item.get('newString') for item in replacements if isinstance(item, dict)] if isinstance(text, str)]
+        # A deletion writes no text, so its empty content is dropped with the other empty fields: nothing to audit.
         entry = {
             'type': 'afterFileEdit',
             'file_path': file_path,
