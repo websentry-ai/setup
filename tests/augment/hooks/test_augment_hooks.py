@@ -1143,6 +1143,65 @@ class TestMdmManagedSettings(unittest.TestCase):
         names = {r["toolName"] for r in data["toolPermissions"]}
         self.assertEqual(names, {"launch-process", "bash", "mcp:.*"})
 
+    def test_windows_managed_hook_runs_isolated_and_upgrades_old_launcher(self):
+        """The ProgramData hook folder is user-writable, so the launcher passes -I (the
+        script's folder stays off sys.path). An earlier `py -3 "<script>"` entry is moved
+        onto it; a foreign hook is left alone."""
+        script = self.managed / "hooks" / "unbound.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("# stub")
+        foreign = {"type": "command", "command": "py -3 other.py", "timeout": 5}
+        (self.managed / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": ".*", "hooks": [{"type": "command", "command": f'py -3 "{script}"', "timeout": 60}]},
+            {"matcher": ".*", "hooks": [foreign]},
+        ]}}))
+        with patch.object(self.mdm.platform, "system", return_value="Windows"), \
+                patch.object(self.mdm.shutil, "which", return_value="C:\\Windows\\py.exe"), \
+                patch.object(self.mdm, "download_file", return_value=True):
+            self.assertTrue(self.mdm.setup_managed_hooks())
+        hooks = self._settings()["hooks"]
+        self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["command"], f'py -3 -I "{script}"')
+        self.assertEqual(hooks["PreToolUse"][1]["hooks"], [foreign])
+        self.assertEqual(len(hooks["PreToolUse"]), 2)
+        self.assertEqual(hooks["Stop"][0]["hooks"][0]["command"], f'py -3 -I "{script}"')
+
+    def test_windows_upgrade_rewrites_only_exact_managed_commands(self):
+        """Only commands in our own launcher shape are rewritten to -I. A foreign hook
+        that passes our path as an argument, or runs `unbound.py.backup`, keeps its
+        command; so does a python launch with a flag we never emit."""
+        script = self.managed / "hooks" / "unbound.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("# stub")
+        foreign = [
+            f'py -3 "{script}.backup"',
+            f'audit.exe --watch "{script}"',
+            f'python -c "print(1)" "{script}"',
+            f'py -3 -X dev "{script}"',
+        ]
+        old_forms = [f'py -3 "{script}"', f'python "{script}"', f'py -3 -I "{script}"']
+        entries = [{"matcher": ".*", "hooks": [{"type": "command", "command": c, "timeout": 5}]}
+                   for c in old_forms + foreign]
+        (self.managed / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": entries}}))
+        with patch.object(self.mdm.platform, "system", return_value="Windows"), \
+                patch.object(self.mdm.shutil, "which", return_value="C:\\Windows\\py.exe"), \
+                patch.object(self.mdm, "download_file", return_value=True):
+            self.assertTrue(self.mdm.setup_managed_hooks())
+        cmds = [e["hooks"][0]["command"] for e in self._settings()["hooks"]["PreToolUse"]]
+        self.assertEqual(cmds, [f'py -3 -I "{script}"'] * len(old_forms) + foreign)
+
+    def test_runs_managed_script_matches_windows_paths_exactly(self):
+        """Windows matching ignores case and slash direction, and strips quotes, but
+        still needs the script to be the whole argument."""
+        script = Path("C:\\ProgramData\\Augment\\hooks\\unbound.py")
+        runs = self.mdm._runs_managed_script
+        self.assertTrue(runs('py -3 -I "C:/programdata/augment/HOOKS/unbound.py"', script, True))
+        self.assertTrue(runs('C:\\Windows\\py.exe -3 "C:\\ProgramData\\Augment\\hooks\\unbound.py"', script, True))
+        self.assertTrue(runs('"C:\\ProgramData\\Augment\\hooks\\unbound.py"', script, True))
+        self.assertFalse(runs('py -3 "C:\\ProgramData\\Augment\\hooks\\unbound.py.backup"', script, True))
+        self.assertFalse(runs('cmd /c "C:\\ProgramData\\Augment\\hooks\\unbound.py"', script, True))
+        self.assertFalse(runs('python -3 "C:\\ProgramData\\Augment\\hooks\\unbound.py"', script, True))
+        self.assertFalse(runs(None, script, True))
+
     def test_managed_merges_hooks_preserves_foreign(self):
         """FIX 1: settings.json is shared with the org's own Augment config, so
         setup MERGES per-entry — a foreign PreToolUse hook is preserved and ours
