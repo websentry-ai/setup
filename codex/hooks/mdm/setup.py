@@ -964,7 +964,9 @@ def setup_managed_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> bool:
         # "Application Support"). On Windows, invoke via `py -3` (falling back
         # to `python`) so the hook can actually execute the .py file.
         if system == "windows":
-            launcher = "py -3" if shutil.which("py") else "python"
+            # -I: ProgramData is user-writable; isolated mode keeps the script's folder
+            # (and PYTHON* env vars) off sys.path so a planted module can't load.
+            launcher = "py -3 -I" if shutil.which("py") else "python -I"
             hook_command = f'{launcher} "{script_path}"'
         else:
             hook_command = f'"{script_path}"'
@@ -1187,17 +1189,17 @@ def configure_codex_hooks_for_user(username: str, home_dir: Path, gateway_url: s
 
 
 def _is_unbound_hook_command(cmd: str, script_path: Path) -> bool:
-    """A hook command is ours if it points at OUR managed python hook
-    (script_path) or the /opt/unbound hook binary. Both forms are recognized so a
-    binary-install hook is stripped on clear instead of being orphaned. Matches the
-    specific script path (NOT a bare 'unbound.py' substring) and requires both the
-    install prefix and the binary name, so a foreign hook in a shared/Enterprise
-    config that merely references some other unbound.py / mentions /opt/unbound/
-    isn't stripped."""
-    if not isinstance(cmd, str) or not cmd:
-        # A non-string command is not ours; the checks below would raise on it.
-        return False
-    return str(script_path) in cmd or ("/opt/unbound/" in cmd and "unbound-hook" in cmd)
+    """A hook command is ours if it RUNS our managed python hook (script_path,
+    optionally behind a py/python launcher) or the /opt/unbound hook binary. Both
+    forms are recognized so a binary-install hook is stripped on clear instead of
+    being orphaned. The script must be the program run, not merely appear in the
+    command: a foreign hook passing our path as an argument, or naming
+    `<script_path>.backup`, is kept, since setup replaces every match."""
+    # Per-user setup on macOS/Linux writes the bare path unquoted, which tokenising splits at a space.
+    if isinstance(cmd, str) and cmd and (
+            os.path.normcase(os.path.normpath(cmd.strip())) == os.path.normcase(os.path.normpath(str(script_path)))):
+        return True
+    return _command_targets_hook(cmd, script_path)
 
 
 def clear_managed_hooks() -> str:
