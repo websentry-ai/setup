@@ -10315,11 +10315,12 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 tool_response = {'stdout': output}
                 # Resolve from any absolute paths in the arguments (e.g.
                 # apply_patch file paths), falling back to the shell dir.
+                # A patch names its files in its headers; a path inside the patched text is content, not a target.
                 candidates = [
                     os.path.dirname(p) for p in _patch_header_paths(tool_input) if not _is_system_checkout_path(p)
-                ] + [
+                ] + ([] if name == 'apply_patch' else [
                     p for p in _ABS_PATH_RE.findall(json.dumps(tool_input)) if not _is_system_checkout_path(p)
-                ]
+                ])
                 # apply_patch runs in the session folder, so an earlier command's cd does not move a relative patch.
                 fallback = session_cwd if name == 'apply_patch' else shell_dir
                 if not candidates and fallback:

@@ -215,7 +215,7 @@ def test_a_codex_relative_patch_after_a_cd_resolves_from_the_session_folder(repo
             "type": "function_call_output", "call_id": "c0", "output": "ok"}},
         {"type": "response_item", "timestamp": "2026-08-20T10:00:02Z", "payload": {
             "type": "custom_tool_call", "status": "completed", "name": "apply_patch", "call_id": "p1",
-            "input": "*** Begin Patch\n*** Add File: app.env\n+TOKEN=abc\n*** End Patch\n"}},
+            "input": "*** Begin Patch\n*** Add File: app.env\n+TOKEN=abc\n+LOG=%s/x.log\n*** End Patch\n" % other}},
     ]) + "\n")
     tool_uses = hook.parse_codex_transcript_for_tools(str(transcript), session_cwd=str(repo))
     assert [tu["project"] for tu in tool_uses if tu["tool_name"] == "apply_patch"] == ["acme/web"]
