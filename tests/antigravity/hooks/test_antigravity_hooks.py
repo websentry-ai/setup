@@ -403,6 +403,35 @@ class SkillTests(unittest.TestCase):
         with patch.object(unbound, "curl_with_auth", return_value=bad):
             self.assertIsNone(unbound._request_skill_sync("key", {"installed": []}))
 
+    def test_the_sync_request_sends_the_api_key(self):
+        """Real curl against a local server: the bearer header has to reach the gateway."""
+        import http.server
+        import threading
+        seen = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen["auth"] = self.headers.get("Authorization")
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = b'{"install": [], "remove": []}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}"
+        with patch.object(unbound, "UNBOUND_GATEWAY_URL", url), \
+                patch.dict("os.environ", {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+            plan = unbound._request_skill_sync("secret-key", {"installed": []})
+        self.assertEqual(seen.get("auth"), "Bearer secret-key")
+        self.assertEqual(plan, {"install": [], "remove": []})
+
     def test_the_sync_request_names_the_tool(self):
         with patch.object(unbound, "SKILLS_SYNC_LOCK_PATH", self.root.parent / "sync.lock"), \
              patch.object(unbound, "_request_skill_sync", return_value=None) as request:
