@@ -43,7 +43,7 @@ class TestCallbackHandler(unittest.TestCase):
             parsed = urllib.parse.urlparse(url)
             qs = dict(urllib.parse.parse_qsl(parsed.query))
             callback_url = qs.get("callback_url", "")
-            target = f"{callback_url}?{query_string}"
+            target = f"{callback_url}&{query_string}"
             captured_url["target"] = target
 
             # Small delay to let the server finish binding
@@ -84,6 +84,31 @@ class TestCallbackHandler(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("x" * 200, body)
         self.assertNotIn("x" * 201, body)
+
+    def test_only_the_redirect_carrying_this_runs_state_is_accepted(self):
+        codes = []
+
+        def hit(url):
+            try:
+                with urllib.request.urlopen(url, timeout=30) as resp:
+                    codes.append(resp.getcode())
+            except urllib.error.HTTPError as e:
+                codes.append(e.code)
+
+        def fake_browser_open(target):
+            callback_url = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(target).query))["callback_url"]
+            base = callback_url.split("?")[0]
+            time.sleep(0.05)
+            hit(f"{base}?api_key=planted")
+            hit(f"{base}?state=wrong&api_key=planted")
+            hit(f"{base}?state=%C3%A9&api_key=planted")
+            hit(callback_url.replace("/callback", "/other") + "&api_key=planted")
+            hit(f"{callback_url}&api_key=real")
+
+        with patch("webbrowser.open", side_effect=fake_browser_open):
+            result = setup.run_callback_server("https://example.com")
+        self.assertEqual(codes, [400, 400, 400, 400, 200])
+        self.assertEqual(result["query"]["api_key"], "real")
 
 
 class TestMainErrorHandling(unittest.TestCase):

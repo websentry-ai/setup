@@ -10194,8 +10194,8 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
         # Collect all function calls and outputs, keyed by call_id
         function_calls = {}
         function_outputs = {}
-        # Each completed apply_patch, with how many calls came before it; it is not a tool call here, but a patch to
-        # an account config file still switches that platform for the calls before it.
+        # Each completed apply_patch, with how many calls came before it; a patch to an account config file still
+        # switches that platform for the calls before it.
         patches = []
 
         with open(transcript_path, 'r', encoding='utf-8') as f:
@@ -10235,6 +10235,11 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                         elif item_type == 'custom_tool_call' and payload.get('name') == 'apply_patch' and \
                                 payload.get('status') in (None, 'completed'):
                             patches.append((len(function_calls), payload.get('input')))
+                            # Also kept as a call, so the backend can audit what the patch wrote.
+                            if call_id:
+                                function_calls[call_id] = {'name': 'apply_patch',
+                                                           'arguments': {'input': payload.get('input')},
+                                                           'timestamp': entry_timestamp}
 
                 except json.JSONDecodeError:
                     continue
@@ -10310,13 +10315,16 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 tool_response = {'stdout': output}
                 # Resolve from any absolute paths in the arguments (e.g.
                 # apply_patch file paths), falling back to the shell dir.
+                # A patch names its files in its headers; a path inside the patched text is content, not a target.
                 candidates = [
                     os.path.dirname(p) for p in _patch_header_paths(tool_input) if not _is_system_checkout_path(p)
-                ] + [
+                ] + ([] if name == 'apply_patch' else [
                     p for p in _ABS_PATH_RE.findall(json.dumps(tool_input)) if not _is_system_checkout_path(p)
-                ]
-                if not candidates and shell_dir:
-                    candidates = [shell_dir]
+                ])
+                # apply_patch runs in the session folder, so an earlier command's cd does not move a relative patch.
+                fallback = session_cwd if name == 'apply_patch' else shell_dir
+                if not candidates and fallback:
+                    candidates = [fallback]
                 project, branch = _repo_for_paths(candidates, root_projects)
 
             tool_use = _with_call_ts({

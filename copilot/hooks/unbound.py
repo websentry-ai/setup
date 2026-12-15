@@ -11901,13 +11901,24 @@ def map_copilot_tool(name, args, result_content, shell_state=None, root_projects
             abs_path = None
         project, branch = _repo_for_paths([os.path.dirname(abs_path)] if abs_path else [], root_projects)
     elif name in WRITE_TOOLS or name in EDIT_TOOLS:
+        replacements = args.get('replacements') if isinstance(args.get('replacements'), list) else []
+        # One call, one entry: a replace across files keeps all its new text, attributed to its first file.
         file_path = (args.get('filePath') or args.get('path') or args.get('file_path')
-                     or _extract_patch_target_path(args) or '')
+                     or _extract_patch_target_path(args)
+                     or next((item['filePath'] for item in replacements
+                              if isinstance(item, dict) and isinstance(item.get('filePath'), str)), '') or '')
+        # The new text only: whole content or replacement strings, never the text replaced; "" is a deletion.
+        written = [text for text in [args.get(key) for key in ('content', 'file_text', 'newString', 'new_str')] + [
+            item.get('newString') for item in replacements if isinstance(item, dict)] if isinstance(text, str)]
+        # A deletion writes no text, so its empty content is dropped with the other empty fields: nothing to audit.
         entry = {
             'type': 'afterFileEdit',
             'file_path': file_path,
-            'content': args.get('content') or args.get('file_text') or result_content or '',
+            'content': '\n'.join(text for text in written if text) if written else result_content or '',
         }
+        # A patch rides whole; the backend keeps its added lines.
+        if isinstance(args.get('input'), str):
+            entry['input'] = args['input']
         abs_path = _abs(file_path)
         if abs_path and _is_system_checkout_path(abs_path):
             abs_path = None
