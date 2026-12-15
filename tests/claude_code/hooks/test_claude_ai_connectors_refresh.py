@@ -434,5 +434,51 @@ class TestRefreshOnConnectorCall(_RefreshCase):
         self.assertEqual(self.tool_call_spawns(), [])
 
 
+class TestPruneRace(_RefreshCase):
+    """AI-GATEWAY-BC3 and others: another session's hook pruned a map between the prune's glob and its stat."""
+
+    session_start_spawns = TestRefreshDispatchGate.session_start_spawns
+
+    def other_map_vanishes(self):
+        # Another session's map that another hook deletes just after this one lists the folder.
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        other = self.cache_dir / "other-session.json"
+        other.write_text("{}")
+        real_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if path == other:
+                other.unlink(missing_ok=True)
+            return real_stat(path, *args, **kwargs)
+
+        return patch.object(Path, "stat", stat)
+
+    def test_connector_found_saves_the_map_and_clears_the_skip(self):
+        self.ever_connected(["claude.ai Linear"])
+        for _ in range(3):
+            self.run_refresh("none")
+        self.assertEqual(self.session_start_spawns(), [])
+        with self.other_map_vanishes():
+            self.run_refresh("linear")
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()),
+                         {"claude.ai Linear": "https://mcp.example/linear"})
+        self.assertNotIn("failed", self.errors())
+        self.assertEqual(len(self.session_start_spawns()), 1)
+
+    def test_timeout_saves_an_empty_map_without_a_write_error(self):
+        self.ever_connected(["claude.ai Linear"])
+        with self.other_map_vanishes():
+            self.run_refresh("none")
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+        self.assertNotIn("failed", self.errors())
+
+    def test_skipped_refresh_saves_an_empty_map_without_a_dispatch_error(self):
+        self.ever_connected([])
+        with self.other_map_vanishes():
+            self.session_start_spawns()
+        self.assertEqual(json.loads((self.cache_dir / ("%s.json" % SESSION)).read_text()), {})
+        self.assertNotIn("failed", self.errors())
+
+
 if __name__ == "__main__":
     unittest.main()
