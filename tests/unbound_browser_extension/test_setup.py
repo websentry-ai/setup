@@ -406,7 +406,7 @@ class TestWriteConfig:
 
 
 class TestRestartChrome:
-    def _restart(self, monkeypatch, running, quit_works=True):
+    def _restart(self, monkeypatch, running, quit_works=True, euid=501):
         calls = []
         state = {"running": running}
 
@@ -419,7 +419,9 @@ class TestRestartChrome:
             return subprocess.CompletedProcess(cmd, 0)
 
         monkeypatch.setattr(SETUP, "_system", lambda: "darwin")
-        monkeypatch.setattr(SETUP.os, "geteuid", lambda: 501)
+        monkeypatch.setattr(SETUP.os, "geteuid", lambda: euid)
+        monkeypatch.setattr(SETUP, "_console_user", lambda: "alice")
+        monkeypatch.setattr(SETUP.pwd, "getpwnam", lambda u: types.SimpleNamespace(pw_uid=501))
         monkeypatch.setattr(SETUP.time, "sleep", lambda s: None)
         monkeypatch.setattr(SETUP.subprocess, "run", run)
         return SETUP.restart_chrome(), calls
@@ -429,6 +431,13 @@ class TestRestartChrome:
         assert ok
         assert ["osascript", "-e", 'quit app "Google Chrome"'] in calls
         assert calls[-1] == ["open", "-a", "Google Chrome", "--args", "--restore-last-session"]
+
+    def test_root_quits_chrome_as_the_user_and_never_reopens_it(self, monkeypatch, capsys):
+        ok, calls = self._restart(monkeypatch, running=True, euid=0)
+        assert ok
+        assert ["launchctl", "asuser", "501", "sudo", "-u", "alice", "osascript", "-e", 'quit app "Google Chrome"'] in calls
+        assert not any("open" in part for c in calls for part in c if part != "osascript")
+        assert "Open it again" in capsys.readouterr().out
 
     def test_chrome_not_running_is_left_closed(self, monkeypatch):
         ok, calls = self._restart(monkeypatch, running=False)
@@ -449,13 +458,13 @@ class TestRestartChrome:
 
 
 class TestOutput:
-    def _quiet(self, monkeypatch, argv, changed):
+    def _quiet(self, monkeypatch, argv, changed, restarts=None):
         monkeypatch.setattr(SETUP, "check_admin_privileges", lambda: True)
         monkeypatch.setattr(SETUP, "_system", lambda: "linux")
         monkeypatch.setattr(SETUP, "install_host", lambda system: changed)
         monkeypatch.setattr(SETUP, "remove_host", lambda system: changed)
         monkeypatch.setattr(SETUP, "set_policy", lambda system, add: changed)
-        monkeypatch.setattr(SETUP, "restart_chrome", lambda: True)
+        monkeypatch.setattr(SETUP, "restart_chrome", lambda: (restarts if restarts is not None else []).append(changed))
         monkeypatch.setattr(SETUP, "DEBUG", False)
         monkeypatch.setattr(SETUP.sys, "argv", ["setup.py"] + argv)
         return SETUP.main()
@@ -463,6 +472,12 @@ class TestOutput:
     def test_an_install_prints_one_line(self, monkeypatch, capsys):
         assert self._quiet(monkeypatch, [], changed=True) is True
         assert capsys.readouterr().out == "✅ Unbound extension installed\n"
+
+    def test_chrome_is_quit_only_when_the_policy_changed(self, monkeypatch):
+        restarts = []
+        self._quiet(monkeypatch, [], changed=True, restarts=restarts)
+        self._quiet(monkeypatch, [], changed=False, restarts=restarts)
+        assert restarts == [True], "a run that finds the extension already set up must leave Chrome open"
 
     def test_a_clear_prints_one_line_only_when_it_removed_something(self, monkeypatch, capsys):
         assert self._quiet(monkeypatch, ["--clear"], changed=True) is True

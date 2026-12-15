@@ -653,7 +653,7 @@ def _chrome_running(user: Optional[str]) -> bool:
 
 
 def restart_chrome() -> bool:
-    """Quits Chrome and opens it again with its tabs, so it installs the extension now. Never fails the setup."""
+    """Quits Chrome so it installs the extension on its next start; reopens it only for a non-root run. Never fails the setup."""
     later = "Chrome installs the extension the next time it restarts."
     if _system() != "darwin":
         print(later)
@@ -677,8 +677,11 @@ def restart_chrome() -> bool:
         else:
             print(later)
             return False
-        subprocess.run(prefix + ["open", "-a", CHROME_APP, "--args", "--restore-last-session"],
-                       capture_output=True, timeout=30)
+        if user:
+            # Chrome started from root cannot reach the user's keychain and loses its sign-ins, so the user reopens it.
+            print("Chrome was closed. Open it again to finish installing the Unbound extension.")
+            return True
+        subprocess.run(["open", "-a", CHROME_APP, "--args", "--restore-last-session"], capture_output=True, timeout=30)
         debug_print("Chrome restarted")
         return True
     except Exception as e:
