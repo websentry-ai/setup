@@ -9,6 +9,7 @@ import plistlib
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -652,6 +653,22 @@ def _chrome_running(user: Optional[str]) -> bool:
     return subprocess.run(cmd, capture_output=True, timeout=10).returncode == 0
 
 
+def _open_in_user_session(uid: int, user: str, cmd: List[str]) -> None:
+    """Runs cmd as a one-shot job in the user's GUI session; an app started from root cannot reach their keychain."""
+    label = "ai.getunbound.reopen-chrome"
+    job = f"gui/{uid}/{label}"
+    with tempfile.TemporaryDirectory() as tmp:
+        plist = Path(tmp) / f"{label}.plist"
+        plist.write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": cmd, "RunAtLoad": True}))
+        subprocess.run(["launchctl", "bootout", job], capture_output=True, timeout=30)
+        subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True, timeout=30)
+    for _ in range(20):
+        if _chrome_running(user):
+            break
+        time.sleep(0.5)
+    subprocess.run(["launchctl", "bootout", job], capture_output=True, timeout=30)
+
+
 def restart_chrome() -> bool:
     """Quits Chrome and opens it again with its tabs, so it installs the extension now. Never fails the setup."""
     later = "Chrome installs the extension the next time it restarts."
@@ -677,8 +694,11 @@ def restart_chrome() -> bool:
         else:
             print(later)
             return False
-        subprocess.run(prefix + ["open", "-a", CHROME_APP, "--args", "--restore-last-session"],
-                       capture_output=True, timeout=30)
+        reopen = ["/usr/bin/open", "-a", CHROME_APP, "--args", "--restore-last-session"]
+        if user:
+            _open_in_user_session(pwd.getpwnam(user).pw_uid, user, reopen)
+        else:
+            subprocess.run(reopen, capture_output=True, timeout=30)
         debug_print("Chrome restarted")
         return True
     except Exception as e:
