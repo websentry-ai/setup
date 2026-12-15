@@ -458,13 +458,13 @@ class TestRestartChrome:
 
 
 class TestOutput:
-    def _quiet(self, monkeypatch, argv, changed):
+    def _quiet(self, monkeypatch, argv, changed, restarts=None):
         monkeypatch.setattr(SETUP, "check_admin_privileges", lambda: True)
         monkeypatch.setattr(SETUP, "_system", lambda: "linux")
         monkeypatch.setattr(SETUP, "install_host", lambda system: changed)
         monkeypatch.setattr(SETUP, "remove_host", lambda system: changed)
         monkeypatch.setattr(SETUP, "set_policy", lambda system, add: changed)
-        monkeypatch.setattr(SETUP, "restart_chrome", lambda: True)
+        monkeypatch.setattr(SETUP, "restart_chrome", lambda: (restarts if restarts is not None else []).append(changed))
         monkeypatch.setattr(SETUP, "DEBUG", False)
         monkeypatch.setattr(SETUP.sys, "argv", ["setup.py"] + argv)
         return SETUP.main()
@@ -472,6 +472,12 @@ class TestOutput:
     def test_an_install_prints_one_line(self, monkeypatch, capsys):
         assert self._quiet(monkeypatch, [], changed=True) is True
         assert capsys.readouterr().out == "✅ Unbound extension installed\n"
+
+    def test_chrome_is_quit_only_when_the_policy_changed(self, monkeypatch):
+        restarts = []
+        self._quiet(monkeypatch, [], changed=True, restarts=restarts)
+        self._quiet(monkeypatch, [], changed=False, restarts=restarts)
+        assert restarts == [True], "a run that finds the extension already set up must leave Chrome open"
 
     def test_a_clear_prints_one_line_only_when_it_removed_something(self, monkeypatch, capsys):
         assert self._quiet(monkeypatch, ["--clear"], changed=True) is True
