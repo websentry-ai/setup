@@ -1746,8 +1746,11 @@ def _store_claude_ai_connectors(session_id: str, cache_path: Path, connector_url
     os.chmod(tmp, 0o600)
     os.replace(str(tmp), str(cache_path))
     for old in CLAUDE_AI_CONNECTORS_CACHE_DIR.glob('*.json'):
-        if time.time() - old.stat().st_mtime > CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS:
-            old.unlink(missing_ok=True)
+        try:
+            if time.time() - old.stat().st_mtime > CLAUDE_AI_CONNECTORS_CACHE_MAX_AGE_SECONDS:
+                old.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue  # Another session's hook removed it after the listing.
 
 
 def _retry_claude_ai_connectors_refresh(session_id: str) -> None:
