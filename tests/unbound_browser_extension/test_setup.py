@@ -406,7 +406,7 @@ class TestWriteConfig:
 
 
 class TestRestartChrome:
-    def _restart(self, monkeypatch, running, quit_works=True, euid=501, jobs=None):
+    def _restart(self, monkeypatch, running, quit_works=True, euid=501):
         calls = []
         state = {"running": running}
 
@@ -416,9 +416,6 @@ class TestRestartChrome:
                 return subprocess.CompletedProcess(cmd, 0 if state["running"] else 1)
             if "osascript" in cmd and quit_works:
                 state["running"] = False
-            if "bootstrap" in cmd:
-                (jobs if jobs is not None else []).append(plistlib.loads(open(cmd[3], "rb").read()))
-                state["running"] = True
             return subprocess.CompletedProcess(cmd, 0)
 
         monkeypatch.setattr(SETUP, "_system", lambda: "darwin")
@@ -433,16 +430,14 @@ class TestRestartChrome:
         ok, calls = self._restart(monkeypatch, running=True)
         assert ok
         assert ["osascript", "-e", 'quit app "Google Chrome"'] in calls
-        assert calls[-1] == ["/usr/bin/open", "-a", "Google Chrome", "--args", "--restore-last-session"]
+        assert calls[-1] == ["open", "-a", "Google Chrome", "--args", "--restore-last-session"]
 
-    def test_root_reopens_chrome_from_a_job_in_the_users_gui_session(self, monkeypatch):
-        jobs = []
-        ok, calls = self._restart(monkeypatch, running=True, euid=0, jobs=jobs)
+    def test_root_quits_chrome_as_the_user_and_never_reopens_it(self, monkeypatch, capsys):
+        ok, calls = self._restart(monkeypatch, running=True, euid=0)
         assert ok
-        assert not any("open" in c for c in calls)
-        assert ["launchctl", "bootstrap", "gui/501"] == next(c[:3] for c in calls if "bootstrap" in c)
-        assert jobs[0]["ProgramArguments"] == ["/usr/bin/open", "-a", "Google Chrome", "--args", "--restore-last-session"]
-        assert calls[-1] == ["launchctl", "bootout", "gui/501/ai.getunbound.reopen-chrome"]
+        assert ["launchctl", "asuser", "501", "sudo", "-u", "alice", "osascript", "-e", 'quit app "Google Chrome"'] in calls
+        assert not any("open" in part for c in calls for part in c if part != "osascript")
+        assert "Open it again" in capsys.readouterr().out
 
     def test_chrome_not_running_is_left_closed(self, monkeypatch):
         ok, calls = self._restart(monkeypatch, running=False)
