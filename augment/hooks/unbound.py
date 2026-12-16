@@ -3054,6 +3054,9 @@ def _github_remote_path(remote_url: Optional[str]) -> Optional[str]:
 
 _GIT_HOST_RE = re.compile(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]')
 _GIT_SITES = frozenset({'github.com', 'gitlab.com', 'bitbucket.org'})
+# The port-443 SSH endpoints of those sites, which name the site itself.
+_GIT_SITE_SSH = {'ssh.github.com': 'github.com', 'altssh.gitlab.com': 'gitlab.com',
+                 'altssh.bitbucket.org': 'bitbucket.org'}
 
 
 def _ssh_config_hostname(alias: str, path: Optional[str] = None, depth: int = 0) -> Optional[str]:
@@ -3077,8 +3080,8 @@ def _ssh_config_hostname(alias: str, path: Optional[str] = None, depth: int = 0)
             applies = any(fnmatch.fnmatchcase(alias, p) for p in patterns if not p.startswith('!')) and not any(
                 fnmatch.fnmatchcase(alias, p[1:]) for p in patterns if p.startswith('!'))
         elif key == 'match':
-            # A Match block's conditions are not evaluated here, so it never decides the name.
-            applies = False
+            # Only `Match all` is evaluated; any other condition never decides the name.
+            applies = value.lower() == 'all'
         elif applies and key == 'include' and depth < 3:
             for pattern in value.split():
                 pattern = os.path.expanduser(pattern.strip('"'))
@@ -3104,10 +3107,13 @@ def _git_host(remote_url: Optional[str]) -> Optional[str]:
     url = (remote_url or '').strip()
     # An SSH alias such as git@github-work: names the site its HostName gives; a site's own name, which a port-443
     # setup points at ssh.github.com, stays that site.
-    if host not in _GIT_SITES and ('://' not in url or url.lower().startswith('ssh://')):
+    if host not in _GIT_SITES and ('://' not in url or url.lower().startswith(('ssh://', 'git+ssh://', 'ssh+git://'))):
         mapped = _ssh_config_hostname(host)
-        return host if mapped is None else mapped or None
-    return host
+        # A server's own dotted name says more about the site than the address its config dials.
+        if mapped is None or ('.' in host and re.fullmatch(r'[\d.]+|\[[0-9a-f:.]+\]', mapped)):
+            mapped = host
+        host = mapped or None
+    return _GIT_SITE_SSH.get(host, host)
 
 
 def _git_origin_url(cwd: str) -> Optional[str]:

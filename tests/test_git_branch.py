@@ -188,6 +188,21 @@ class TestGitHost:
         (home / ".ssh" / "config").write_text("Include config.d/*\nHost *\n  HostName fallback.example\n")
         assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") is None
 
+    @pytest.mark.parametrize("config,url,host", [
+        ("Host github-work\n  HostName ssh.github.com\n  Port 443\n", "git@github-work:acme/web.git", "github.com"),
+        ("", "ssh://git@altssh.gitlab.com:443/acme/web.git", "gitlab.com"),
+        ("Host ghe.acme.com\n  HostName 10.2.3.4\n", "git@ghe.acme.com:acme/web.git", "ghe.acme.com"),
+        ("Host ghe\n  HostName 10.2.3.4\n", "git@ghe:acme/web.git", "10.2.3.4"),
+        ("Host github-work\n  HostName github.com\n", "git+ssh://git@github-work/acme/web.git", "github.com"),
+        ("Host other\n  HostName x.example\nMatch all\nHost github-work\n  HostName github.com\n",
+         "git@github-work:acme/web.git", "github.com"),
+        ("Host other\n  User x\nMatch all\n  HostName everywhere.example\n", "git@github-work:acme/web.git",
+         "everywhere.example"),
+    ])
+    def test_an_ssh_remote_names_its_site(self, tool, home, config, url, host):
+        (home / ".ssh" / "config").write_text(config)
+        assert tool_module(HOOKS[tool])._git_host(url) == host
+
     def test_an_https_host_is_never_looked_up(self, tool, home):
         (home / ".ssh" / "config").write_text("Host github.com\n  HostName other.example\n")
         assert tool_module(HOOKS[tool])._git_host("https://github.com/acme/web.git") == "github.com"
