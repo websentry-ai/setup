@@ -415,7 +415,8 @@ def curl_with_auth(auth_headers: List[str], curl_args: List[str], *,
             except OSError:
                 pass
             return None
-        cmd = ["curl", *curl_args, "-H", f"@{tmp_path}"]
+        # Header first: anything after a caller's "--" is a URL to curl, not an option.
+        cmd = ["curl", "-H", f"@{tmp_path}", *curl_args]
         return subprocess.run(cmd, input=input, capture_output=True, timeout=timeout)
     finally:
         try:
