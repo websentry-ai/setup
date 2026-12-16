@@ -25,3 +25,6 @@ FROM scratch AS addon
 COPY claude-code/hooks/unbound.py /unbound/unbound.py
 COPY container-addon/managed-settings.json /etc/claude-code/managed-settings.json
 COPY container-addon/link-unbound.sh /usr/local/share/unbound/link-unbound.sh
+
+# Metadata only: the image is consumed via COPY --from and never runs.
+USER 65534:65534
