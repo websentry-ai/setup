@@ -216,6 +216,21 @@ class TestGitHost:
         (home / ".ssh" / "config").write_text("Include config.d/*\nInclude /dev\nHost github-work\n  HostName github.com\n")
         assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") == "github.com"
 
+    def test_an_include_of_its_own_folder_reads_each_file_once(self, tool, home):
+        (home / ".ssh" / "config").write_text("Include ~/.ssh/*\nHost github-work\n  HostName github.com\n")
+        for name in ("id_rsa", "known_hosts", "a", "b"):
+            (home / ".ssh" / name).write_text("x\n")
+        m = tool_module(HOOKS[tool])
+        real_open = open
+        opened = []
+
+        def counting_open(path, *args, **kwargs):
+            opened.append(str(path))
+            return real_open(path, *args, **kwargs)
+        with patch("builtins.open", side_effect=counting_open):
+            assert m._git_host("git@github-work:acme/web.git") == "github.com"
+        assert len(opened) == len(set(opened)) <= 5
+
     def test_an_https_host_is_never_looked_up(self, tool, home):
         (home / ".ssh" / "config").write_text("Host github.com\n  HostName other.example\n")
         assert tool_module(HOOKS[tool])._git_host("https://github.com/acme/web.git") == "github.com"

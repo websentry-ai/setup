@@ -3278,12 +3278,17 @@ _GIT_SITE_SSH = {'ssh.github.com': 'github.com', 'altssh.gitlab.com': 'gitlab.co
                  'altssh.bitbucket.org': 'bitbucket.org'}
 
 
-def _ssh_config_hostname(alias: str, path: Optional[str] = None, depth: int = 0) -> Optional[str]:
+def _ssh_config_hostname(alias: str, path: Optional[str] = None, seen: Optional[set] = None) -> Optional[str]:
     """The HostName ~/.ssh/config gives `alias`, read without running ssh; '' when it is unusable, None when unset."""
     import fnmatch
     import glob
     ssh_dir = os.path.join(os.path.expanduser('~'), '.ssh')
     path = path or os.path.join(ssh_dir, 'config')
+    # Each file is read once, and at most 32 per lookup, however the Includes nest or repeat.
+    seen = set() if seen is None else seen
+    if path in seen or len(seen) >= 32:
+        return None
+    seen.add(path)
     try:
         # A regular file only, and only its start: a pipe or device matched by an Include must not hang the hook.
         if not os.path.isfile(path):
@@ -3305,11 +3310,11 @@ def _ssh_config_hostname(alias: str, path: Optional[str] = None, depth: int = 0)
         elif key == 'match':
             # Only `Match all` is evaluated; any other condition never decides the name.
             applies = value.lower() == 'all'
-        elif applies and key == 'include' and depth < 3:
+        elif applies and key == 'include':
             for pattern in value.split():
                 pattern = os.path.expanduser(pattern.strip('"'))
                 for included in sorted(glob.glob(pattern if os.path.isabs(pattern) else os.path.join(ssh_dir, pattern))):
-                    found = _ssh_config_hostname(alias, included, depth + 1)
+                    found = _ssh_config_hostname(alias, included, seen)
                     if found is not None:
                         return found
         elif applies and key == 'hostname':
