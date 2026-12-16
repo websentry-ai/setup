@@ -128,7 +128,18 @@ class TestPerCallResolution:
         assert spy.call_count == 1
 
 
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """An empty home, so the machine's own SSH config decides nothing."""
+    h = tmp_path / "home"
+    (h / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.setenv("USERPROFILE", str(h))
+    return h
+
+
 @pytest.mark.parametrize("tool", sorted(HOOKS))
+@pytest.mark.usefixtures("home")
 class TestGitHost:
     @pytest.mark.parametrize("url,host", [
         ("https://github.com/acme/web.git", "github.com"),
@@ -143,6 +154,38 @@ class TestGitHost:
     ])
     def test_reads_the_host_without_its_login_or_port(self, tool, url, host):
         assert tool_module(HOOKS[tool])._git_host(url) == host
+
+    @pytest.mark.parametrize("config,host", [
+        ("Host github-work\n  HostName github.com\n", "github.com"),
+        ("Host=github-work\nHostName=GitHub.com\n", "github.com"),
+        ("Host *-work !gitlab-work\n  HostName github.com\n", "github.com"),
+        ("Host github-work\n  HostName %h.corp.example\n", "github-work.corp.example"),
+        ("Host github-work\n  HostName github.com\nHost *\n  HostName other.example\n", "github.com"),
+        ("Match host github-work\n  HostName evil.example\n", "github-work"),
+        ("Host other\n  HostName github.com\n", "github-work"),
+        ("Host github-work\n  HostName 'quoted host'\n", "github-work"),
+    ])
+    def test_an_ssh_alias_names_the_site_its_config_gives(self, tool, home, config, host):
+        (home / ".ssh" / "config").write_text(config)
+        m = tool_module(HOOKS[tool])
+        assert m._git_host("git@github-work:acme/web.git") == host
+        assert m._git_host("ssh://git@github-work/acme/web.git") == host
+
+    def test_an_included_config_is_read(self, tool, home):
+        (home / ".ssh" / "config.d").mkdir()
+        (home / ".ssh" / "config.d" / "work").write_text("Host github-work\n  HostName github.com\n")
+        (home / ".ssh" / "config").write_text("Include config.d/*\n")
+        assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") == "github.com"
+
+    def test_an_https_host_is_never_looked_up(self, tool, home):
+        (home / ".ssh" / "config").write_text("Host github.com\n  HostName other.example\n")
+        assert tool_module(HOOKS[tool])._git_host("https://github.com/acme/web.git") == "github.com"
+
+    def test_no_ssh_is_run_to_read_the_alias(self, tool, home):
+        (home / ".ssh" / "config").write_text("Host github-work\n  HostName github.com\n")
+        m = tool_module(HOOKS[tool])
+        with patch.object(m.subprocess, "run", side_effect=AssertionError("ran a process")):
+            assert m._git_host("git@github-work:acme/web.git") == "github.com"
 
     def test_a_gitlab_origin_keeps_the_bare_project_and_sends_its_host(self, tool, repo):
         _git(repo, "remote", "set-url", "origin", "git@gitlab.com:acme/web.git")

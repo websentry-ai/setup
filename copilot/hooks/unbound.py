@@ -5006,13 +5006,59 @@ def _git_remote_timeout():
     return 3 if RUNNING_CLOUD else 10
 
 
+_GIT_HOST_RE = re.compile(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]')
+
+
+def _ssh_config_hostname(alias, path=None, depth=0):
+    """The HostName ~/.ssh/config gives `alias`, read without running ssh; None when it sets none."""
+    import fnmatch
+    import glob
+    ssh_dir = os.path.join(os.path.expanduser('~'), '.ssh')
+    try:
+        with open(path or os.path.join(ssh_dir, 'config'), encoding='utf-8', errors='replace') as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    applies = True
+    for line in lines:
+        parts = re.split(r'\s*=\s*|\s+', line.strip(), maxsplit=1)
+        key, value = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else '')
+        if not key or key.startswith('#'):
+            continue
+        if key == 'host':
+            patterns = value.lower().split()
+            applies = any(fnmatch.fnmatchcase(alias, p) for p in patterns if not p.startswith('!')) and not any(
+                fnmatch.fnmatchcase(alias, p[1:]) for p in patterns if p.startswith('!'))
+        elif key == 'match':
+            # A Match block's conditions are not evaluated here, so it never decides the name.
+            applies = False
+        elif applies and key == 'include' and depth < 3:
+            for pattern in value.split():
+                pattern = os.path.expanduser(pattern.strip('"'))
+                for included in sorted(glob.glob(pattern if os.path.isabs(pattern) else os.path.join(ssh_dir, pattern))):
+                    found = _ssh_config_hostname(alias, included, depth + 1)
+                    if found:
+                        return found
+        elif applies and key == 'hostname':
+            # ssh takes the first value it reads; a name it would not send as a plain host is not guessed at.
+            name = value.strip('"').replace('%h', alias).lower()
+            return name if _GIT_HOST_RE.fullmatch(name) else None
+    return None
+
+
 def _git_host(remote_url):
     """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
     # A Windows path such as C:/src/x.git is a local origin, not a host named `c`.
     if re.match(r'\s*[A-Za-z]:[\\/]', remote_url or ''):
         return None
     host = re.sub(r':\d*$', '', _remote_host(remote_url) or '')
-    return host if re.fullmatch(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]', host) else None
+    if not _GIT_HOST_RE.fullmatch(host):
+        return None
+    url = (remote_url or '').strip()
+    # An SSH alias such as git@github-work: names the site its HostName gives, as ssh would connect.
+    if '://' not in url or url.lower().startswith('ssh://'):
+        return _ssh_config_hostname(host) or host
+    return host
 
 
 def _git_origin_url(cwd):
