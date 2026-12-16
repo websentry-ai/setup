@@ -5242,7 +5242,7 @@ def _tool_use_path_candidates(tool_name: Optional[str], tool_input: Optional[Dic
     return candidates, shell_dir
 
 
-def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+def _repo_and_host_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
     """Per-call (project, branch, host, shell_dir) for a tool call, cached per repo root; (None, None, None, shell_dir) when nothing resolves."""
     try:
         candidates, shell_dir = _tool_use_path_candidates(tool_name, tool_input, shell_dir)
@@ -5262,6 +5262,12 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
         return None, None, None, shell_dir
     except Exception:
         return None, None, None, shell_dir
+
+
+def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """Per-call (project, branch, shell_dir), the shape setup scripts from before the host was added unpack."""
+    project, branch, _host, shell_dir = _repo_and_host_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
+    return project, branch, shell_dir
 
 
 # --- Repository-scope gate: blocks writes, git write subcommands and shell writes in repos outside the org's allowed scope, decided on-device and fail-open ---
@@ -12016,10 +12022,10 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
             command = tool_input.get('command') if isinstance(tool_input, dict) else None
             if tool_name == 'PowerShell' and isinstance(command, str):
                 command = _transfer_powershell_text(command)
-                tool_project, tool_branch, tool_host, shell_dir = _repo_for_tool_use(
+                tool_project, tool_branch, tool_host, shell_dir = _repo_and_host_for_tool_use(
                     tool_name, {**tool_input, 'command': command}, shell_dir, root_projects)
             else:
-                tool_project, tool_branch, tool_host, shell_dir = _repo_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
+                tool_project, tool_branch, tool_host, shell_dir = _repo_and_host_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
 
             tool_use_entry = _with_call_ts({
                 'type': 'PostToolUse',

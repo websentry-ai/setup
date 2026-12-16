@@ -3149,7 +3149,7 @@ def _next_shell_dir(command: str, shell_dir: Optional[str]) -> Optional[str]:
         return shell_dir
 
 
-def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+def _repo_and_host_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
     """Per-call (project, branch, host, shell_dir) for a tool call, cached per repo root; (None, None, None, shell_dir) when nothing resolves."""
     try:
         tool_input = tool_input or {}
@@ -3185,6 +3185,12 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
         return None, None, None, shell_dir
     except Exception:
         return None, None, None, shell_dir
+
+
+def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """Per-call (project, branch, shell_dir), the shape setup scripts from before the host was added unpack."""
+    project, branch, _host, shell_dir = _repo_and_host_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
+    return project, branch, shell_dir
 
 
 # --- Bash calls in scope for the repo gate: a segment runs a git write subcommand or writes the working tree; anything unclassifiable is not gated ---
@@ -7822,7 +7828,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 start = os.path.join(cwd or '', call_cwd) if isinstance(call_cwd, str) and call_cwd else cwd
             start = start if start and os.path.isabs(start) else None
             # Attribute this tool call to the repo it worked in; rides on the tool_use entry as the per-call project.
-            tool_project, tool_branch, tool_host, _ = _repo_for_tool_use(
+            tool_project, tool_branch, tool_host, _ = _repo_and_host_for_tool_use(
                 shaped.get('tool_name'), shaped.get('tool_input'), start, root_projects)
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch

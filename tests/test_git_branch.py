@@ -45,7 +45,7 @@ def repo(tmp_path):
 def _resolve(tool, module, path, cache):
     """(project, branch, host) a hook resolves for a write at `path`."""
     if tool in TOOL_HOOKS:
-        return module._repo_for_tool_use("Write", {"file_path": path}, None, cache)[:3]
+        return module._repo_and_host_for_tool_use("Write", {"file_path": path}, None, cache)[:3]
     return module._repo_for_paths([os.path.dirname(str(path))], cache)
 
 
@@ -91,8 +91,15 @@ class TestPerCallResolution:
         wt = tmp_path / "web-wt"
         _git(repo, "worktree", "add", "-q", str(wt), "-b", WORKTREE_BRANCH)
         m = tool_module(HOOKS[tool])
-        project, branch, host, shell_dir = m._repo_for_tool_use("Bash", {"command": "cd %s && touch b.py" % wt}, str(repo), {})
+        project, branch, host, shell_dir = m._repo_and_host_for_tool_use("Bash", {"command": "cd %s && touch b.py" % wt}, str(repo), {})
         assert (project, branch, host, shell_dir) == ("acme/web", WORKTREE_BRANCH, "github.com", str(wt))
+
+    def test_older_setup_scripts_still_unpack_three_values(self, tool, repo):
+        if tool not in TOOL_HOOKS:
+            pytest.skip("only the tool-use resolvers are loaded by the setup backfill")
+        m = tool_module(HOOKS[tool])
+        project, branch, shell_dir = m._repo_for_tool_use("Bash", {"command": "ls"}, str(repo), {})
+        assert (project, branch, shell_dir) == ("acme/web", BRANCH, str(repo))
 
     def test_outside_a_repo_resolves_nothing(self, tool, tmp_path):
         m = tool_module(HOOKS[tool])

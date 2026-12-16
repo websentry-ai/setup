@@ -98,25 +98,25 @@ class TestWindowsShellTracking:
     def test_a_git_bash_cd_resolves_project_and_branch(self, tool, repo):
         m = tool_module(HOOKS[tool])
         command = "cd %s && git status" % _git_bash_path(repo)
-        project, branch, _, _ = m._repo_for_tool_use("Bash", {"command": command}, None, {})
+        project, branch, _ = m._repo_for_tool_use("Bash", {"command": command}, None, {})
         assert (project, branch) == ("acme/web", BRANCH)
 
     def test_a_quoted_forward_slash_cd_resolves_project_and_branch(self, tool, repo):
         m = tool_module(HOOKS[tool])
         command = 'cd "%s" && git status' % str(repo).replace("\\", "/")
-        project, branch, _, _ = m._repo_for_tool_use("Bash", {"command": command}, None, {})
+        project, branch, _ = m._repo_for_tool_use("Bash", {"command": command}, None, {})
         assert (project, branch) == ("acme/web", BRANCH)
 
     def test_a_relative_write_after_a_git_bash_cd_resolves_project_and_branch(self, tool, repo):
         m = tool_module(HOOKS[tool])
-        _, _, _, shell_dir = m._repo_for_tool_use("Bash", {"command": "cd %s" % _git_bash_path(repo)}, None, {})
-        project, branch, _, _ = m._repo_for_tool_use("Write", {"file_path": "src/a.py"}, shell_dir, {})
+        _, _, shell_dir = m._repo_for_tool_use("Bash", {"command": "cd %s" % _git_bash_path(repo)}, None, {})
+        project, branch, _ = m._repo_for_tool_use("Write", {"file_path": "src/a.py"}, shell_dir, {})
         assert (project, branch) == ("acme/web", BRANCH)
 
     def test_a_backslash_file_path_resolves_project_and_branch(self, tool, repo):
         m = tool_module(HOOKS[tool])
         path = str(repo / "src" / "a.py")
-        project, branch, _, _ = m._repo_for_tool_use("Write", {"file_path": path}, None, {})
+        project, branch, _ = m._repo_for_tool_use("Write", {"file_path": path}, None, {})
         assert (project, branch) == ("acme/web", BRANCH)
 
 
