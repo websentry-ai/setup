@@ -3286,9 +3286,10 @@ def _ssh_config_hostname(alias: str, path: Optional[str] = None, seen: Optional[
     path = path or os.path.join(ssh_dir, 'config')
     # Each file is read once, and at most 32 per lookup, however the Includes nest or repeat.
     seen = set() if seen is None else seen
-    if path in seen or len(seen) >= 32:
+    key = os.path.normcase(os.path.abspath(path))
+    if key in seen or len(seen) >= 32:
         return None
-    seen.add(path)
+    seen.add(key)
     try:
         # A regular file only, and only its start: a pipe or device matched by an Include must not hang the hook.
         if not os.path.isfile(path):
