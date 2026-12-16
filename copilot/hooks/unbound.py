@@ -5072,7 +5072,11 @@ def _git_host(remote_url):
     # An SSH alias such as git@github-work: reports the site its HostName names, but only a public site, so one server
     # keeps one name and no private address from the config is sent.
     if host not in _GIT_SITES and ('://' not in url or url.lower().startswith(('ssh://', 'git+ssh://', 'ssh+git://'))):
-        mapped = (_ssh_config_hostname(host) or '').rstrip('.')
+        # A broken ssh config only costs the host, never the project or pushes around it.
+        try:
+            mapped = (_ssh_config_hostname(host) or '').rstrip('.')
+        except Exception:
+            mapped = ''
         if _GIT_SITE_SSH.get(mapped, mapped) in _GIT_SITES:
             host = mapped
     return _GIT_SITE_SSH.get(host, host)

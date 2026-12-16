@@ -216,6 +216,10 @@ class TestGitHost:
         (home / ".ssh" / "config").write_text("Include config.d/*\nInclude /dev\nHost github-work\n  HostName github.com\n")
         assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") == "github.com"
 
+    def test_an_unreadable_include_only_drops_the_host(self, tool, home):
+        (home / ".ssh" / "config").write_text("Include /x\0y/*\nHost gh\n  HostName github.com\n")
+        assert tool_module(HOOKS[tool])._git_host("git@gh:acme/web.git") == "gh"
+
     def test_an_include_of_its_own_folder_reads_each_file_once(self, tool, home):
         (home / ".ssh" / "config").write_text("Include ~/.ssh/*\nHost github-work\n  HostName github.com\n")
         for name in ("id_rsa", "known_hosts", "a", "b"):
