@@ -163,7 +163,8 @@ class TestGitHost:
         ("Host github-work\n  HostName github.com\nHost *\n  HostName other.example\n", "github.com"),
         ("Match host github-work\n  HostName evil.example\n", "github-work"),
         ("Host other\n  HostName github.com\n", "github-work"),
-        ("Host github-work\n  HostName 'quoted host'\n", "github-work"),
+        ("Host github-work\n  HostName 'quoted host'\n", None),
+        ("Host github-work\n  HostName 2001:db8::1\nHost *\n  HostName fallback.example\n", None),
     ])
     def test_an_ssh_alias_names_the_site_its_config_gives(self, tool, home, config, host):
         (home / ".ssh" / "config").write_text(config)
@@ -176,6 +177,16 @@ class TestGitHost:
         (home / ".ssh" / "config.d" / "work").write_text("Host github-work\n  HostName github.com\n")
         (home / ".ssh" / "config").write_text("Include config.d/*\n")
         assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") == "github.com"
+
+    def test_a_sites_own_name_is_not_remapped(self, tool, home):
+        (home / ".ssh" / "config").write_text("Host github.com\n  HostName ssh.github.com\n  Port 443\n")
+        assert tool_module(HOOKS[tool])._git_host("git@github.com:acme/web.git") == "github.com"
+
+    def test_an_unusable_name_in_an_included_file_ends_the_search(self, tool, home):
+        (home / ".ssh" / "config.d").mkdir()
+        (home / ".ssh" / "config.d" / "work").write_text("Host github-work\n  HostName 2001:db8::1\n")
+        (home / ".ssh" / "config").write_text("Include config.d/*\nHost *\n  HostName fallback.example\n")
+        assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") is None
 
     def test_an_https_host_is_never_looked_up(self, tool, home):
         (home / ".ssh" / "config").write_text("Host github.com\n  HostName other.example\n")

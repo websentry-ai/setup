@@ -3126,10 +3126,11 @@ def _github_remote_path(remote_url):
 
 
 _GIT_HOST_RE = re.compile(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]')
+_GIT_SITES = frozenset({'github.com', 'gitlab.com', 'bitbucket.org'})
 
 
 def _ssh_config_hostname(alias, path=None, depth=0):
-    """The HostName ~/.ssh/config gives `alias`, read without running ssh; None when it sets none."""
+    """The HostName ~/.ssh/config gives `alias`, read without running ssh; '' when it is unusable, None when unset."""
     import fnmatch
     import glob
     ssh_dir = os.path.join(os.path.expanduser('~'), '.ssh')
@@ -3156,12 +3157,12 @@ def _ssh_config_hostname(alias, path=None, depth=0):
                 pattern = os.path.expanduser(pattern.strip('"'))
                 for included in sorted(glob.glob(pattern if os.path.isabs(pattern) else os.path.join(ssh_dir, pattern))):
                     found = _ssh_config_hostname(alias, included, depth + 1)
-                    if found:
+                    if found is not None:
                         return found
         elif applies and key == 'hostname':
             # ssh takes the first value it reads; a name it would not send as a plain host is not guessed at.
             name = value.strip('"').replace('%h', alias).lower()
-            return name if _GIT_HOST_RE.fullmatch(name) else None
+            return name if _GIT_HOST_RE.fullmatch(name) else ''
     return None
 
 
@@ -3174,9 +3175,11 @@ def _git_host(remote_url):
     if not _GIT_HOST_RE.fullmatch(host):
         return None
     url = (remote_url or '').strip()
-    # An SSH alias such as git@github-work: names the site its HostName gives, as ssh would connect.
-    if '://' not in url or url.lower().startswith('ssh://'):
-        return _ssh_config_hostname(host) or host
+    # An SSH alias such as git@github-work: names the site its HostName gives; a site's own name, which a port-443
+    # setup points at ssh.github.com, stays that site.
+    if host not in _GIT_SITES and ('://' not in url or url.lower().startswith('ssh://')):
+        mapped = _ssh_config_hostname(host)
+        return host if mapped is None else mapped or None
     return host
 
 
