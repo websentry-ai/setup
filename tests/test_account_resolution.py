@@ -23,7 +23,7 @@ HOOKS = [load_module(p) for p in HOOK_PATHS]
 START = '# KEEP IN SYNC: account resolution'
 END = '# --- end account resolution ---'
 # The digest of the shared account block, so a change to it is a deliberate one.
-BLOCK_SHA256 = 'decff6135c56654ae74d4ff763c8d99c32ea84d71a442128e09c24cba9b5b140'
+BLOCK_SHA256 = 'e33f1c9cfc073b83611dd474ec8a26120e3aac7e0d66c4d6609dda6cff7922c8'
 # Not a real credential; it only has to sit where a token goes.
 FAKE_TOKEN = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -224,8 +224,16 @@ class AccountResolutionTests(unittest.TestCase):
         with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
             for path, resolved in self.each('git push mirror main'):
                 self.assertEqual(resolved['pushed_repo'], 'acme/app', path)
-                self.assertEqual(resolved['pushed'], [{'repo': 'acme/app', 'remote': 'mirror'},
-                                                      {'repo': 'personal/app', 'remote': 'mirror'}], path)
+                self.assertEqual(resolved['pushed'], [{'repo': 'acme/app', 'remote': 'mirror', 'host': 'github.com'},
+                                                      {'repo': 'personal/app', 'remote': 'mirror', 'host': 'github.com'}], path)
+
+    def test_a_push_to_a_remote_on_another_site_carries_that_site(self):
+        """The same owner name on GitLab is a different place, so the push says which site it reached."""
+        answers = json.loads(os.environ['FAKE_GIT_ANSWERS'])
+        answers['remote.personal'] = 'https://jdoe:secret@GitLab.com:443/acme/app.git'
+        with patch.dict(os.environ, {'FAKE_GIT_ANSWERS': json.dumps(answers)}):
+            for path, resolved in self.each('git push personal main'):
+                self.assertEqual((resolved['pushed_repo'], resolved['pushed_host']), ('acme/app', 'gitlab.com'), path)
 
     def test_a_positional_repository_beats_dash_dash_repo(self):
         """git: when both `--repo` and a repository argument are given, the argument wins."""
@@ -242,7 +250,7 @@ class AccountResolutionTests(unittest.TestCase):
 
     def test_a_push_carries_its_repository_and_no_committer_email(self):
         for path, resolved in self.each('git push personal main'):
-            self.assertEqual(resolved, {'pushed_repo': 'jdoe-dev/app', 'pushed_remote': 'personal'}, path)
+            self.assertEqual(resolved, {'pushed_repo': 'jdoe-dev/app', 'pushed_remote': 'personal', 'pushed_host': 'github.com'}, path)
         self.assertNotIn(['git', 'config', '--get', 'user.email'], self.runs())
 
     def test_a_commit_resolves_nothing_and_reads_no_git_config(self):
@@ -619,8 +627,8 @@ class AccountResolutionTests(unittest.TestCase):
         """
         for path, resolved in self.each('git push origin main; git push personal main'):
             self.assertEqual(resolved['pushed_repo'], 'acme/app', path)
-            self.assertEqual(resolved['pushed'], [{'repo': 'acme/app', 'remote': 'origin'},
-                                                  {'repo': 'jdoe-dev/app', 'remote': 'personal'}], path)
+            self.assertEqual(resolved['pushed'], [{'repo': 'acme/app', 'remote': 'origin', 'host': 'github.com'},
+                                                  {'repo': 'jdoe-dev/app', 'remote': 'personal', 'host': 'github.com'}], path)
 
     def test_a_repository_named_as_a_positional_url_decides_the_host(self):
         """`gh pr view https://github.acme.com/...` names the enterprise host as plainly as `--repo` does."""

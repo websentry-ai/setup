@@ -43,9 +43,9 @@ def repo(tmp_path):
 
 
 def _resolve(tool, module, path, cache):
-    """(project, branch) a hook resolves for a write at `path`."""
+    """(project, branch, host) a hook resolves for a write at `path`."""
     if tool in TOOL_HOOKS:
-        return module._repo_for_tool_use("Write", {"file_path": path}, None, cache)[:2]
+        return module._repo_for_tool_use("Write", {"file_path": path}, None, cache)[:3]
     return module._repo_for_paths([os.path.dirname(str(path))], cache)
 
 
@@ -75,15 +75,15 @@ class TestBranchHelper:
 class TestPerCallResolution:
     def test_a_file_deep_in_the_repo_resolves_project_and_branch(self, tool, repo):
         m = tool_module(HOOKS[tool])
-        assert _resolve(tool, m, str(repo / "src" / "a.py"), {}) == ("acme/web", BRANCH)
+        assert _resolve(tool, m, str(repo / "src" / "a.py"), {}) == ("acme/web", BRANCH, "github.com")
 
     def test_a_linked_worktree_reports_its_own_branch(self, tool, repo, tmp_path):
         wt = tmp_path / "web-wt"
         _git(repo, "worktree", "add", "-q", str(wt), "-b", WORKTREE_BRANCH)
         m = tool_module(HOOKS[tool])
         cache = {}
-        assert _resolve(tool, m, str(repo / "src" / "a.py"), cache) == ("acme/web", BRANCH)
-        assert _resolve(tool, m, str(wt / "b.py"), cache) == ("acme/web", WORKTREE_BRANCH)
+        assert _resolve(tool, m, str(repo / "src" / "a.py"), cache) == ("acme/web", BRANCH, "github.com")
+        assert _resolve(tool, m, str(wt / "b.py"), cache) == ("acme/web", WORKTREE_BRANCH, "github.com")
 
     def test_a_bash_cd_moves_the_shell_into_the_other_checkout(self, tool, repo, tmp_path):
         if tool not in TOOL_HOOKS:
@@ -91,12 +91,12 @@ class TestPerCallResolution:
         wt = tmp_path / "web-wt"
         _git(repo, "worktree", "add", "-q", str(wt), "-b", WORKTREE_BRANCH)
         m = tool_module(HOOKS[tool])
-        project, branch, shell_dir = m._repo_for_tool_use("Bash", {"command": "cd %s && touch b.py" % wt}, str(repo), {})
-        assert (project, branch, shell_dir) == ("acme/web", WORKTREE_BRANCH, str(wt))
+        project, branch, host, shell_dir = m._repo_for_tool_use("Bash", {"command": "cd %s && touch b.py" % wt}, str(repo), {})
+        assert (project, branch, host, shell_dir) == ("acme/web", WORKTREE_BRANCH, "github.com", str(wt))
 
     def test_outside_a_repo_resolves_nothing(self, tool, tmp_path):
         m = tool_module(HOOKS[tool])
-        assert _resolve(tool, m, str(tmp_path / "x.py"), {}) == (None, None)
+        assert _resolve(tool, m, str(tmp_path / "x.py"), {}) == (None, None, None)
 
     def test_a_repo_without_origin_skips_the_branch_lookup(self, tool, tmp_path):
         r = tmp_path / "local-only"
@@ -104,13 +104,13 @@ class TestPerCallResolution:
         _git(r, "init", "-q", "-b", "main")
         m = tool_module(HOOKS[tool])
         with patch.object(m, "_git_branch", wraps=m._git_branch) as spy:
-            assert _resolve(tool, m, str(r / "a.py"), {}) == (None, None)
+            assert _resolve(tool, m, str(r / "a.py"), {}) == (None, None, None)
         spy.assert_not_called()
 
     def test_detached_head_keeps_the_project_and_drops_the_branch(self, tool, repo):
         _git(repo, "checkout", "-q", "--detach")
         m = tool_module(HOOKS[tool])
-        assert _resolve(tool, m, str(repo / "src" / "a.py"), {}) == ("acme/web", None)
+        assert _resolve(tool, m, str(repo / "src" / "a.py"), {}) == ("acme/web", None, "github.com")
 
     def test_the_branch_is_read_once_per_repo_root(self, tool, repo):
         m = tool_module(HOOKS[tool])
@@ -119,6 +119,24 @@ class TestPerCallResolution:
             _resolve(tool, m, str(repo / "src" / "a.py"), cache)
             _resolve(tool, m, str(repo / "b.py"), cache)
         assert spy.call_count == 1
+
+
+@pytest.mark.parametrize("tool", sorted(HOOKS))
+class TestGitHost:
+    @pytest.mark.parametrize("url,host", [
+        ("https://github.com/acme/web.git", "github.com"),
+        ("git@gitlab.com:acme/web.git", "gitlab.com"),
+        ("ssh://git@git.acme.io:2222/acme/web.git", "git.acme.io"),
+        ("https://jdoe:secret@GitHub.com:443/acme/web.git", "github.com"),
+        ("file:///srv/git/web", None),
+    ])
+    def test_reads_the_host_without_its_login_or_port(self, tool, url, host):
+        assert tool_module(HOOKS[tool])._git_host(url) == host
+
+    def test_a_gitlab_origin_keeps_the_bare_project_and_sends_its_host(self, tool, repo):
+        _git(repo, "remote", "set-url", "origin", "git@gitlab.com:acme/web.git")
+        m = tool_module(HOOKS[tool])
+        assert _resolve(tool, m, str(repo / "src" / "a.py"), {}) == ("acme/web", BRANCH, "gitlab.com")
 
 
 def _tool_uses(exchange):
@@ -136,8 +154,8 @@ class TestClaudeCodePayload:
         ]
         exchange = unbound.build_llm_exchange(events, stop_assistant_message="done", cwd=str(repo))
         [tu] = _tool_uses(exchange)
-        assert (tu["project"], tu["git_branch"]) == ("acme/web", BRANCH)
-        assert (exchange["project"], exchange["git_branch"]) == ("acme/web", BRANCH)
+        assert (tu["project"], tu["git_branch"], tu.get("git_host")) == ("acme/web", BRANCH, "github.com")
+        assert (exchange["project"], exchange["git_branch"], exchange.get("git_host")) == ("acme/web", BRANCH, "github.com")
 
     def test_a_call_outside_any_repo_carries_none(self, repo, tmp_path):
         unbound = tool_module("claude-code/hooks")
@@ -149,7 +167,7 @@ class TestClaudeCodePayload:
         ]
         exchange = unbound.build_llm_exchange(events, stop_assistant_message="done", cwd=str(repo))
         [tu] = _tool_uses(exchange)
-        assert (tu["project"], tu["git_branch"]) == (None, None)
+        assert (tu["project"], tu["git_branch"], tu.get("git_host")) == (None, None, None)
         assert exchange["git_branch"] == BRANCH
 
     def test_a_turn_in_a_repo_without_origin_carries_no_branch(self, tmp_path):
@@ -159,7 +177,7 @@ class TestClaudeCodePayload:
         unbound = tool_module("claude-code/hooks")
         events = [{"event": {"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "hi"}}]
         exchange = unbound.build_llm_exchange(events, stop_assistant_message="done", cwd=str(r))
-        assert (exchange["project"], exchange["git_branch"]) == (None, None)
+        assert (exchange["project"], exchange["git_branch"], exchange.get("git_host")) == (None, None, None)
 
 
 class TestCursorPayload:
@@ -176,8 +194,8 @@ class TestCursorPayload:
         ]
         exchange = unbound.build_llm_exchange(events)
         [tu] = _tool_uses(exchange)
-        assert (tu["project"], tu["git_branch"]) == ("acme/web", BRANCH)
-        assert (exchange["project"], exchange["git_branch"]) == ("acme/web", BRANCH)
+        assert (tu["project"], tu["git_branch"], tu.get("git_host")) == ("acme/web", BRANCH, "github.com")
+        assert (exchange["project"], exchange["git_branch"], exchange.get("git_host")) == ("acme/web", BRANCH, "github.com")
 
 
 class TestCopilotPayload:
@@ -185,7 +203,7 @@ class TestCopilotPayload:
         unbound = tool_module("copilot/hooks")
         mapped = unbound.map_copilot_tool("write", {"filePath": str(repo / "src" / "a.py"), "content": "x"},
                                           "ok", shell_state={"dir": str(repo)}, root_projects={})
-        assert (mapped["project"], mapped["git_branch"]) == ("acme/web", BRANCH)
+        assert (mapped["project"], mapped["git_branch"], mapped.get("git_host")) == ("acme/web", BRANCH, "github.com")
 
     @pytest.mark.parametrize("name,args,content", [
         ("replace_string_in_file", {"filePath": "a.py", "oldString": "OLD", "newString": "NEW"}, "NEW"),
@@ -221,7 +239,7 @@ class TestCopilotPayload:
         unbound = tool_module("copilot/hooks")
         mapped = unbound.map_copilot_tool("write", {"filePath": str(tmp_path / "x.py"), "content": "x"},
                                           "ok", shell_state={"dir": str(tmp_path)}, root_projects={})
-        assert "project" not in mapped and "git_branch" not in mapped
+        assert "project" not in mapped and "git_branch" not in mapped and "git_host" not in mapped
 
 
     def test_turn_carries_the_branch(self, repo, tmp_path):
@@ -232,7 +250,7 @@ class TestCopilotPayload:
             {"type": "assistant.message", "id": "a1", "data": {"content": "done"}},
         ]) + "\n")
         exchange = unbound.build_exchange_from_transcript(str(transcript), "S", cwd=str(repo))[0]
-        assert (exchange["project"], exchange["git_branch"]) == ("acme/web", BRANCH)
+        assert (exchange["project"], exchange["git_branch"], exchange.get("git_host")) == ("acme/web", BRANCH, "github.com")
 
 
 class TestCodexPayload:
@@ -247,7 +265,7 @@ class TestCodexPayload:
              "payload": {"type": "function_call_output", "call_id": "c1", "output": "a.py"}},
         ]) + "\n")
         [tu] = unbound.parse_codex_transcript_for_tools(str(transcript), session_cwd=str(repo))
-        assert (tu["project"], tu["git_branch"]) == ("acme/web", BRANCH)
+        assert (tu["project"], tu["git_branch"], tu.get("git_host")) == ("acme/web", BRANCH, "github.com")
 
 
 class TestAugmentPayload:
@@ -259,5 +277,5 @@ class TestAugmentPayload:
                            "tool_input": {"file_path": "src/a.py", "content": "x"}, "tool_use_id": "tu-1"}}]
         exchange = unbound.build_llm_exchange(stop, post)
         [tu] = _tool_uses(exchange)
-        assert (tu["project"], tu["git_branch"]) == ("acme/web", BRANCH)
-        assert (exchange["project"], exchange["git_branch"]) == ("acme/web", BRANCH)
+        assert (tu["project"], tu["git_branch"], tu.get("git_host")) == ("acme/web", BRANCH, "github.com")
+        assert (exchange["project"], exchange["git_branch"], exchange.get("git_host")) == ("acme/web", BRANCH, "github.com")

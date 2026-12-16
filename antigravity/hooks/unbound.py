@@ -2899,6 +2899,12 @@ def _github_remote_path(remote_url: Optional[str]) -> Optional[str]:
     return None
 
 
+def _git_host(remote_url: Optional[str]) -> Optional[str]:
+    """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
+    host = re.sub(r':\d*$', '', _remote_host(remote_url) or '')
+    return host if re.fullmatch(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]', host) else None
+
+
 def _git_origin_url(cwd: str) -> Optional[str]:
     """Origin's URL, else None; raises only if git cannot run, so callers fail open."""
     result = subprocess.run(
@@ -2924,9 +2930,9 @@ def _remote_host(remote_url: Optional[str]) -> Optional[str]:
     return host.lower() or None
 
 
-def _get_git_origin_org_repo(cwd: str) -> tuple:
+def _get_git_origin_org_repo(cwd: str, url: Optional[str] = None) -> tuple:
     """Lowercased (org, repo) of `cwd`'s origin; git failure propagates upward."""
-    url = _git_origin_url(cwd)
+    url = _git_origin_url(cwd) if url is None else url
     if not url or not _remote_host(url):
         return (None, None)
     path = _github_remote_path(url)
@@ -2942,15 +2948,16 @@ def _get_git_origin_org_repo(cwd: str) -> tuple:
     repo = _strip_git_suffix(parts[1]).lower()
     return (org or None, repo or None)
 
-def _get_project(cwd: Optional[str]) -> Optional[str]:
-    """Lowercased "<org>/<repo>" for `cwd`'s origin, for analytics; never raises."""
+def _get_project_host(cwd: Optional[str]) -> tuple:
+    """(lowercased "<org>/<repo>", its origin's host) for `cwd`, for analytics; (None, None) when unresolved, never raises."""
     try:
         if not cwd:
-            return None
-        org, repo = _get_git_origin_org_repo(cwd)
-        return f"{org}/{repo}" if org and repo else None
+            return None, None
+        url = _git_origin_url(cwd)
+        org, repo = _get_git_origin_org_repo(cwd, url or '')
+        return (f"{org}/{repo}", _git_host(url)) if org and repo else (None, None)
     except Exception:
-        return None
+        return None, None
 
 
 def _git_branch(root: Optional[str]) -> Optional[str]:
@@ -3139,8 +3146,8 @@ def _next_shell_dir(command: str, shell_dir: Optional[str]) -> Optional[str]:
         return shell_dir
 
 
-def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str]]]) -> tuple:
-    """Per-call (project, branch, shell_dir) for a tool call, cached per repo root; (None, None, shell_dir) when nothing resolves."""
+def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """Per-call (project, branch, host, shell_dir) for a tool call, cached per repo root; (None, None, None, shell_dir) when nothing resolves."""
     try:
         tool_input = tool_input or {}
         candidates = []
@@ -3167,14 +3174,14 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
             if not root:
                 continue
             if root not in root_projects:
-                project = _get_project(root)
-                root_projects[root] = (project, _git_branch(root) if project else None)
-            project, branch = root_projects[root]
+                project, host = _get_project_host(root)
+                root_projects[root] = (project, _git_branch(root) if project else None, host)
+            project, branch, host = root_projects[root]
             if project:
-                return project, branch, shell_dir
-        return None, None, shell_dir
+                return project, branch, host, shell_dir
+        return None, None, None, shell_dir
     except Exception:
-        return None, None, shell_dir
+        return None, None, None, shell_dir
 
 
 # --- Bash calls in scope for the repo gate: a segment runs a git write subcommand or writes the working tree; anything unclassifiable is not gated ---
@@ -7812,10 +7819,11 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 start = os.path.join(cwd or '', call_cwd) if isinstance(call_cwd, str) and call_cwd else cwd
             start = start if start and os.path.isabs(start) else None
             # Attribute this tool call to the repo it worked in; rides on the tool_use entry as the per-call project.
-            tool_project, tool_branch, _ = _repo_for_tool_use(
+            tool_project, tool_branch, tool_host, _ = _repo_for_tool_use(
                 shaped.get('tool_name'), shaped.get('tool_input'), start, root_projects)
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch
+            shaped['git_host'] = tool_host
             if shaped.get('tool_name') == 'Bash':
                 command = (shaped.get('tool_input') or {}).get('command')
                 found = next((c for c in command_outputs if c['command'] == command), None)
@@ -7903,7 +7911,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
     if not model:
         model = _antigravity_model(event, session_id)
 
-    turn_project = _get_project(cwd)
+    turn_project, turn_host = _get_project_host(cwd)
     return {
         'conversation_id': session_id or 'unknown',
         'model': model,
@@ -7914,6 +7922,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         # prompt row, or tool-less turns) inherit the session cwd's repo.
         'project': turn_project,
         'git_branch': _git_branch(cwd) if turn_project else None,
+        'git_host': turn_host,
         'account_identity': build_account_identity(event, probe=True),
     }
 

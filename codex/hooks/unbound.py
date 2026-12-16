@@ -3271,6 +3271,12 @@ def _github_remote_path(remote_url: str) -> Optional[str]:
     return None
 
 
+def _git_host(remote_url: Optional[str]) -> Optional[str]:
+    """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
+    host = re.sub(r':\d*$', '', _remote_host(remote_url) or '')
+    return host if re.fullmatch(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]', host) else None
+
+
 def _git_origin_url(cwd: str) -> Optional[str]:
     """Origin's URL, else None; raises only if git cannot run, so callers fail open."""
     result = subprocess.run(
@@ -3295,9 +3301,9 @@ def _remote_host(remote_url: Optional[str]) -> Optional[str]:
     return host.lower() or None
 
 
-def _get_git_origin_org_repo(cwd: str) -> tuple:
+def _get_git_origin_org_repo(cwd: str, url: Optional[str] = None) -> tuple:
     """Lowercased (org, repo) of `cwd`'s origin; git failure propagates upward."""
-    url = _git_origin_url(cwd)
+    url = _git_origin_url(cwd) if url is None else url
     if not url or not _remote_host(url):
         return (None, None)
     path = _github_remote_path(url)
@@ -3314,15 +3320,16 @@ def _get_git_origin_org_repo(cwd: str) -> tuple:
     return (org or None, repo or None)
 
 
-def _get_project(cwd: Optional[str]) -> Optional[str]:
-    """Lowercased "<org>/<repo>" for `cwd`'s origin, for analytics; never raises."""
+def _get_project_host(cwd: Optional[str]) -> tuple:
+    """(lowercased "<org>/<repo>", its origin's host) for `cwd`, for analytics; (None, None) when unresolved, never raises."""
     try:
         if not cwd:
-            return None
-        org, repo = _get_git_origin_org_repo(cwd)
-        return f"{org}/{repo}" if org and repo else None
+            return None, None
+        url = _git_origin_url(cwd)
+        org, repo = _get_git_origin_org_repo(cwd, url or '')
+        return (f"{org}/{repo}", _git_host(url)) if org and repo else (None, None)
     except Exception:
-        return None
+        return None, None
 
 
 def _git_branch(root: Optional[str]) -> Optional[str]:
@@ -3625,8 +3632,8 @@ def _is_shell_write_command(command):
         return False
 
 
-def _repo_for_paths(candidates: List[Optional[str]], root_projects: Dict[str, Tuple[Optional[str], Optional[str]]]) -> tuple:
-    """First (project, branch) resolved from `candidates`, cached per repo root; (None, None) when nothing resolves."""
+def _repo_for_paths(candidates: List[Optional[str]], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """First (project, branch, host) resolved from `candidates`, cached per repo root; (None, None, None) when nothing resolves."""
     try:
         for candidate in candidates:
             if not candidate:
@@ -3635,14 +3642,14 @@ def _repo_for_paths(candidates: List[Optional[str]], root_projects: Dict[str, Tu
             if not root:
                 continue
             if root not in root_projects:
-                project = _get_project(root)
-                root_projects[root] = (project, _git_branch(root) if project else None)
-            project, branch = root_projects[root]
+                project, host = _get_project_host(root)
+                root_projects[root] = (project, _git_branch(root) if project else None, host)
+            project, branch, host = root_projects[root]
             if project:
-                return project, branch
+                return project, branch, host
     except Exception:
         pass
-    return None, None
+    return None, None, None
 
 
 # --- Repository-scope gate: blocks writes, git write subcommands and shell writes in repos outside the org's allowed scope, decided on-device and fail-open ---
@@ -8640,13 +8647,14 @@ def _account_git(args: List[str], env: Dict, cwd: Optional[str], state: Dict) ->
             rewritten = _account_push_url_of(remote, cwd, env, state)
             # A probe that failed says nothing about where the rules sent the push, so it stays unknown.
             repo = _account_repo_of(rewritten) if rewritten else None
-            pushed = [(repo, None)] if repo else []
+            pushed = [(repo, None, _account_push_host(rewritten, cwd, state))] if repo else []
         elif reachable and remote:
             # A remote with several push URLs pushes to every one of them, so each is a destination. The trailing
             # slash git returns for a bare host would otherwise make two spellings of one repository.
             urls = _account_once(state, ('git-push-urls', remote, cwd, _account_env_key(env)), lambda: _account_run(
                 ['git', 'remote', 'get-url', '--push', '--all', remote], cwd, env, state))
-            pushed = [(repo, remote) for repo in (_account_repo_of(url) for url in (urls or '').splitlines()) if repo]
+            pushed = [(_account_repo_of(url), remote, _account_push_host(url, cwd, state))
+                      for url in (urls or '').splitlines() if _account_repo_of(url)]
         if implicit:
             # Chosen by the current branch's config, read when the turn ends, so a later branch change moves it.
             state.setdefault('account_implicit_call', []).extend(pushed)
@@ -8780,13 +8788,18 @@ def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optio
     # A gh-resolved that can't be read leaves the name order, as before set-default was read.
     remotes = _account_gh_remotes(cwd, env, state)
     url = (_account_gh_remote(cwd, env, state) or (remotes[0][1] if remotes else None,))[0]
-    host = _account_host_of(url) if url else None
+    return _account_push_host(url, cwd, state) if url else None
+
+
+def _account_push_host(url: str, cwd: Optional[str], state: Dict) -> Optional[str]:
+    """The host a remote URL reaches, with an SSH alias looked up as ssh does; None when it names none."""
+    host = _account_host_of(url)
     if host and ('://' not in url or url.startswith('ssh://')):
         # gh maps an SSH host alias through the SSH config — `git@github-personal:…` to github.com — so the
         # same lookup ssh does decides it. An alias that cannot be looked up is kept, and its login then misses.
         resolved, _ = _transfer_ssh_hostname(host, [], cwd, state)
-        return resolved or host
-    return host
+        host = resolved or host
+    return host.lower() if host else None
 
 
 def _account_gh_on_checkout(args: List[str]) -> bool:
@@ -9859,9 +9872,9 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 scope = _account_remote_scope(args)
 
                 def moved(implicit):
-                    def picks(repo, remote):
+                    def picks(repo, remote, host=None):
                         if switched == 'git-branch':
-                            return (repo, remote) in implicit
+                            return (repo, remote, host) in implicit
                         return scope is None or remote == scope
                     return picks
                 pushes[:] = [push for push in pushes if not moved(state['account_implicit_call'])(*push)]
@@ -9945,11 +9958,13 @@ def _accounts(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
         if pushes:
             # The remote rides with each one, so the backend applies it to that push and not to the call's other
             # actions. The first is named on its own, and a command that pushed more than once lists them all.
-            resolved['pushed_repo'], pushed_remote = pushes[0]
+            resolved['pushed_repo'], pushed_remote, pushed_host = pushes[0]
             if pushed_remote:
                 resolved['pushed_remote'] = pushed_remote
+            if pushed_host:
+                resolved['pushed_host'] = pushed_host
             if len(pushes) > 1:
-                resolved['pushed'] = [{'repo': repo, 'remote': remote} for repo, remote in pushes]
+                resolved['pushed'] = [{'repo': repo, 'remote': remote, 'host': host} for repo, remote, host in pushes]
         if gh_repos:
             resolved['gh_repo'] = gh_repos[0][0]
             # Popped by _with_accounts, which remembers the entry so a later remote change can withdraw it.
@@ -9981,17 +9996,19 @@ def _account_withdraw_gh_repos(state: Dict) -> None:
 
 
 def _account_withdraw(entry: Dict, moved) -> None:
-    """Drop from an entry the pushes `moved(repo, remote)` picks, keeping the rest of a call that pushed more than
-    once, its first named as before."""
-    pushes = entry.get('pushed') or (
-        [{'repo': entry['pushed_repo'], 'remote': entry.get('pushed_remote')}] if entry.get('pushed_repo') else [])
-    kept = [push for push in pushes if not moved(push.get('repo'), push.get('remote'))]
-    for key in ('pushed_repo', 'pushed_remote', 'pushed'):
+    """Drop from an entry the pushes `moved(repo, remote, host)` picks, keeping the rest of a call that pushed more
+    than once, its first named as before."""
+    pushes = entry.get('pushed') or ([{'repo': entry['pushed_repo'], 'remote': entry.get('pushed_remote'),
+                                       'host': entry.get('pushed_host')}] if entry.get('pushed_repo') else [])
+    kept = [push for push in pushes if not moved(push.get('repo'), push.get('remote'), push.get('host'))]
+    for key in ('pushed_repo', 'pushed_remote', 'pushed_host', 'pushed'):
         entry.pop(key, None)
     if kept:
         entry['pushed_repo'] = kept[0]['repo']
         if kept[0].get('remote'):
             entry['pushed_remote'] = kept[0]['remote']
+        if kept[0].get('host'):
+            entry['pushed_host'] = kept[0]['host']
         if len(kept) > 1:
             entry['pushed'] = kept
 
@@ -10105,7 +10122,7 @@ def _account_switch_all(keys: set, state: Dict) -> None:
         keys = keys | {'git-remote'}
         held = state.setdefault('account_pushes', [])
         for entry, _implicit in held:
-            _account_withdraw(entry, lambda _repo, _remote: True)
+            _account_withdraw(entry, lambda *_push: True)
         held[:] = [(entry, implicit) for entry, implicit in held if entry.get('pushed_repo')]
     if 'git-remote' in keys:
         _account_withdraw_gh_repos(state)
@@ -10248,7 +10265,7 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
         # shell_dir mirrors the persistent shell across the turn's commands
         # (seeded with the session cwd); root_projects caches origin and branch lookups.
         shell_dir = session_cwd
-        root_projects: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
         # Every call's input, so a turn that names an ssh config makes no ssh lookups.
         transfer_state: Dict = {'turn_text': _transfer_turn_text(c.get('arguments') for c in function_calls.values())}
         for position, (call_id, call_data) in enumerate(function_calls.items()):
@@ -10289,7 +10306,7 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 ran_in = _next_shell_dir(command, start) if isinstance(command, str) else start
                 if ran_in:
                     candidates.append(ran_in)
-                project, branch = _repo_for_paths(candidates, root_projects)
+                project, branch, host = _repo_for_paths(candidates, root_projects)
                 # A call with no output, or one blocked or rejected before it ran, is not looked up.
                 ran = call_id in function_outputs and not str(output).startswith(_CODEX_NOT_RUN_OUTPUTS)
                 transfer = _transfer(command, start, transfer_state) if ran else None
@@ -10325,7 +10342,7 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 fallback = session_cwd if name == 'apply_patch' else shell_dir
                 if not candidates and fallback:
                     candidates = [fallback]
-                project, branch = _repo_for_paths(candidates, root_projects)
+                project, branch, host = _repo_for_paths(candidates, root_projects)
 
             tool_use = _with_call_ts({
                 'type': 'PostToolUse',
@@ -10334,7 +10351,8 @@ def parse_codex_transcript_for_tools(transcript_path: str, user_prompt_timestamp
                 'tool_response': tool_response,
                 'tool_use_id': call_id,
                 'project': project,
-                'git_branch': branch
+                'git_branch': branch,
+                'git_host': host
             }, call_data.get('timestamp'))
             if transfer:
                 tool_use['transfer'] = transfer
@@ -10699,7 +10717,7 @@ def process_stop_event(event: Dict, api_key: str):
     # Stop event's logged time, not processing time
     request_completed = stop_timestamp or datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
-    turn_project = _get_project(cwd)
+    turn_project, turn_host = _get_project_host(cwd)
     exchange = {
         'conversation_id': session_id or 'unknown',
         'model': event.get('model', 'auto'),
@@ -10710,6 +10728,7 @@ def process_stop_event(event: Dict, api_key: str):
         # prompt row, or tool-less turns) inherit the session cwd's repo.
         'project': turn_project,
         'git_branch': _git_branch(cwd) if turn_project else None,
+        'git_host': turn_host,
         'account_identity': build_account_identity(probe=True),
     }
 
