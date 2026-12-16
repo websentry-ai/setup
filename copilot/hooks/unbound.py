@@ -5008,6 +5008,9 @@ def _git_remote_timeout():
 
 def _git_host(remote_url):
     """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
+    # A Windows path such as C:/src/x.git is a local origin, not a host named `c`.
+    if re.match(r'\s*[A-Za-z]:[\\/]', remote_url or ''):
+        return None
     host = re.sub(r':\d*$', '', _remote_host(remote_url) or '')
     return host if re.fullmatch(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]', host) else None
 
@@ -10305,13 +10308,13 @@ def _account_git(args: List[str], env: Dict, cwd: Optional[str], state: Dict) ->
             rewritten = _account_push_url_of(remote, cwd, env, state)
             # A probe that failed says nothing about where the rules sent the push, so it stays unknown.
             repo = _account_repo_of(rewritten) if rewritten else None
-            pushed = [(repo, None, _account_push_host(rewritten, cwd, state))] if repo else []
+            pushed = [(repo, None, _git_host(rewritten))] if repo else []
         elif reachable and remote:
             # A remote with several push URLs pushes to every one of them, so each is a destination. The trailing
             # slash git returns for a bare host would otherwise make two spellings of one repository.
             urls = _account_once(state, ('git-push-urls', remote, cwd, _account_env_key(env)), lambda: _account_run(
                 ['git', 'remote', 'get-url', '--push', '--all', remote], cwd, env, state))
-            pushed = [(_account_repo_of(url), remote, _account_push_host(url, cwd, state))
+            pushed = [(_account_repo_of(url), remote, _git_host(url))
                       for url in (urls or '').splitlines() if _account_repo_of(url)]
         if implicit:
             # Chosen by the current branch's config, read when the turn ends, so a later branch change moves it.
@@ -10446,18 +10449,13 @@ def _account_gh_remote_host(cwd: Optional[str], env: Dict, state: Dict) -> Optio
     # A gh-resolved that can't be read leaves the name order, as before set-default was read.
     remotes = _account_gh_remotes(cwd, env, state)
     url = (_account_gh_remote(cwd, env, state) or (remotes[0][1] if remotes else None,))[0]
-    return _account_push_host(url, cwd, state) if url else None
-
-
-def _account_push_host(url: str, cwd: Optional[str], state: Dict) -> Optional[str]:
-    """The host a remote URL reaches, with an SSH alias looked up as ssh does; None when it names none."""
-    host = _account_host_of(url)
+    host = _account_host_of(url) if url else None
     if host and ('://' not in url or url.startswith('ssh://')):
         # gh maps an SSH host alias through the SSH config — `git@github-personal:…` to github.com — so the
         # same lookup ssh does decides it. An alias that cannot be looked up is kept, and its login then misses.
         resolved, _ = _transfer_ssh_hostname(host, [], cwd, state)
-        host = resolved or host
-    return host.lower() if host else None
+        return resolved or host
+    return host
 
 
 def _account_gh_on_checkout(args: List[str]) -> bool:

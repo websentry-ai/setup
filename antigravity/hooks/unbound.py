@@ -2901,6 +2901,9 @@ def _github_remote_path(remote_url: Optional[str]) -> Optional[str]:
 
 def _git_host(remote_url: Optional[str]) -> Optional[str]:
     """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
+    # A Windows path such as C:/src/x.git is a local origin, not a host named `c`.
+    if re.match(r'\s*[A-Za-z]:[\\/]', remote_url or ''):
+        return None
     host = re.sub(r':\d*$', '', _remote_host(remote_url) or '')
     return host if re.fullmatch(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]', host) else None
 

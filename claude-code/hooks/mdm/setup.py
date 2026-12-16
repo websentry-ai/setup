@@ -1909,7 +1909,7 @@ def _backfill_mark_repositories(entry) -> None:
         if block.get('name') == 'PowerShell' and isinstance(command, str) and hasattr(hook, '_transfer_powershell_text'):
             tool_input = {**tool_input, 'command': hook._transfer_powershell_text(command)}
         try:
-            project, _, shell_dir = hook._repo_for_tool_use(block.get('name'), tool_input, shell_dir, _BACKFILL_ROOTS)
+            project, _, _, shell_dir = hook._repo_for_tool_use(block.get('name'), tool_input, shell_dir, _BACKFILL_ROOTS)
         except Exception:
             project = None
         if project:

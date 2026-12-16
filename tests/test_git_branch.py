@@ -129,6 +129,10 @@ class TestGitHost:
         ("ssh://git@git.acme.io:2222/acme/web.git", "git.acme.io"),
         ("https://jdoe:secret@GitHub.com:443/acme/web.git", "github.com"),
         ("file:///srv/git/web", None),
+        ("C:/src/acme/web.git", None),
+        ("C:\\src\\acme\\web.git", None),
+        ("ssh://git@[2001:db8::1]:22/acme/web.git", "[2001:db8::1]"),
+        ("git@github-work:acme/web.git", "github-work"),
     ])
     def test_reads_the_host_without_its_login_or_port(self, tool, url, host):
         assert tool_module(HOOKS[tool])._git_host(url) == host
