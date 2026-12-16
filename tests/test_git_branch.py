@@ -192,6 +192,11 @@ class TestGitHost:
         ("Host github-work\n  HostName ssh.github.com\n  Port 443\n", "git@github-work:acme/web.git", "github.com"),
         ("", "ssh://git@altssh.gitlab.com:443/acme/web.git", "gitlab.com"),
         ("Host ghe.acme.com\n  HostName 10.2.3.4\n", "git@ghe.acme.com:acme/web.git", "ghe.acme.com"),
+        ("Host gitlab.acme.com\n  HostName gitlab-ssh.acme.com\n", "git@gitlab.acme.com:acme/web.git", "gitlab.acme.com"),
+        ("Host github.com-work\n  HostName github.com\n", "git@github.com-work:acme/web.git", "github.com"),
+        ("Host github-work\n  HostName github.com # work account\n", "git@github-work:acme/web.git", "github.com"),
+        ("", "file://localhost/srv/acme/web.git", None),
+        ("", "gcrypt::git@github.com:acme/web.git", None),
         ("Host ghe\n  HostName 10.2.3.4\n", "git@ghe:acme/web.git", "10.2.3.4"),
         ("Host github-work\n  HostName github.com\n", "git+ssh://git@github-work/acme/web.git", "github.com"),
         ("Host other\n  HostName x.example\nMatch all\nHost github-work\n  HostName github.com\n",
@@ -202,6 +207,13 @@ class TestGitHost:
     def test_an_ssh_remote_names_its_site(self, tool, home, config, url, host):
         (home / ".ssh" / "config").write_text(config)
         assert tool_module(HOOKS[tool])._git_host(url) == host
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX-only")
+    def test_an_include_that_matches_a_folder_or_pipe_is_skipped(self, tool, home):
+        (home / ".ssh" / "config.d").mkdir()
+        os.mkfifo(str(home / ".ssh" / "config.d" / "pipe"))
+        (home / ".ssh" / "config").write_text("Include config.d/*\nInclude /dev\nHost github-work\n  HostName github.com\n")
+        assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") == "github.com"
 
     def test_an_https_host_is_never_looked_up(self, tool, home):
         (home / ".ssh" / "config").write_text("Host github.com\n  HostName other.example\n")

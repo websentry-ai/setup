@@ -3064,14 +3064,18 @@ def _ssh_config_hostname(alias: str, path: Optional[str] = None, depth: int = 0)
     import fnmatch
     import glob
     ssh_dir = os.path.join(os.path.expanduser('~'), '.ssh')
+    path = path or os.path.join(ssh_dir, 'config')
     try:
-        with open(path or os.path.join(ssh_dir, 'config'), encoding='utf-8', errors='replace') as handle:
-            lines = handle.read().splitlines()
+        # A regular file only, and only its start: a pipe or device matched by an Include must not hang the hook.
+        if not os.path.isfile(path):
+            return None
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            lines = handle.read(262144).splitlines()
     except OSError:
         return None
     applies = True
     for line in lines:
-        parts = re.split(r'\s*=\s*|\s+', line.strip(), maxsplit=1)
+        parts = re.split(r'\s*=\s*|\s+', re.sub(r'\s+#.*$', '', line.strip()), maxsplit=1)
         key, value = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else '')
         if not key or key.startswith('#'):
             continue
@@ -3098,8 +3102,8 @@ def _ssh_config_hostname(alias: str, path: Optional[str] = None, depth: int = 0)
 
 def _git_host(remote_url: Optional[str]) -> Optional[str]:
     """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
-    # A Windows path such as C:/src/x.git is a local origin, not a host named `c`.
-    if re.match(r'\s*[A-Za-z]:[\\/]', remote_url or ''):
+    # A Windows path such as C:/src/x.git or a file:// URL is a local origin, and `helper::address` names a transport.
+    if re.match(r'\s*(?:[A-Za-z]:[\\/]|file:|[\w+.-]+::)', remote_url or '', re.IGNORECASE):
         return None
     host = re.sub(r':\d*$', '', _remote_host(remote_url) or '')
     if not _GIT_HOST_RE.fullmatch(host):
@@ -3109,8 +3113,8 @@ def _git_host(remote_url: Optional[str]) -> Optional[str]:
     # setup points at ssh.github.com, stays that site.
     if host not in _GIT_SITES and ('://' not in url or url.lower().startswith(('ssh://', 'git+ssh://', 'ssh+git://'))):
         mapped = _ssh_config_hostname(host)
-        # A server's own dotted name says more about the site than the address its config dials.
-        if mapped is None or ('.' in host and re.fullmatch(r'[\d.]+|\[[0-9a-f:.]+\]', mapped)):
+        # A server's own dotted name is the site; its config renames it only to a site such as github.com.
+        if mapped is None or ('.' in host and _GIT_SITE_SSH.get(mapped, mapped) not in _GIT_SITES):
             mapped = host
         host = mapped or None
     return _GIT_SITE_SSH.get(host, host)
