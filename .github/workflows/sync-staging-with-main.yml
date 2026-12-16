@@ -16,6 +16,7 @@ jobs:
       with:
         fetch-depth: 0
         token: ${{ secrets.DEPLOY_AUTOMATION_SECRET }}
+        persist-credentials: true # pushes staging
 
     - name: Configure Git
       run: |
