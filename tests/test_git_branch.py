@@ -159,12 +159,12 @@ class TestGitHost:
         ("Host github-work\n  HostName github.com\n", "github.com"),
         ("Host=github-work\nHostName=GitHub.com\n", "github.com"),
         ("Host *-work !gitlab-work\n  HostName github.com\n", "github.com"),
-        ("Host github-work\n  HostName %h.corp.example\n", "github-work.corp.example"),
+        ("Host github-work\n  HostName %h.corp.example\n", "github-work"),
         ("Host github-work\n  HostName github.com\nHost *\n  HostName other.example\n", "github.com"),
         ("Match host github-work\n  HostName evil.example\n", "github-work"),
         ("Host other\n  HostName github.com\n", "github-work"),
-        ("Host github-work\n  HostName 'quoted host'\n", None),
-        ("Host github-work\n  HostName 2001:db8::1\nHost *\n  HostName fallback.example\n", None),
+        ("Host github-work\n  HostName 'quoted host'\n", "github-work"),
+        ("Host github-work\n  HostName 2001:db8::1\nHost *\n  HostName github.com\n", "github-work"),
     ])
     def test_an_ssh_alias_names_the_site_its_config_gives(self, tool, home, config, host):
         (home / ".ssh" / "config").write_text(config)
@@ -185,8 +185,8 @@ class TestGitHost:
     def test_an_unusable_name_in_an_included_file_ends_the_search(self, tool, home):
         (home / ".ssh" / "config.d").mkdir()
         (home / ".ssh" / "config.d" / "work").write_text("Host github-work\n  HostName 2001:db8::1\n")
-        (home / ".ssh" / "config").write_text("Include config.d/*\nHost *\n  HostName fallback.example\n")
-        assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") is None
+        (home / ".ssh" / "config").write_text("Include config.d/*\nHost *\n  HostName github.com\n")
+        assert tool_module(HOOKS[tool])._git_host("git@github-work:acme/web.git") == "github-work"
 
     @pytest.mark.parametrize("config,url,host", [
         ("Host github-work\n  HostName ssh.github.com\n  Port 443\n", "git@github-work:acme/web.git", "github.com"),
@@ -197,12 +197,13 @@ class TestGitHost:
         ("Host github-work\n  HostName github.com # work account\n", "git@github-work:acme/web.git", "github.com"),
         ("", "file://localhost/srv/acme/web.git", None),
         ("", "gcrypt::git@github.com:acme/web.git", None),
-        ("Host ghe\n  HostName 10.2.3.4\n", "git@ghe:acme/web.git", "10.2.3.4"),
+        ("Host ghe\n  HostName 10.2.3.4\n", "git@ghe:acme/web.git", "ghe"),
         ("Host github-work\n  HostName github.com\n", "git+ssh://git@github-work/acme/web.git", "github.com"),
         ("Host other\n  HostName x.example\nMatch all\nHost github-work\n  HostName github.com\n",
          "git@github-work:acme/web.git", "github.com"),
-        ("Host other\n  User x\nMatch all\n  HostName everywhere.example\n", "git@github-work:acme/web.git",
-         "everywhere.example"),
+        ("Host other\n  User x\nMatch all\n  HostName github.com\n", "git@github-work:acme/web.git", "github.com"),
+        ("Host gh\n  HostName github.com.\n", "git@gh:acme/web.git", "github.com"),
+        ("", "https://github.com./acme/web.git", "github.com"),
     ])
     def test_an_ssh_remote_names_its_site(self, tool, home, config, url, host):
         (home / ".ssh" / "config").write_text(config)

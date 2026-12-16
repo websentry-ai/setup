@@ -3105,18 +3105,16 @@ def _git_host(remote_url: Optional[str]) -> Optional[str]:
     # A Windows path such as C:/src/x.git or a file:// URL is a local origin, and `helper::address` names a transport.
     if re.match(r'\s*(?:[A-Za-z]:[\\/]|file:|[\w+.-]+::)', remote_url or '', re.IGNORECASE):
         return None
-    host = re.sub(r':\d*$', '', _remote_host(remote_url) or '')
+    host = re.sub(r':\d*$', '', _remote_host(remote_url) or '').rstrip('.')
     if not _GIT_HOST_RE.fullmatch(host):
         return None
     url = (remote_url or '').strip()
-    # An SSH alias such as git@github-work: names the site its HostName gives; a site's own name, which a port-443
-    # setup points at ssh.github.com, stays that site.
+    # An SSH alias such as git@github-work: reports the site its HostName names, but only a public site, so one server
+    # keeps one name and no private address from the config is sent.
     if host not in _GIT_SITES and ('://' not in url or url.lower().startswith(('ssh://', 'git+ssh://', 'ssh+git://'))):
-        mapped = _ssh_config_hostname(host)
-        # A server's own dotted name is the site; its config renames it only to a site such as github.com.
-        if mapped is None or ('.' in host and _GIT_SITE_SSH.get(mapped, mapped) not in _GIT_SITES):
-            mapped = host
-        host = mapped or None
+        mapped = (_ssh_config_hostname(host) or '').rstrip('.')
+        if _GIT_SITE_SSH.get(mapped, mapped) in _GIT_SITES:
+            host = mapped
     return _GIT_SITE_SSH.get(host, host)
 
 
