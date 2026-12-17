@@ -215,3 +215,19 @@ def test_every_copy_is_identical(name):
         return inspect.getsource(obj) if callable(obj) else obj
     first = value("claude-code")
     assert all(value(tool) == first for tool in MODULES), name
+
+
+def test_a_linked_grok_build_launcher_counts_as_installed(box):
+    """The Linux package registers grok-build as an alternatives link, not a plain file."""
+    root, _ = box
+    _plant(root, "usr/share/grok-build-real/grok-build")
+    (root / "usr/bin").mkdir(parents=True)
+    (root / "usr/bin/grok-build").symlink_to("../share/grok-build-real/grok-build")
+    assert _installed("cursor", "linux", box) is True
+
+
+def test_a_broken_grok_build_link_left_after_uninstall_is_not_installed(box):
+    root, _ = box
+    (root / "usr/bin").mkdir(parents=True)
+    (root / "usr/bin/grok-build").symlink_to("../share/gone/grok-build")
+    assert _installed("cursor", "linux", box) is False
