@@ -108,8 +108,10 @@ def test_api_key_alone_is_the_baseline(sandbox, params):
     assert _setup_argv(sandbox, *jamf(*params)) == BASELINE_ARGV
 
 
-def test_the_old_parameter_5_token_is_ignored(sandbox):
-    assert _setup_argv(sandbox, *jamf("K", "include-browser-extension")) == BASELINE_ARGV
+def test_parameter_5_still_passes_the_flag_for_older_runtimes(sandbox):
+    # A runtime from before the host became the default installs it only with this flag; a current one ignores it.
+    assert _setup_argv(sandbox, *jamf("K", "include-browser-extension")) == BASELINE_ARGV + [
+        "--include-browser-extension"]
 
 
 @pytest.mark.parametrize("old_value", ["STALE-DISCOVERY-KEY", "true", "1"])
