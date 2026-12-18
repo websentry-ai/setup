@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Machine-wide install of the Unbound Chrome extension and the native host it reads the device token through."""
+"""Machine-wide install of the native host the Unbound Chrome extension reads the device token through.
+
+The extension itself is installed by the org: Google Admin, or a Chrome policy from its MDM. See README.md."""
 
 import json
 import ntpath
@@ -9,7 +11,6 @@ import plistlib
 import stat
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 try:
@@ -18,14 +19,11 @@ except ImportError:
     pwd = None
 
 EXTENSION_ID = "dhmncefokekbnfblnlcdappkednipdlc"
-UPDATE_URL = "https://clients2.google.com/service/update2/crx"
-FORCELIST_ENTRY = f"{EXTENSION_ID};{UPDATE_URL}"
 FORCELIST = "ExtensionInstallForcelist"
 # Without it, this machine's list replaces a Chrome Enterprise Core cloud list instead of joining it.
 MERGE_LIST = "PolicyListMultipleSourceMergeList"
 HOST_NAME = "com.unbound.host"
 DEFAULT_GATEWAY_URL = "https://api.getunbound.ai"
-CHROME_APP = "Google Chrome"
 
 MAC_POLICY = Path("/Library/Managed Preferences/com.google.Chrome.plist")
 LINUX_POLICY = Path("/etc/opt/chrome/policies/managed/unbound-browser-extension.json")
@@ -120,26 +118,17 @@ def _as_list(value) -> list:
     return list(value) if isinstance(value, list) else []
 
 
-def apply_policy(policies: dict, add: bool, drop_merge: bool = False) -> dict:
-    """A copy of `policies` with our force-install entry added or removed. Other entries stay as they are.
-    The merge entry goes on clear only with drop_merge, i.e. when this setup is the one that added it."""
+def without_old_entry(policies: dict, drop_merge: bool) -> dict:
+    """A copy of `policies` without the force-install entry an older setup added. Other entries stay as they are."""
     out = dict(policies)
-    forced = _as_list(out.get(FORCELIST))
-    if add:
-        if not any(_is_ours(v) for v in forced):
-            forced.append(FORCELIST_ENTRY)
-    else:
-        forced = [v for v in forced if not _is_ours(v)]
-    merge = _as_list(out.get(MERGE_LIST))
-    if add and FORCELIST not in merge:
-        merge.append(FORCELIST)
-    if not add and drop_merge:
-        merge = [v for v in merge if v != FORCELIST]
-    for name, values in ((FORCELIST, forced), (MERGE_LIST, merge)):
+    for name, keep in ((FORCELIST, lambda v: not _is_ours(v)), (MERGE_LIST, lambda v: not drop_merge or v != FORCELIST)):
+        if not isinstance(out.get(name), list):
+            continue
+        values = [v for v in out[name] if keep(v)]
         if values:
             out[name] = values
         else:
-            out.pop(name, None)
+            del out[name]
     return out
 
 
@@ -312,7 +301,7 @@ def install_host(system: str, binary: str = "") -> bool:
 
 
 def _merge_marker(system: str) -> Path:
-    """Present only when this setup added the merge entry, so clear never drops one an admin set."""
+    """Left by an older setup that wrote the Chrome policy itself. No setup writes it now."""
     return host_dir(system) / "merge-list-added"
 
 
@@ -402,59 +391,44 @@ def _linux_policy_files() -> dict:
     return files
 
 
-def _set_linux_policy(add: bool, merge_file: Optional[str]) -> Tuple[bool, Optional[Path]]:
-    """(changed, file the merge entry was added to). For a key set in several files Chrome uses the one
-    that sorts last, so our entry goes into that file; on clear it leaves every file."""
-    files = _linux_policy_files()
-    winner = {name: path for path in sorted(files) for name in (FORCELIST, MERGE_LIST) if name in files[path]}
-    effective = {name: files[path][name] for name, path in winner.items()}
+def _remove_old_linux_policy(merge_file: str) -> bool:
     updated = {}
-    if add:
-        new = apply_policy(effective, True)
-        for name in (FORCELIST, MERGE_LIST):
-            if new[name] != effective.get(name):
-                path = winner.get(name, LINUX_POLICY)
-                updated[path] = {**updated.get(path, files[path]), name: new[name]}
-    else:
-        for path, policies in files.items():
-            # The merge entry leaves only the one file setup put it in; an admin's copy elsewhere stays.
-            new = apply_policy(policies, False, drop_merge=str(path) == merge_file)
-            if new != policies:
-                updated[path] = new
+    for path, policies in _linux_policy_files().items():
+        # The merge entry leaves only the one file the older setup put it in; an admin's copy elsewhere stays.
+        new = without_old_entry(policies, drop_merge=str(path) == merge_file)
+        if new != policies:
+            updated[path] = new
     for path, policies in updated.items():
         if policies or path != LINUX_POLICY:
             _write_file(path, (json.dumps(policies, indent=2) + "\n").encode("utf-8"), 0o644)
         else:
             path.unlink()
-    added = add and FORCELIST not in _as_list(effective.get(MERGE_LIST))
-    return bool(updated), winner.get(MERGE_LIST, LINUX_POLICY) if added else None
+    return bool(updated)
 
 
-def set_policy(system: str, add: bool) -> bool:
-    """Adds or removes the force-install entry. True when the policy changed."""
+def remove_old_policy(system: str) -> bool:
+    """Removes the force-install entry an older setup wrote to the device's Chrome policy. True when it changed.
+    Without that setup's marker the entry is the org's own (its MDM or Group Policy set it), so it stays."""
     marker = _merge_marker(system)
+    if not marker.exists():
+        return False
     if system == "linux":
         # On Linux the marker names the managed file the merge entry went into.
-        merge_file = (marker.read_text(encoding="utf-8").strip() or str(LINUX_POLICY)) if marker.exists() else None
-        changed, merge_path = _set_linux_policy(add, merge_file)
-        if merge_path:
-            _write_file(marker, str(merge_path).encode("utf-8"), 0o644)
-        return changed
+        return _remove_old_linux_policy(marker.read_text(encoding="utf-8").strip() or str(LINUX_POLICY))
     old = _read_windows_policy() if system == "windows" else _read_policy_file(MAC_POLICY, system)
-    new = apply_policy(old, add, marker.exists())
-    changed, added_merge = new != old, add and FORCELIST not in _as_list(old.get(MERGE_LIST))
-    if changed and system == "windows":
+    new = without_old_entry(old, drop_merge=True)
+    if new == old:
+        return False
+    if system == "windows":
         _write_windows_policy(old, new)
-    elif changed:
-        if new:
-            _write_file(MAC_POLICY, plistlib.dumps(new), 0o644)
-        else:
-            MAC_POLICY.unlink()
-        # cfprefsd caches managed preferences; restarting it makes the new file visible right away.
-        subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10)
-    if added_merge:
-        _write_file(marker, b"", 0o644)
-    return changed
+        return True
+    if new:
+        _write_file(MAC_POLICY, plistlib.dumps(new), 0o644)
+    else:
+        MAC_POLICY.unlink()
+    # cfprefsd caches managed preferences; restarting it makes the change visible right away.
+    subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10)
+    return True
 
 
 def _run_as_user(username, fn, *args):
@@ -639,64 +613,13 @@ def write_config_for_all_users(api_key: str, gateway_url: Optional[str]) -> Tupl
     return written, len(homes)
 
 
-def _console_user() -> Optional[str]:
-    try:
-        uid = os.stat("/dev/console").st_uid
-        return pwd.getpwuid(uid).pw_name if uid != 0 else None
-    except (OSError, KeyError):
-        return None
-
-
-def _chrome_running(user: Optional[str]) -> bool:
-    cmd = ["pgrep", "-x", CHROME_APP] + (["-u", user] if user else [])
-    return subprocess.run(cmd, capture_output=True, timeout=10).returncode == 0
-
-
-def restart_chrome() -> bool:
-    """Quits Chrome so it installs the extension on its next start; reopens it only for a non-root run. Never fails the setup."""
-    later = "Chrome installs the extension the next time it restarts."
-    if _system() != "darwin":
-        print(later)
-        return False
-    try:
-        prefix, user = [], None
-        if os.geteuid() == 0:
-            user = _console_user()
-            if not user:
-                print(later)
-                return False
-            prefix = ["launchctl", "asuser", str(pwd.getpwnam(user).pw_uid), "sudo", "-u", user]
-        if not _chrome_running(user):
-            return True
-        debug_print("Restarting Chrome")
-        subprocess.run(prefix + ["osascript", "-e", f'quit app "{CHROME_APP}"'], capture_output=True, timeout=30)
-        for _ in range(20):
-            if not _chrome_running(user):
-                break
-            time.sleep(0.5)
-        else:
-            print(later)
-            return False
-        if user:
-            # Chrome started from root cannot reach the user's keychain and loses its sign-ins, so the user reopens it.
-            print("Chrome was closed. Open it again to finish installing the Unbound extension.")
-            return True
-        subprocess.run(["open", "-a", CHROME_APP, "--args", "--restore-last-session"], capture_output=True, timeout=30)
-        debug_print("Chrome restarted")
-        return True
-    except Exception as e:
-        debug_print(f"Chrome restart failed: {e}")
-        print(later)
-        return False
-
-
 def clear_setup() -> bool:
     if not check_admin_privileges():
         print("❌ This script requires administrator/root privileges")
         return False
     system = _system()
     ok, removed = True, False
-    for label, step in (("Chrome policy", lambda: set_policy(system, False)),
+    for label, step in (("old Chrome policy entry", lambda: remove_old_policy(system)),
                         ("native host", lambda: remove_host(system))):
         try:
             done = step()
@@ -707,7 +630,7 @@ def clear_setup() -> bool:
             ok = False
     # Silent when nothing was installed, so a clear on a device without the extension prints nothing.
     if ok and removed:
-        print("✅ Unbound extension removed")
+        print("✅ Unbound extension host removed")
     return ok
 
 
@@ -754,16 +677,7 @@ def main():
         print(f"❌ Could not install the native host: {e}")
         return False
 
-    try:
-        changed = set_policy(system, True)
-        debug_print("Chrome policy set")
-    except Exception as e:
-        print(f"❌ Could not set the Chrome policy: {e}")
-        return False
-
-    print("✅ Unbound extension installed")
-    if changed:
-        restart_chrome()
+    print("✅ Unbound extension host installed")
     return True
 
 

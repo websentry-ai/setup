@@ -49,10 +49,12 @@ Claude Code only:
                             default onboarding turns it on in Claude
                             Desktop's managed config.
 
-Browser extension (off unless asked for):
-  --include-browser-extension   also force-install the Unbound extension in
-                                Chrome and its native host. Every --clear
-                                removes them, with or without the flag.
+Browser extension:
+  Every run installs the native host the Unbound Chrome extension reads the
+  device token through, and every --clear removes it. The extension itself is
+  installed from Google Admin or a Chrome policy in your MDM.
+  --include-browser-extension   deprecated and ignored; still accepted so
+                                existing MDM policies keep working.
 
 To clear MDM setup for the four tools (no discovery — it's a one-shot scan,
 nothing to clear; backfill is also skipped because there's nothing to seed):
@@ -137,7 +139,8 @@ TOOLS = [
 # pi is present, because pi/mdm/setup.py installs into every user home without
 # checking. Same tuple shape as a TOOLS row.
 PI_TOOL = ("Pi Coding Agent", f"{_RAW_SETUP}/pi/mdm/setup.py", False, False)
-# Not a row in TOOLS either: it installs only with the flag, and it takes no key.
+# Not a row in TOOLS either: it installs the extension's native host, and it takes no key.
+# The flag once turned the step on. It is ignored now, and accepted so existing MDM policies keep working.
 BROWSER_EXTENSION_FLAG = "--include-browser-extension"
 BROWSER_EXTENSION = ("Browser Extension", f"{_RAW_SETUP}/unbound-browser-extension/setup.py")
 PI_BIN_NAME = "pi"
@@ -236,7 +239,7 @@ USAGE = (
     "  sudo python3 -c \"$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)\" \\\n"
     "      --api-key YOUR_ADMIN_API_KEY \\\n"
     "      [--backend-url <url>] [--gateway-url <url>] [--skip-managed-settings]\n"
-    "      [--skip-cowork] [--include-browser-extension]\n"
+    "      [--skip-cowork]\n"
     "\n"
     "  sudo python3 -c \"$(curl -fsSL https://getunbound.ai/setup/mdm/onboard)\" --clear\n"
 )
@@ -915,7 +918,6 @@ def main() -> int:
         return 1
 
     # Taken out before parsing: no per-tool installer knows this flag.
-    include_browser_extension = BROWSER_EXTENSION_FLAG in args
     args = [arg for arg in args if arg != BROWSER_EXTENSION_FLAG]
 
     api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings = parse_args(args)
@@ -987,13 +989,11 @@ def main() -> int:
               "This is not a failure.")
 
     # After the tools, which write the device token the extension's host reads from config.json.
-    # A clear always removes it, flag or not, so no clear leaves a force-installed extension behind.
     ext_name, ext_url = BROWSER_EXTENSION
-    if include_browser_extension or is_clear:
-        # No key on argv or in env: the installer would write it as every user's device token.
-        ext_env = {k: v for k, v in os.environ.items() if k != "UNBOUND_API_KEY"}
-        if not run_tool(ext_name, ext_url, ["--clear"] if is_clear else [], env=ext_env):
-            failures.append(ext_name)
+    # No key on argv or in env: the installer would write it as every user's device token.
+    ext_env = {k: v for k, v in os.environ.items() if k != "UNBOUND_API_KEY"}
+    if not run_tool(ext_name, ext_url, ["--clear"] if is_clear else [], env=ext_env):
+        failures.append(ext_name)
 
     # WSL distros are per user and SYSTEM cannot reach them; a failure here leaves Windows set up.
     if platform.system().lower() == "windows":
@@ -1025,7 +1025,7 @@ def main() -> int:
         return 1
     steps = [name for name, *_ in TOOLS]
     steps.append(f"{pi_name} (skipped)" if pi_skipped else pi_name)
-    if include_browser_extension and not is_clear:
+    if not is_clear:
         steps.append(ext_name)
     if not is_clear:
         steps.append("Discovery (skipped)" if discovery_skipped else "Discovery")

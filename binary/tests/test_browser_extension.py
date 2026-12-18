@@ -51,22 +51,38 @@ def test_the_host_prints_nothing_when_chrome_closes_the_pipe(sandbox_home):
     assert (proc.returncode, proc.stdout) == (0, b"")
 
 
-def test_the_flag_is_off_unless_asked_for():
-    assert setup_cmd._parse_args(["--api-key", "k"])["include_browser_extension"] is False
-    assert setup_cmd._parse_args(["--api-key", "k", "--include-browser-extension"])["include_browser_extension"] is True
+def test_the_old_flag_is_still_accepted_and_changes_nothing():
+    plain = setup_cmd._parse_args(["--api-key", "k"])
+    assert setup_cmd._parse_args(["--api-key", "k", "--include-browser-extension"]) == plain
+    assert setup_cmd._parse_args(["--include-browser-extension", "--api-key", "k"]) == plain
 
 
-def test_setup_makes_the_binary_the_host_and_restarts_chrome_only_on_a_change(browser_extension, capsys):
+def test_setup_makes_the_binary_the_host_and_leaves_the_chrome_policy_alone(browser_extension, capsys):
     assert setup_cmd._setup_browser_extension() == ("configured", None)
     manifest = json.loads(browser_extension.manifest.read_text())
     assert manifest["path"] == str(HOOK_BINARY)
     assert manifest["allowed_origins"] == [ORIGIN]
     assert not (browser_extension.root / "host" / "unbound_host.py").exists()
-    policy = plistlib.loads(browser_extension.module.MAC_POLICY.read_bytes())
-    assert policy["ExtensionInstallForcelist"] == [browser_extension.module.FORCELIST_ENTRY]
-    assert capsys.readouterr().out == "\u2705 Unbound extension installed\n"
-    assert setup_cmd._setup_browser_extension() == ("configured", None)
-    assert browser_extension.restarts == [1]
+    assert not browser_extension.module.MAC_POLICY.exists()
+    assert capsys.readouterr().out == "\u2705 Unbound extension host installed\n"
+
+
+def _old_policy(browser_extension, marker=True):
+    """What a setup from before this change left: its force-install entry, and a marker beside the host."""
+    m = browser_extension.module
+    policy = {"ExtensionInstallForcelist": [f"{m.EXTENSION_ID};https://clients2.google.com/service/update2/crx"],
+              "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
+    m.MAC_POLICY.write_bytes(plistlib.dumps(policy))
+    if marker:
+        (browser_extension.root / "host").mkdir(exist_ok=True)
+        (browser_extension.root / "host" / "merge-list-added").write_text("")
+    return policy
+
+
+def test_setup_keeps_a_policy_entry_that_is_already_there(browser_extension):
+    policy = _old_policy(browser_extension)
+    setup_cmd._setup_browser_extension()
+    assert plistlib.loads(browser_extension.module.MAC_POLICY.read_bytes()) == policy
 
 
 def test_setup_refuses_a_binary_users_can_write(browser_extension, monkeypatch):
@@ -86,11 +102,20 @@ def _clear(monkeypatch):
     return clear_cmd.run([])
 
 
-def test_clear_removes_the_extension_and_its_host(browser_extension, monkeypatch):
+def test_clear_removes_the_host_and_the_policy_an_older_setup_wrote(browser_extension, monkeypatch):
     setup_cmd._setup_browser_extension()
+    _old_policy(browser_extension)
     assert _clear(monkeypatch) == 0
     assert not browser_extension.manifest.exists()
     assert not browser_extension.module.MAC_POLICY.exists()
+
+
+def test_clear_keeps_a_policy_the_org_set_itself(browser_extension, monkeypatch):
+    setup_cmd._setup_browser_extension()
+    policy = _old_policy(browser_extension, marker=False)
+    assert _clear(monkeypatch) == 0
+    assert not browser_extension.manifest.exists()
+    assert plistlib.loads(browser_extension.module.MAC_POLICY.read_bytes()) == policy
 
 
 def test_clear_on_a_device_without_the_extension_still_succeeds(browser_extension, monkeypatch, capsys):

@@ -108,9 +108,8 @@ def test_api_key_alone_is_the_baseline(sandbox, params):
     assert _setup_argv(sandbox, *jamf(*params)) == BASELINE_ARGV
 
 
-def test_parameter_5_turns_the_browser_extension_on(sandbox):
-    assert _setup_argv(sandbox, *jamf("K", "include-browser-extension")) == BASELINE_ARGV + [
-        "--include-browser-extension"]
+def test_the_old_parameter_5_token_is_ignored(sandbox):
+    assert _setup_argv(sandbox, *jamf("K", "include-browser-extension")) == BASELINE_ARGV
 
 
 @pytest.mark.parametrize("old_value", ["STALE-DISCOVERY-KEY", "true", "1"])
