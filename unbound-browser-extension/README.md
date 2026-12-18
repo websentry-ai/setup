@@ -81,7 +81,7 @@ This removes the native host. `~/.unbound/config.json` stays, because other Unbo
 
 To remove the extension, remove it from Google Admin or remove the Chrome policy in your MDM.
 
-An earlier version of setup wrote the Chrome policy itself. On Linux, clear removes the file it created, `/etc/opt/chrome/policies/managed/unbound-browser-extension.json`. On macOS and Windows that entry sits beside your own Chrome policy, so clear leaves it:
+An earlier version of setup wrote the Chrome policy itself. On Linux, clear removes the file it created, `/etc/opt/chrome/policies/managed/unbound-browser-extension.json`, on a device where that setup ran. On macOS and Windows that entry sits beside your own Chrome policy, so clear leaves it, and prints a warning that names where Chrome still finds it:
 
 - **macOS:** the next MDM profile push rebuilds `/Library/Managed Preferences`, which removes it.
 - **Windows:** if you stop using the extension, delete the `dhmncefokekbnfblnlcdappkednipdlc` value under `HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist`.
