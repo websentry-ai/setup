@@ -7,6 +7,7 @@ import json
 import ntpath
 import os
 import platform
+import plistlib
 import stat
 import subprocess
 import sys
@@ -24,7 +25,9 @@ MERGE_LIST = "PolicyListMultipleSourceMergeList"
 HOST_NAME = "com.unbound.host"
 DEFAULT_GATEWAY_URL = "https://api.getunbound.ai"
 
+MAC_POLICY = Path("/Library/Managed Preferences/com.google.Chrome.plist")
 LINUX_POLICY = Path("/etc/opt/chrome/policies/managed/unbound-browser-extension.json")
+WINDOWS_FORCELIST_KEY = r"SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist"
 WINDOWS_HOST_KEY = r"SOFTWARE\Google\Chrome\NativeMessagingHosts" + "\\" + HOST_NAME
 
 DEBUG = False
@@ -322,10 +325,11 @@ def remove_host(system: str) -> bool:
 def remove_old_policy(system: str) -> bool:
     """Removes the Linux policy file an older setup created for itself. True when it changed.
 
-    Only that file is provably setup's: its name is ours. Everywhere else, an old entry sits beside the org's own
-    policy (the managed plist on macOS, the HKLM policy key on Windows, the org's files on Linux) and is the same
-    string the org would set, so it stays. macOS rebuilds its plist from MDM profiles; an admin removes the rest."""
-    if system != "linux":
+    It takes both the file at setup's own name and the marker that older setup left beside the host, so a file an
+    org later put at the same path on a device that never ran it stays. Everywhere else an old entry sits beside the
+    org's own policy (the managed plist on macOS, the HKLM policy key on Windows, the org's files on Linux) and is
+    the same string the org would set, so it stays. clear_setup warns when one is left."""
+    if system != "linux" or not _merge_marker(system).exists():
         return False
     try:
         policies = json.loads(LINUX_POLICY.read_bytes().decode("utf-8"))
@@ -525,6 +529,33 @@ def write_config_for_all_users(api_key: str, gateway_url: Optional[str]) -> Tupl
     return written, len(homes)
 
 
+def _forced_elsewhere(system: str) -> Optional[str]:
+    """Where Chrome on macOS or Windows still force-installs the extension, if it does. Only reads."""
+    if system == "darwin":
+        try:
+            policies = plistlib.loads(MAC_POLICY.read_bytes())
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            return None
+        forced = policies.get(FORCELIST) if isinstance(policies, dict) else None
+        return str(MAC_POLICY) if any(_is_ours(v) for v in _as_list(forced)) else None
+    if system == "windows":
+        winreg, view = _windows_registry()
+        try:
+            with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, WINDOWS_FORCELIST_KEY, 0, winreg.KEY_READ | view) as key:
+                i = 0
+                while True:
+                    try:
+                        _, data, _ = winreg.EnumValue(key, i)
+                    except OSError:
+                        return None
+                    if _is_ours(data):
+                        return "HKLM\\" + WINDOWS_FORCELIST_KEY
+                    i += 1
+        except OSError:
+            return None
+    return None
+
+
 def clear_setup() -> bool:
     if not check_admin_privileges():
         print("❌ This script requires administrator/root privileges")
@@ -543,6 +574,14 @@ def clear_setup() -> bool:
     # Silent when nothing was installed, so a clear on a device without the extension prints nothing.
     if ok and removed:
         print("✅ Unbound extension host removed")
+    # Clear never edits this policy: it may be the org's own. Say so, so offboarding does not leave it unnoticed.
+    try:
+        where = _forced_elsewhere(system)
+    except Exception:
+        where = None
+    if where:
+        print(f"⚠️  Chrome still force-installs the Unbound extension from {where}. "
+              "Remove it from your MDM or Group Policy, or delete the entry there.")
     return ok
 
 

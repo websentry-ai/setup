@@ -94,7 +94,7 @@ def browser_extension(tmp_path_factory, monkeypatch):
     m = load_browser_extension_module()
     root = tmp_path_factory.mktemp("chrome")
     monkeypatch.setattr(m, "_system", lambda: "darwin")
-    m.MAC_POLICY = root / "com.google.Chrome.plist"  # only tests use it: setup no longer writes the policy
+    monkeypatch.setattr(m, "MAC_POLICY", root / "com.google.Chrome.plist")
     monkeypatch.setattr(m, "host_dir", lambda system: root / "host")
     monkeypatch.setattr(m, "manifest_path", lambda system: root / "nmh" / "com.unbound.host.json")
     monkeypatch.setattr(m, "check_admin_privileges", lambda: True)
