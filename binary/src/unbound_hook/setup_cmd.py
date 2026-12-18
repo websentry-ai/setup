@@ -18,6 +18,7 @@ Fail-open: a component failure is reported in the summary and the exit code,
 but never aborts the remaining components.
 """
 
+import errno
 import functools
 import hashlib
 import json
@@ -1394,12 +1395,81 @@ def _write_cursor_enterprise_hooks(m) -> tuple:
         return False, False
 
 
-def _install_copilot_hooks_for_user(m, username, home_dir) -> bool:
+# Why a user's hook install failed, sent after the deferred reason. Fixed words only: never a path, a user name
+# or an error's text, which would carry the home folder.
+_INSTALL_FAILURES = frozenset({"permission_denied", "read_only_folder", "not_a_folder", "owner_mismatch",
+                               "immutable_flag", "timeout", "other"})
+# macOS chflags uchg (the user's) and schg (root's): not even the owner can change the file or folder.
+_IMMUTABLE_FLAGS = getattr(stat, "UF_IMMUTABLE", 0) | getattr(stat, "SF_IMMUTABLE", 0)
+
+
+def _immutable(st) -> bool:
+    return bool(getattr(st, "st_flags", 0) & _IMMUTABLE_FLAGS)
+
+
+def _install_failure(error, target: Path, home_dir: Path) -> str:
+    """Runs as the profile's user, once writing target raised error: why, from its errno and a stat of the
+    nearest folder on the way to target that exists, the one the write went into."""
+    if not isinstance(error, OSError):
+        return "other"
+    denied = error.errno in (errno.EACCES, errno.EPERM)
+    try:
+        if denied and _immutable(os.lstat(target)):
+            return "immutable_flag"  # the rename can't replace it
+    except OSError:
+        pass
+    for folder in (p for p in (target.parent, *target.parent.parents) if p == home_dir or home_dir in p.parents):
+        try:
+            st = os.stat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            if os.path.lexists(folder):
+                return "not_a_folder"  # a link to nothing
+            continue
+        except OSError:
+            break  # a folder above it can't be searched: the errno decides
+        if not stat.S_ISDIR(st.st_mode):
+            return "not_a_folder"
+        if denied:
+            if _immutable(st):
+                return "immutable_flag"
+            if not os.access(folder, os.W_OK | os.X_OK):
+                return "owner_mismatch" if st.st_uid != os.geteuid() else "read_only_folder"
+        break
+    if error.errno == errno.EROFS:
+        return "read_only_folder"
+    return "permission_denied" if denied else "other"
+
+
+def _install_as_user(m, username, install, target: Path, home_dir: Path):
+    """install() run as the user: True once it has written, else why it failed, one of _INSTALL_FAILURES."""
+    def _run():
+        try:
+            return install()
+        except Exception as e:
+            return _install_failure(e, target, home_dir)
+
+    started = time.monotonic()
+    result = _as_user(m, username, _run)
+    if result is True or (isinstance(result, str) and result in _INSTALL_FAILURES):
+        return result
+    # None: the call never answered. Only one cut off at the bound waited all of it.
+    return "timeout" if time.monotonic() - started >= _USER_CHECK_TIMEOUT else "other"
+
+
+def _with_failures(reason: str, failures) -> str:
+    """The reason the backend already stores, then why the installs failed: 'hook install failed for all users
+    (not_a_folder)'."""
+    words = sorted({f if f in _INSTALL_FAILURES else "other" for f in failures})
+    return f"{reason} ({', '.join(words)})" if words else reason
+
+
+def _install_copilot_hooks_for_user(m, username, home_dir):
     """Binary variant of copilot install_hooks_for_user(): writes only
     unbound.json (no unbound.py copy), privilege-dropped like the original.
     The python-era unbound.py is removed AFTER the new registration is
     written — a failed install leaves python-era coverage fully intact
-    (same delete-after-replace rule as the managed-settings tools)."""
+    (same delete-after-replace rule as the managed-settings tools).
+    True once written, else why it failed (_install_as_user)."""
     hooks_dir = home_dir / ".copilot" / "hooks"
     hooks_json = hooks_dir / "unbound.json"
     stale_script = hooks_dir / "unbound.py"
@@ -1415,12 +1485,13 @@ def _install_copilot_hooks_for_user(m, username, home_dir) -> bool:
             pass  # stale script is inert once unbound.json points at the binary
         return True
 
-    return bool(_as_user(m, username, _install))
+    return _install_as_user(m, username, _install, hooks_json, home_dir)
 
 
-def _install_antigravity_hooks_for_user(m, username, home_dir) -> bool:
+def _install_antigravity_hooks_for_user(m, username, home_dir):
     """Binary variant of antigravity install_hooks_for_user(): our hooks.json entry runs the binary, and the
-    python-era unbound.py is removed only after that entry is written. Every event shares one command."""
+    python-era unbound.py is removed only after that entry is written. Every event shares one command.
+    True once written, else why it failed (_install_as_user)."""
     config_path = m.hooks_json_path(home_dir)
     stale_script = m.hook_script_path(home_dir)
     entry = m.build_hook_entry(f'"{HOOK_BINARY}" hook antigravity')
@@ -1439,7 +1510,7 @@ def _install_antigravity_hooks_for_user(m, username, home_dir) -> bool:
             pass  # stale script is inert once hooks.json points at the binary
         return True
 
-    return bool(_as_user(m, username, _install))
+    return _install_as_user(m, username, _install, config_path, home_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1867,6 +1938,7 @@ def _setup_copilot(opts):
     user_homes = m.get_all_user_homes()
     state = _copilot_detect_state(m, user_homes)
     installed = 0
+    failures = []
     config_ok = True
     for username, home_dir in user_homes:
         if home_dir is None:
@@ -1878,9 +1950,12 @@ def _setup_copilot(opts):
         m.clear_otel_export_for_user(username, home_dir)
         registration = home_dir / ".copilot" / "hooks" / "unbound.json"
         had_registration = os.path.lexists(registration)  # a profile setup never reached isn't tampered
-        if _install_copilot_hooks_for_user(m, username, home_dir):
+        outcome = _install_copilot_hooks_for_user(m, username, home_dir)
+        if outcome is True:
             installed += 1
-        elif state == "persisted" and had_registration and (
+            continue
+        failures.append(outcome)
+        if state == "persisted" and had_registration and (
                 _as_user(m, username, _copilot_registered, registration) is False
                 # A folder locked against setup keeps whatever's there, which only
                 # today's registration vouches for (a python-era script isn't checked).
@@ -1897,13 +1972,14 @@ def _setup_copilot(opts):
     if user_homes and installed == 0:
         # A user can make every install fail, so the report carries the state found: the backend counts a
         # tamper on a deferred report without marking the tool connected or deployed.
-        return report("deferred", "hook install failed for all users", install_state=state)
+        # The text before the bracket is what the backend has always stored; the bracket says why.
+        return report("deferred", _with_failures("hook install failed for all users", failures), install_state=state)
 
     # A user whose install failed has no hook, so the tool isn't configured here; the MDM script reports the same.
     eligible = sum(1 for _username, home_dir in user_homes if home_dir is not None)
     if installed < eligible:
-        return report("deferred", f"Installed Copilot hooks for {installed} of {eligible} user(s)"
-                                  f" — {eligible - installed} failed")
+        return report("deferred", _with_failures(f"Installed Copilot hooks for {installed} of {eligible} user(s)"
+                                                 f" — {eligible - installed} failed", failures))
 
     if not config_ok:
         return report("deferred", "config.json write failed for some users")
@@ -1940,21 +2016,25 @@ def _setup_antigravity(opts):
     state = m.detect_install_state()
     installed = 0
     eligible = 0
+    failures = []
     config_ok = True
     for username, home_dir in user_homes:
         if home_dir is None:
             continue
         eligible += 1
         config_ok = _write_user_config(m, opts, username, home_dir, api_key) and config_ok
-        if _install_antigravity_hooks_for_user(m, username, home_dir):
+        outcome = _install_antigravity_hooks_for_user(m, username, home_dir)
+        if outcome is True:
             installed += 1
+        else:
+            failures.append(outcome)
 
     if user_homes and installed == 0:
         # A user can make every install fail, so the report carries the state found, as Copilot's does.
-        return report("deferred", "hook install failed for all users", install_state=state)
+        return report("deferred", _with_failures("hook install failed for all users", failures), install_state=state)
     if installed < eligible:
-        return report("deferred", f"Installed Antigravity hooks for {installed} of {eligible} user(s);"
-                                  f" {eligible - installed} failed")
+        return report("deferred", _with_failures(f"Installed Antigravity hooks for {installed} of {eligible} user(s);"
+                                                 f" {eligible - installed} failed", failures))
     if not config_ok:
         return report("deferred", "config.json write failed for some users")
 
