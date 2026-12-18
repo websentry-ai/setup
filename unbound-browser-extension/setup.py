@@ -307,7 +307,8 @@ def _merge_marker(system: str) -> Path:
 
 def remove_host(system: str) -> bool:
     changed = False
-    for path in [p for p, _, _ in host_files(system, host_python(system))] + [_merge_marker(system)]:
+    # The marker stays: clear removes it only after the old policy entry is gone, so a failed clear can be retried.
+    for path in [p for p, _, _ in host_files(system, host_python(system))]:
         try:
             path.unlink()
             changed = True
@@ -392,9 +393,12 @@ def _linux_policy_files() -> dict:
 
 
 def _remove_old_linux_policy(merge_file: str) -> bool:
+    """Edits only the files the older setup wrote: its own file, and the one its marker names. Any other file in the
+    managed folder belongs to the org, which may now set the same entry there itself."""
     updated = {}
     for path, policies in _linux_policy_files().items():
-        # The merge entry leaves only the one file the older setup put it in; an admin's copy elsewhere stays.
+        if path != LINUX_POLICY and str(path) != merge_file:
+            continue
         new = without_old_entry(policies, drop_merge=str(path) == merge_file)
         if new != policies:
             updated[path] = new
@@ -628,6 +632,15 @@ def clear_setup() -> bool:
         except Exception as e:
             print(f"❌ Could not remove {label}: {e}")
             ok = False
+    if ok:
+        try:
+            _merge_marker(system).unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            host_dir(system).rmdir()
+        except OSError:
+            pass
     # Silent when nothing was installed, so a clear on a device without the extension prints nothing.
     if ok and removed:
         print("✅ Unbound extension host removed")

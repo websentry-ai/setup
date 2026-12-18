@@ -216,6 +216,20 @@ class TestRemoveOldPolicy:
         assert json.loads((managed / "a.json").read_text()) == MERGE
         assert (managed / "broken.json").read_text() == "not json"
 
+    def test_linux_never_edits_a_file_the_older_setup_did_not_write(self, tmp_path, monkeypatch, marker):
+        """The org may now force the same extension from its own policy file. A clear must leave that file alone."""
+        managed = tmp_path / "managed"
+        managed.mkdir()
+        ours = managed / "unbound-browser-extension.json"
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", ours)
+        ours.write_text(json.dumps({"ExtensionInstallForcelist": [OURS], **MERGE}))
+        orgs = {"ExtensionInstallForcelist": [OTHER, OURS]}
+        (managed / "org.json").write_text(json.dumps(orgs))
+        marker.write_text(str(ours))
+        assert SETUP.remove_old_policy("linux") is True
+        assert not ours.exists()
+        assert json.loads((managed / "org.json").read_text()) == orgs
+
     def test_an_unreadable_policy_file_is_left_alone(self, tmp_path, monkeypatch, marker):
         path = tmp_path / "com.google.Chrome.plist"
         path.write_bytes(b"not a plist")
@@ -387,6 +401,36 @@ class TestWriteConfig:
         os.link(protected, tmp_path / ".unbound" / "config.json")
         assert SETUP._write_config(tmp_path, "tok", None) is False
         assert protected.read_text() == "keep"
+
+
+class TestClearKeepsTheMarkerOnFailure:
+    def _clear(self, tmp_path, monkeypatch, policy_ok):
+        marker = tmp_path / "host" / "merge-list-added"
+        marker.parent.mkdir()
+        marker.write_text("")
+        monkeypatch.setattr(SETUP, "check_admin_privileges", lambda: True)
+        monkeypatch.setattr(SETUP, "_system", lambda: "linux")
+        monkeypatch.setattr(SETUP, "host_dir", lambda system: tmp_path / "host")
+        monkeypatch.setattr(SETUP, "_merge_marker", lambda system: marker)
+        monkeypatch.setattr(SETUP, "remove_host", lambda system: True)
+
+        def remove_old_policy(system):
+            if not policy_ok:
+                raise OSError("read-only")
+            return True
+
+        monkeypatch.setattr(SETUP, "remove_old_policy", remove_old_policy)
+        return SETUP.clear_setup(), marker
+
+    def test_a_failed_policy_cleanup_keeps_the_marker_for_a_retry(self, tmp_path, monkeypatch):
+        ok, marker = self._clear(tmp_path, monkeypatch, policy_ok=False)
+        assert ok is False
+        assert marker.exists(), "without the marker a retry would take the old entry for the org's own"
+
+    def test_a_clean_clear_removes_the_marker_and_the_host_folder(self, tmp_path, monkeypatch):
+        ok, marker = self._clear(tmp_path, monkeypatch, policy_ok=True)
+        assert ok is True
+        assert not marker.exists() and not marker.parent.exists()
 
 
 class TestOutput:
