@@ -1,4 +1,4 @@
-"""The browser extension installer: Chrome policy edits, host files, and the host itself."""
+"""The browser extension installer: host files, the host itself, and removal of the old Chrome policy entry."""
 
 import json
 import os
@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import types
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -14,45 +15,9 @@ import pytest
 from tests.conftest import load_module
 
 SETUP = load_module("unbound-browser-extension/setup.py")
-OURS = SETUP.FORCELIST_ENTRY
+OURS = f"{SETUP.EXTENSION_ID};https://clients2.google.com/service/update2/crx"
+MERGE = {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
 OTHER = "aeblfdkhhhdcdjpifhhbdiojplfjncoa;https://clients2.google.com/service/update2/crx"
-
-
-class TestApplyPolicy:
-    def test_adds_the_entry_and_merges_with_cloud_policy(self):
-        assert SETUP.apply_policy({}, True) == {
-            "ExtensionInstallForcelist": [OURS],
-            "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"],
-        }
-
-    def test_keeps_the_admins_entries_and_other_policies(self):
-        before = {"ExtensionInstallForcelist": [OTHER], "PolicyListMultipleSourceMergeList": ["URLBlocklist"],
-                  "HomepageLocation": "https://intranet"}
-        after = SETUP.apply_policy(before, True)
-        assert after["ExtensionInstallForcelist"] == [OTHER, OURS]
-        assert after["PolicyListMultipleSourceMergeList"] == ["URLBlocklist", "ExtensionInstallForcelist"]
-        assert after["HomepageLocation"] == "https://intranet"
-        assert before["ExtensionInstallForcelist"] == [OTHER], "the input must not be changed"
-
-    def test_adding_twice_changes_nothing(self):
-        once = SETUP.apply_policy({}, True)
-        assert SETUP.apply_policy(once, True) == once
-        # An entry written without the update URL is still ours.
-        bare = {"ExtensionInstallForcelist": [SETUP.EXTENSION_ID],
-                "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
-        assert SETUP.apply_policy(bare, True) == bare
-
-    def test_removing_leaves_only_what_was_there_before(self):
-        before = {"ExtensionInstallForcelist": [OTHER], "HomepageLocation": "https://intranet"}
-        assert SETUP.apply_policy(SETUP.apply_policy(before, True), False, drop_merge=True) == before
-        assert SETUP.apply_policy(SETUP.apply_policy({}, True), False, drop_merge=True) == {}
-
-    def test_removing_keeps_a_merge_entry_this_setup_did_not_add(self):
-        admins = {"ExtensionInstallForcelist": [OURS], "PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
-        assert SETUP.apply_policy(admins, False) == {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
-
-    def test_a_value_of_the_wrong_type_is_replaced_not_crashed_on(self):
-        assert SETUP.apply_policy({"ExtensionInstallForcelist": "junk"}, True)["ExtensionInstallForcelist"] == [OURS]
 
 
 class TestHostFiles:
@@ -161,85 +126,47 @@ class TestHost:
         assert _ask_host(tmp_path, config) == {"ok": False, "error": error}
 
 
-class TestPolicyFiles:
-    @pytest.fixture(autouse=True)
-    def _marker(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(SETUP, "_merge_marker", lambda system: tmp_path / "merge-list-added")
+class TestClearNeverEditsChromePolicy:
+    """A force-install entry may be the org's own, even one an older setup first wrote, so clear only reads it and
+    says where Chrome still finds it."""
 
-    def test_mac_keeps_the_rest_of_an_existing_plist(self, tmp_path, monkeypatch):
-        path = tmp_path / "com.google.Chrome.plist"
-        path.write_bytes(plistlib.dumps({"ExtensionInstallForcelist": [OTHER], "BookmarkBarEnabled": True}))
-        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
-        with patch.object(SETUP.subprocess, "run") as run:
-            assert SETUP.set_policy("darwin", True) is True
-            assert SETUP.set_policy("darwin", True) is False
-        assert run.call_args[0][0] == ["killall", "cfprefsd"]
-        written = plistlib.loads(path.read_bytes())
-        assert written["ExtensionInstallForcelist"] == [OTHER, OURS] and written["BookmarkBarEnabled"] is True
-        with patch.object(SETUP.subprocess, "run"):
-            assert SETUP.set_policy("darwin", False) is True
-        assert plistlib.loads(path.read_bytes())["ExtensionInstallForcelist"] == [OTHER]
+    def _clear(self, monkeypatch, capsys, system):
+        monkeypatch.setattr(SETUP, "check_admin_privileges", lambda: True)
+        monkeypatch.setattr(SETUP, "_system", lambda: system)
+        monkeypatch.setattr(SETUP, "remove_host", lambda system: True)
+        assert SETUP.clear_setup() is True
+        return capsys.readouterr().out
 
-    def test_linux_file_is_ours_and_goes_away_on_clear(self, tmp_path, monkeypatch):
-        path = tmp_path / "managed" / "unbound-browser-extension.json"
-        monkeypatch.setattr(SETUP, "LINUX_POLICY", path)
-        assert SETUP.set_policy("linux", True) is True
-        assert json.loads(path.read_text())["ExtensionInstallForcelist"] == [OURS]
-        assert SETUP.set_policy("linux", False) is True
-        assert not path.exists()
-        assert SETUP.set_policy("linux", False) is False
+    def test_mac_says_where_chrome_still_forces_it_and_leaves_the_plist(self, tmp_path, monkeypatch, capsys):
+        plist = tmp_path / "com.google.Chrome.plist"
+        policy = {"ExtensionInstallForcelist": [OTHER, OURS], **MERGE}
+        plist.write_bytes(plistlib.dumps(policy))
+        monkeypatch.setattr(SETUP, "MAC_POLICY", plist)
+        out = self._clear(monkeypatch, capsys, "darwin")
+        assert f"still force-installs the Unbound extension from {plist}" in out
+        assert plistlib.loads(plist.read_bytes()) == policy
 
-    def test_clear_keeps_a_merge_entry_the_admin_set(self, tmp_path, monkeypatch):
-        path = tmp_path / "com.google.Chrome.plist"
-        path.write_bytes(plistlib.dumps({"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}))
-        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
-        with patch.object(SETUP.subprocess, "run"):
-            SETUP.set_policy("darwin", True)
-            assert not (tmp_path / "merge-list-added").exists()
-            SETUP.set_policy("darwin", False)
-        assert plistlib.loads(path.read_bytes()) == {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
-
-    def test_linux_adds_to_the_file_chrome_reads_the_list_from(self, tmp_path, monkeypatch):
+    def test_linux_names_the_file_and_leaves_every_file(self, tmp_path, monkeypatch, capsys):
         managed = tmp_path / "managed"
         managed.mkdir()
         ours = managed / "unbound-browser-extension.json"
         monkeypatch.setattr(SETUP, "LINUX_POLICY", ours)
-        (managed / "a.json").write_text(json.dumps({"ExtensionInstallForcelist": ["aaaa"]}))
-        (managed / "z.json").write_text(json.dumps({"ExtensionInstallForcelist": [OTHER], "HomepageLocation": "x"}))
+        ours.write_text(json.dumps({"ExtensionInstallForcelist": [OURS], **MERGE}))
         (managed / "broken.json").write_text("not json")
-        assert SETUP.set_policy("linux", True) is True
-        assert json.loads((managed / "z.json").read_text()) == {"ExtensionInstallForcelist": [OTHER, OURS],
-                                                                "HomepageLocation": "x"}
-        assert json.loads((managed / "a.json").read_text()) == {"ExtensionInstallForcelist": ["aaaa"]}
-        assert json.loads(ours.read_text()) == {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
-        assert SETUP.set_policy("linux", True) is False
-        assert SETUP.set_policy("linux", False) is True
-        assert json.loads((managed / "z.json").read_text()) == {"ExtensionInstallForcelist": [OTHER],
-                                                                "HomepageLocation": "x"}
-        assert not ours.exists() and (managed / "broken.json").read_text() == "not json"
+        before = {p.name: p.read_text() for p in managed.iterdir()}
+        out = self._clear(monkeypatch, capsys, "linux")
+        assert f"still force-installs the Unbound extension from {ours}" in out
+        assert {p.name: p.read_text() for p in managed.iterdir()} == before
 
-    def test_linux_clear_drops_the_merge_entry_only_from_the_file_setup_put_it_in(self, tmp_path, monkeypatch):
-        managed = tmp_path / "managed"
-        managed.mkdir()
-        monkeypatch.setattr(SETUP, "LINUX_POLICY", managed / "unbound-browser-extension.json")
-        admins = {"PolicyListMultipleSourceMergeList": ["ExtensionInstallForcelist"]}
-        (managed / "a.json").write_text(json.dumps(admins))
-        (managed / "b.json").write_text(json.dumps({"PolicyListMultipleSourceMergeList": ["URLBlocklist"],
-                                                    "ExtensionInstallForcelist": [OTHER]}))
-        assert SETUP.set_policy("linux", True) is True
-        assert (tmp_path / "merge-list-added").read_text() == str(managed / "b.json")
-        assert SETUP.set_policy("linux", False) is True
-        assert json.loads((managed / "b.json").read_text()) == {"PolicyListMultipleSourceMergeList": ["URLBlocklist"],
-                                                                "ExtensionInstallForcelist": [OTHER]}
-        assert json.loads((managed / "a.json").read_text()) == admins
-
-    def test_an_unreadable_policy_file_is_left_alone(self, tmp_path, monkeypatch):
-        path = tmp_path / "com.google.Chrome.plist"
-        path.write_bytes(b"not a plist")
-        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
-        with pytest.raises(Exception):
-            SETUP.set_policy("darwin", True)
-        assert path.read_bytes() == b"not a plist"
+    @pytest.mark.parametrize("content", [None, b"not a plist", plistlib.dumps({"ExtensionInstallForcelist": [OTHER]})])
+    def test_quiet_when_nothing_forces_it(self, tmp_path, monkeypatch, capsys, content):
+        plist = tmp_path / "com.google.Chrome.plist"
+        if content is not None:
+            plist.write_bytes(content)
+        monkeypatch.setattr(SETUP, "MAC_POLICY", plist)
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", tmp_path / "none" / "unbound-browser-extension.json")
+        for system in ("darwin", "linux"):
+            assert "force-installs" not in self._clear(monkeypatch, capsys, system)
 
 
 class TestBinaryHost:
@@ -405,82 +332,31 @@ class TestWriteConfig:
         assert protected.read_text() == "keep"
 
 
-class TestRestartChrome:
-    def _restart(self, monkeypatch, running, quit_works=True, euid=501):
-        calls = []
-        state = {"running": running}
-
-        def run(cmd, **kwargs):
-            calls.append(cmd)
-            if cmd[0] == "pgrep":
-                return subprocess.CompletedProcess(cmd, 0 if state["running"] else 1)
-            if "osascript" in cmd and quit_works:
-                state["running"] = False
-            return subprocess.CompletedProcess(cmd, 0)
-
-        monkeypatch.setattr(SETUP, "_system", lambda: "darwin")
-        monkeypatch.setattr(SETUP.os, "geteuid", lambda: euid)
-        monkeypatch.setattr(SETUP, "_console_user", lambda: "alice")
-        monkeypatch.setattr(SETUP.pwd, "getpwnam", lambda u: types.SimpleNamespace(pw_uid=501))
-        monkeypatch.setattr(SETUP.time, "sleep", lambda s: None)
-        monkeypatch.setattr(SETUP.subprocess, "run", run)
-        return SETUP.restart_chrome(), calls
-
-    def test_quits_and_reopens_with_the_users_tabs(self, monkeypatch):
-        ok, calls = self._restart(monkeypatch, running=True)
-        assert ok
-        assert ["osascript", "-e", 'quit app "Google Chrome"'] in calls
-        assert calls[-1] == ["open", "-a", "Google Chrome", "--args", "--restore-last-session"]
-
-    def test_root_quits_chrome_as_the_user_and_never_reopens_it(self, monkeypatch, capsys):
-        ok, calls = self._restart(monkeypatch, running=True, euid=0)
-        assert ok
-        assert ["launchctl", "asuser", "501", "sudo", "-u", "alice", "osascript", "-e", 'quit app "Google Chrome"'] in calls
-        assert not any("open" in part for c in calls for part in c if part != "osascript")
-        assert "Open it again" in capsys.readouterr().out
-
-    def test_chrome_not_running_is_left_closed(self, monkeypatch):
-        ok, calls = self._restart(monkeypatch, running=False)
-        assert ok and all(c[0] == "pgrep" for c in calls)
-
-    def test_a_chrome_that_will_not_quit_is_never_reopened_or_killed(self, monkeypatch, capsys):
-        ok, calls = self._restart(monkeypatch, running=True, quit_works=False)
-        assert not ok
-        assert not any(c[0] in ("open", "killall", "pkill") for c in calls)
-        assert "next time it restarts" in capsys.readouterr().out
-
-    def test_other_systems_just_say_so(self, monkeypatch, capsys):
-        monkeypatch.setattr(SETUP, "_system", lambda: "windows")
-        with patch.object(SETUP.subprocess, "run") as run:
-            assert SETUP.restart_chrome() is False
-        run.assert_not_called()
-        assert "next time it restarts" in capsys.readouterr().out
-
-
 class TestOutput:
-    def _quiet(self, monkeypatch, argv, changed, restarts=None):
+    def _quiet(self, monkeypatch, argv, changed):
         monkeypatch.setattr(SETUP, "check_admin_privileges", lambda: True)
         monkeypatch.setattr(SETUP, "_system", lambda: "linux")
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", Path("/nonexistent/managed/unbound-browser-extension.json"))
         monkeypatch.setattr(SETUP, "install_host", lambda system: changed)
         monkeypatch.setattr(SETUP, "remove_host", lambda system: changed)
-        monkeypatch.setattr(SETUP, "set_policy", lambda system, add: changed)
-        monkeypatch.setattr(SETUP, "restart_chrome", lambda: (restarts if restarts is not None else []).append(changed))
         monkeypatch.setattr(SETUP, "DEBUG", False)
         monkeypatch.setattr(SETUP.sys, "argv", ["setup.py"] + argv)
         return SETUP.main()
 
     def test_an_install_prints_one_line(self, monkeypatch, capsys):
         assert self._quiet(monkeypatch, [], changed=True) is True
-        assert capsys.readouterr().out == "✅ Unbound extension installed\n"
+        assert capsys.readouterr().out == "✅ Unbound extension host installed\n"
 
-    def test_chrome_is_quit_only_when_the_policy_changed(self, monkeypatch):
-        restarts = []
-        self._quiet(monkeypatch, [], changed=True, restarts=restarts)
-        self._quiet(monkeypatch, [], changed=False, restarts=restarts)
-        assert restarts == [True], "a run that finds the extension already set up must leave Chrome open"
+    def test_an_install_never_touches_chrome_or_its_policy(self, monkeypatch):
+        """The org's MDM or Google Admin owns the policy now, and no run may close the user's browser."""
+        touched = []
+        monkeypatch.setattr(SETUP.subprocess, "run", lambda cmd, **kw: touched.append(cmd))
+        self._quiet(monkeypatch, [], changed=True)
+        assert SETUP.main() is True
+        assert touched == []
 
     def test_a_clear_prints_one_line_only_when_it_removed_something(self, monkeypatch, capsys):
         assert self._quiet(monkeypatch, ["--clear"], changed=True) is True
-        assert capsys.readouterr().out == "✅ Unbound extension removed\n"
+        assert capsys.readouterr().out == "✅ Unbound extension host removed\n"
         assert self._quiet(monkeypatch, ["--clear"], changed=False) is True
         assert capsys.readouterr().out == ""

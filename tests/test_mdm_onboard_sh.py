@@ -371,15 +371,16 @@ def test_skip_cowork_is_forwarded_to_setup(sandbox):
         "--backfill", "--skip-cowork"]
 
 
-def test_the_browser_extension_flag_is_forwarded_to_setup(sandbox):
-    assert _setup_argv(sandbox, "--api-key", "K", "--include-browser-extension") == BASELINE_ARGV + [
-        "--include-browser-extension"]
+def test_the_old_browser_extension_flag_is_accepted_and_not_forwarded(sandbox):
+    # Setup installs the extension's host on every run, so the flag has nothing left to turn on.
+    assert _setup_argv(sandbox, "--api-key", "K", "--include-browser-extension", "--backfill") == BASELINE_ARGV + [
+        "--backfill"]
 
 
-def test_jamf_parameter_5_turns_the_browser_extension_on(sandbox):
+def test_the_old_jamf_parameter_5_token_is_ignored(sandbox):
     result = sandbox.run(*jamf("K", "include-browser-extension"))
     assert result.returncode == 0, result.stderr
-    assert sandbox.hook_calls() == [BASELINE_ARGV + ["--include-browser-extension"]]
+    assert sandbox.hook_calls() == [BASELINE_ARGV]
     assert "deprecated" not in result.stderr
 
 

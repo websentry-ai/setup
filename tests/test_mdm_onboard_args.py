@@ -87,7 +87,11 @@ def test_setup_gets_no_admin_key_in_env(monkeypatch):
     monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, env) or True)
     monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: None)
     monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "MDM-KEY"])
+    # The installer writes UNBOUND_API_KEY as every user's device token, so the admin key must never reach it.
+    monkeypatch.setenv("UNBOUND_API_KEY", "MDM-KEY")
     assert onboard.main() == 0
+    ext_env = seen.pop(onboard.BROWSER_EXTENSION[0])
+    assert "UNBOUND_API_KEY" not in ext_env and "UNBOUND_MDM_KEY" not in ext_env
     assert set(seen.values()) == {None}
 
 
@@ -182,13 +186,16 @@ def _run_with_extension(monkeypatch, argv, extension_ok=True):
 
 
 @pytest.mark.parametrize("argv, extension_args", [
+    (["--api-key", "MDM-KEY"], []),
+    (["--api-key", "MDM-KEY", "--backfill"], []),
+    # The old flag is ignored: it changes nothing, and it reaches no installer.
     (["--api-key", "MDM-KEY", "--include-browser-extension"], []),
     (["--include-browser-extension", "--api-key", "MDM-KEY", "--backfill"], []),
     (["--clear", "--include-browser-extension"], ["--clear"]),
-    (["--clear"], ["--clear"]),  # every clear removes it, flag or not
+    (["--clear"], ["--clear"]),
     (["--clear", "--api-key", "MDM-KEY"], ["--clear"]),
 ])
-def test_the_flag_runs_the_extension_installer_with_no_key(monkeypatch, argv, extension_args):
+def test_every_run_runs_the_extension_installer_with_no_key(monkeypatch, argv, extension_args):
     code, calls, name, url = _run_with_extension(monkeypatch, argv)
     assert code == 0
     ext_url, ext_args, ext_env = calls.pop(name)
@@ -198,16 +205,15 @@ def test_the_flag_runs_the_extension_installer_with_no_key(monkeypatch, argv, ex
     assert all("--include-browser-extension" not in args for _url, args, _env in calls.values()), calls
 
 
-def test_without_the_flag_an_install_never_runs_the_extension_installer(monkeypatch, capsys):
-    code, calls, name, _url = _run_with_extension(monkeypatch, ["--api-key", "MDM-KEY"])
+def test_an_install_lists_the_extension_step_in_its_summary(monkeypatch, capsys):
+    code, _calls, name, _url = _run_with_extension(monkeypatch, ["--api-key", "MDM-KEY"])
     assert code == 0
-    assert name not in calls
-    assert name not in capsys.readouterr().out
+    assert name in capsys.readouterr().out.splitlines()[-1]
 
 
 def test_a_failed_extension_step_fails_the_run(monkeypatch, capsys):
     code, _calls, name, _url = _run_with_extension(
-        monkeypatch, ["--api-key", "K", "--include-browser-extension"], extension_ok=False)
+        monkeypatch, ["--api-key", "K"], extension_ok=False)
     assert code == 1
     assert f"failure(s): {name}" in capsys.readouterr().out
 
@@ -249,7 +255,7 @@ def test_backfill_steps_get_the_longer_timeout_only_with_backfill(monkeypatch):
     with_backfill = _step_timeouts(monkeypatch, ["--api-key", "K", "--backfill"])
     assert with_backfill == {
         "claude-code": 720, "cursor": 600, "codex": 720, "github-copilot": 720, "augment": 600,
-        "antigravity": 600,
+        "antigravity": 600, "browser-extension": 600,
     }
     without = _step_timeouts(monkeypatch, ["--api-key", "K"])
     assert set(without.values()) == {600}

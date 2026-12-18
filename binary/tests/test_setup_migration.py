@@ -1282,11 +1282,9 @@ def test_skip_cowork_flag_is_accepted_by_the_parser():
     assert setup_cmd._parse_args(["--api-key", "k"])["skip_cowork"] is False
 
 
-def test_the_browser_extension_step_runs_only_with_its_flag(env, browser_extension, capsys):
-    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
-    assert not browser_extension.manifest.exists()
-    assert "browser-extension" not in capsys.readouterr().out
-    assert setup_cmd.run(["--api-key", "admin-key", "--include-browser-extension"]) == 0
+@pytest.mark.parametrize("extra", [[], ["--include-browser-extension"]])
+def test_the_browser_extension_host_is_installed_on_every_run(env, browser_extension, capsys, extra):
+    assert setup_cmd.run(["--api-key", "admin-key"] + extra) == 0
     assert json.loads(browser_extension.manifest.read_text())["path"] == str(HOOK_BINARY)
     assert "browser-extension configured" in capsys.readouterr().out
 
@@ -1294,7 +1292,7 @@ def test_the_browser_extension_step_runs_only_with_its_flag(env, browser_extensi
 def test_a_failed_browser_extension_step_defers_the_run(env, browser_extension, monkeypatch, capsys):
     monkeypatch.setattr(browser_extension.module, "install_host",
                         lambda system, binary="": (_ for _ in ()).throw(OSError("no")))
-    assert setup_cmd.run(["--api-key", "admin-key", "--include-browser-extension"]) == 1
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 1
     assert "browser-extension deferred (error: no)" in capsys.readouterr().out
 
 

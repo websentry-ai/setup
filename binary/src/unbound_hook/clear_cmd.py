@@ -78,7 +78,7 @@ def run(argv) -> int:
             print(f"[{tool}] clear failed: {e}", file=sys.stderr)
             failures.append(tool)
 
-    # Every clear, whether or not setup installed it: none may leave a force-installed extension behind.
+    # Removes the extension's native host, and the Chrome policy entry an older setup wrote.
     try:
         if not load_browser_extension_module().clear_setup():
             failures.append("browser-extension")
