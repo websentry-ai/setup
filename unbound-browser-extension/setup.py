@@ -20,13 +20,11 @@ except ImportError:
 
 EXTENSION_ID = "dhmncefokekbnfblnlcdappkednipdlc"
 FORCELIST = "ExtensionInstallForcelist"
-# Without it, this machine's list replaces a Chrome Enterprise Core cloud list instead of joining it.
-MERGE_LIST = "PolicyListMultipleSourceMergeList"
 HOST_NAME = "com.unbound.host"
 DEFAULT_GATEWAY_URL = "https://api.getunbound.ai"
 
 MAC_POLICY = Path("/Library/Managed Preferences/com.google.Chrome.plist")
-LINUX_POLICY = Path("/etc/opt/chrome/policies/managed/unbound-browser-extension.json")
+LINUX_POLICY = Path("/etc/opt/chrome/policies/managed/unbound-browser-extension.json")  # the file older setups wrote
 WINDOWS_FORCELIST_KEY = r"SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist"
 WINDOWS_HOST_KEY = r"SOFTWARE\Google\Chrome\NativeMessagingHosts" + "\\" + HOST_NAME
 
@@ -116,20 +114,6 @@ def _is_ours(value) -> bool:
 
 def _as_list(value) -> list:
     return list(value) if isinstance(value, list) else []
-
-
-def without_old_entry(policies: dict, drop_merge: bool) -> dict:
-    """A copy of `policies` without the force-install entry an older setup added. Other entries stay as they are."""
-    out = dict(policies)
-    for name, keep in ((FORCELIST, lambda v: not _is_ours(v)), (MERGE_LIST, lambda v: not drop_merge or v != FORCELIST)):
-        if not isinstance(out.get(name), list):
-            continue
-        values = [v for v in out[name] if keep(v)]
-        if values:
-            out[name] = values
-        else:
-            del out[name]
-    return out
 
 
 def _system() -> str:
@@ -322,31 +306,6 @@ def remove_host(system: str) -> bool:
     return changed
 
 
-def remove_old_policy(system: str) -> bool:
-    """Removes the Linux policy file an older setup created for itself. True when it changed.
-
-    It takes both the file at setup's own name and the marker that older setup left beside the host, so a file an
-    org later put at the same path on a device that never ran it stays. Everywhere else an old entry sits beside the
-    org's own policy (the managed plist on macOS, the HKLM policy key on Windows, the org's files on Linux) and is
-    the same string the org would set, so it stays. clear_setup warns when one is left."""
-    if system != "linux" or not _merge_marker(system).exists():
-        return False
-    try:
-        policies = json.loads(LINUX_POLICY.read_bytes().decode("utf-8"))
-    except FileNotFoundError:
-        return False
-    if not isinstance(policies, dict):
-        raise ValueError(f"{LINUX_POLICY} is not a dictionary")
-    new = without_old_entry(policies, drop_merge=True)
-    if new == policies:
-        return False
-    if new:
-        _write_file(LINUX_POLICY, (json.dumps(new, indent=2) + "\n").encode("utf-8"), 0o644)
-    else:
-        LINUX_POLICY.unlink()
-    return True
-
-
 def _run_as_user(username, fn, *args):
     """fn(*args) in a child that dropped to `username`, so no root write follows a link the user planted."""
     try:
@@ -529,8 +488,9 @@ def write_config_for_all_users(api_key: str, gateway_url: Optional[str]) -> Tupl
     return written, len(homes)
 
 
-def _forced_elsewhere(system: str) -> Optional[str]:
-    """Where Chrome on macOS or Windows still force-installs the extension, if it does. Only reads."""
+def _forced_from(system: str) -> Optional[str]:
+    """Where Chrome still force-installs the extension, if it does. Only reads: setup never edits Chrome policy,
+    because an entry there may be the org's own, even one an older setup first wrote."""
     if system == "darwin":
         try:
             policies = plistlib.loads(MAC_POLICY.read_bytes())
@@ -538,6 +498,17 @@ def _forced_elsewhere(system: str) -> Optional[str]:
             return None
         forced = policies.get(FORCELIST) if isinstance(policies, dict) else None
         return str(MAC_POLICY) if any(_is_ours(v) for v in _as_list(forced)) else None
+    if system == "linux":
+        folder = LINUX_POLICY.parent
+        for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+            try:
+                policies = json.loads(path.read_bytes().decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            forced = policies.get(FORCELIST) if isinstance(policies, dict) else None
+            if any(_is_ours(v) for v in _as_list(forced)):
+                return str(path)
+        return None
     if system == "windows":
         winreg, view = _windows_registry()
         try:
@@ -562,21 +533,18 @@ def clear_setup() -> bool:
         return False
     system = _system()
     ok, removed = True, False
-    for label, step in (("old Chrome policy entry", lambda: remove_old_policy(system)),
-                        ("native host", lambda: remove_host(system))):
-        try:
-            done = step()
-            debug_print(f"Removed {label}" if done else f"{label}: nothing to remove")
-            removed = removed or done
-        except Exception as e:
-            print(f"❌ Could not remove {label}: {e}")
-            ok = False
+    try:
+        removed = remove_host(system)
+        debug_print("Removed native host" if removed else "native host: nothing to remove")
+    except Exception as e:
+        print(f"❌ Could not remove native host: {e}")
+        ok = False
     # Silent when nothing was installed, so a clear on a device without the extension prints nothing.
     if ok and removed:
         print("✅ Unbound extension host removed")
-    # Clear never edits this policy: it may be the org's own. Say so, so offboarding does not leave it unnoticed.
+    # Clear never edits Chrome policy. Say where it still installs the extension, so offboarding does not miss it.
     try:
-        where = _forced_elsewhere(system)
+        where = _forced_from(system)
     except Exception:
         where = None
     if where:
