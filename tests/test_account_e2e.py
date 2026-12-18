@@ -34,6 +34,8 @@ TOOLS = sorted(HOOKS)
 NEW_KEYS = frozenset({'accounts', 'pushed_repo', 'pushed_remote', 'pushed', 'gh_repo'})
 # What the older hook still sends on each tool call and this one no longer does: the shell rides on the policy check only.
 DROPPED_KEYS = frozenset({'shell', 'shell_source'})
+# The remote's host, sent beside the project and branch on the turn and each call, and beside a push's repository.
+HOST_KEYS = frozenset({'git_host', 'pushed_host'})
 # The hook's own per-turn lookup budget (_ACCOUNT_TURN_BUDGET).
 TURN_BUDGET = 10.0
 
@@ -677,6 +679,18 @@ def _without_new_keys(body):
     return body
 
 
+def _without_host_keys(body):
+    """The body without the host keys, after checking the turn sent its host."""
+    assert body.get('git_host'), 'the PR hook sent no host for the turn'
+    body.pop('git_host', None)
+    for entry in tool_entries(body):
+        for key in HOST_KEYS:
+            entry.pop(key, None)
+        for push in entry.get('pushed') or []:
+            push.pop('host', None)
+    return body
+
+
 def _without_dropped_keys(body):
     for entry in tool_entries(body):
         for key in DROPPED_KEYS:
@@ -732,7 +746,7 @@ def test_b9_a_turn_with_no_platform_command_is_sent_exactly_as_before(tool, tmp_
     for entry in tool_entries(pr['body']):
         assert not NEW_KEYS & set(entry), json.dumps(entry, indent=2)
     before = _without_dropped_keys(staging['body'])
-    assert pr['body'] == before, _diff(pr['body'], before)
+    assert _without_host_keys(pr['body']) == before, _diff(pr['body'], before)
 
 
 @pytest.mark.parametrize('tool', TOOLS)
@@ -742,7 +756,7 @@ def test_b9_a_platform_turn_differs_from_before_only_in_the_account_keys(tool, t
     pr, staging = results['pr'], results['staging']
     assert any(NEW_KEYS & set(entry) for entry in tool_entries(pr['body'])), 'the PR hook resolved nothing'
     before = _without_dropped_keys(staging['body'])
-    assert _without_new_keys(pr['body']) == before, _diff(pr['body'], before)
+    assert _without_new_keys(_without_host_keys(pr['body'])) == before, _diff(pr['body'], before)
 
 
 @pytest.mark.parametrize('tool', TOOLS)

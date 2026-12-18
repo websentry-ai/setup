@@ -345,8 +345,8 @@ class TurnLogTests(HookRun):
 
         def capture(tool_name, tool_input, shell_dir, root_projects):
             dirs.append(shell_dir)
-            return None, None, "/work/other"
-        with patch.object(unbound, "_repo_for_tool_use", side_effect=capture):
+            return None, None, None, "/work/other"
+        with patch.object(unbound, "_repo_and_host_for_tool_use", side_effect=capture):
             unbound.build_llm_exchange(unbound._antigravity_event(payload("Stop")),
                                        [{"event": ev} for ev in calls])
         self.assertEqual(dirs, ["/work/other", "/work/repo"])

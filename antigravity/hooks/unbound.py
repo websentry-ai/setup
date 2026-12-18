@@ -2900,6 +2900,82 @@ def _github_remote_path(remote_url: Optional[str]) -> Optional[str]:
     return None
 
 
+_GIT_HOST_RE = re.compile(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]')
+_GIT_SITES = frozenset({'github.com', 'gitlab.com', 'bitbucket.org'})
+# The port-443 SSH endpoints of those sites, which name the site itself.
+_GIT_SITE_SSH = {'ssh.github.com': 'github.com', 'altssh.gitlab.com': 'gitlab.com',
+                 'altssh.bitbucket.org': 'bitbucket.org'}
+
+
+def _ssh_config_hostname(alias: str, path: Optional[str] = None, seen: Optional[set] = None) -> Optional[str]:
+    """The HostName ~/.ssh/config gives `alias`, read without running ssh; '' when it is unusable, None when unset."""
+    import fnmatch
+    import glob
+    ssh_dir = os.path.join(os.path.expanduser('~'), '.ssh')
+    path = path or os.path.join(ssh_dir, 'config')
+    # Each file is read once, and at most 32 per lookup, however the Includes nest or repeat.
+    seen = set() if seen is None else seen
+    key = os.path.normcase(os.path.abspath(path))
+    if key in seen or len(seen) >= 32:
+        return None
+    seen.add(key)
+    try:
+        # A regular file only, and only its start: a pipe or device matched by an Include must not hang the hook.
+        if not os.path.isfile(path):
+            return None
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            lines = handle.read(262144).splitlines()
+    except OSError:
+        return None
+    applies = True
+    for line in lines:
+        parts = re.split(r'\s*=\s*|\s+', re.sub(r'\s+#.*$', '', line.strip()), maxsplit=1)
+        key, value = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else '')
+        if not key or key.startswith('#'):
+            continue
+        if key == 'host':
+            patterns = value.lower().split()
+            applies = any(fnmatch.fnmatchcase(alias, p) for p in patterns if not p.startswith('!')) and not any(
+                fnmatch.fnmatchcase(alias, p[1:]) for p in patterns if p.startswith('!'))
+        elif key == 'match':
+            # Only `Match all` is evaluated; any other condition never decides the name.
+            applies = value.lower() == 'all'
+        elif applies and key == 'include':
+            for pattern in value.split():
+                pattern = os.path.expanduser(pattern.strip('"'))
+                for included in sorted(glob.glob(pattern if os.path.isabs(pattern) else os.path.join(ssh_dir, pattern))):
+                    found = _ssh_config_hostname(alias, included, seen)
+                    if found is not None:
+                        return found
+        elif applies and key == 'hostname':
+            # ssh takes the first value it reads; a name it would not send as a plain host is not guessed at.
+            name = value.strip('"').replace('%h', alias).lower()
+            return name if _GIT_HOST_RE.fullmatch(name) else ''
+    return None
+
+
+def _git_host(remote_url: Optional[str]) -> Optional[str]:
+    """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
+    # A Windows path such as C:/src/x.git or a file:// URL is a local origin, and `helper::address` names a transport.
+    if re.match(r'\s*(?:[A-Za-z]:[\\/]|file:|[\w+.-]+::)', remote_url or '', re.IGNORECASE):
+        return None
+    host = re.sub(r':\d*$', '', _remote_host(remote_url) or '').rstrip('.')
+    if not _GIT_HOST_RE.fullmatch(host):
+        return None
+    url = (remote_url or '').strip()
+    # An SSH alias such as git@github-work: reports the site its HostName names, but only a public site, so one server
+    # keeps one name and no private address from the config is sent.
+    if host not in _GIT_SITES and ('://' not in url or url.lower().startswith(('ssh://', 'git+ssh://', 'ssh+git://'))):
+        # A broken ssh config only costs the host, never the project or pushes around it.
+        try:
+            mapped = (_ssh_config_hostname(host) or '').rstrip('.')
+        except Exception:
+            mapped = ''
+        if _GIT_SITE_SSH.get(mapped, mapped) in _GIT_SITES:
+            host = mapped
+    return _GIT_SITE_SSH.get(host, host)
+
+
 def _git_origin_url(cwd: str) -> Optional[str]:
     """Origin's URL, else None; raises only if git cannot run, so callers fail open."""
     result = subprocess.run(
@@ -2925,9 +3001,9 @@ def _remote_host(remote_url: Optional[str]) -> Optional[str]:
     return host.lower() or None
 
 
-def _get_git_origin_org_repo(cwd: str) -> tuple:
+def _get_git_origin_org_repo(cwd: str, url: Optional[str] = None) -> tuple:
     """Lowercased (org, repo) of `cwd`'s origin; git failure propagates upward."""
-    url = _git_origin_url(cwd)
+    url = _git_origin_url(cwd) if url is None else url
     if not url or not _remote_host(url):
         return (None, None)
     path = _github_remote_path(url)
@@ -2943,15 +3019,16 @@ def _get_git_origin_org_repo(cwd: str) -> tuple:
     repo = _strip_git_suffix(parts[1]).lower()
     return (org or None, repo or None)
 
-def _get_project(cwd: Optional[str]) -> Optional[str]:
-    """Lowercased "<org>/<repo>" for `cwd`'s origin, for analytics; never raises."""
+def _get_project_host(cwd: Optional[str]) -> tuple:
+    """(lowercased "<org>/<repo>", its origin's host) for `cwd`, for analytics; (None, None) when unresolved, never raises."""
     try:
         if not cwd:
-            return None
-        org, repo = _get_git_origin_org_repo(cwd)
-        return f"{org}/{repo}" if org and repo else None
+            return None, None
+        url = _git_origin_url(cwd)
+        org, repo = _get_git_origin_org_repo(cwd, url or '')
+        return (f"{org}/{repo}", _git_host(url)) if org and repo else (None, None)
     except Exception:
-        return None
+        return None, None
 
 
 def _git_branch(root: Optional[str]) -> Optional[str]:
@@ -3140,8 +3217,8 @@ def _next_shell_dir(command: str, shell_dir: Optional[str]) -> Optional[str]:
         return shell_dir
 
 
-def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str]]]) -> tuple:
-    """Per-call (project, branch, shell_dir) for a tool call, cached per repo root; (None, None, shell_dir) when nothing resolves."""
+def _repo_and_host_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """Per-call (project, branch, host, shell_dir) for a tool call, cached per repo root; (None, None, None, shell_dir) when nothing resolves."""
     try:
         tool_input = tool_input or {}
         candidates = []
@@ -3168,14 +3245,20 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
             if not root:
                 continue
             if root not in root_projects:
-                project = _get_project(root)
-                root_projects[root] = (project, _git_branch(root) if project else None)
-            project, branch = root_projects[root]
+                project, host = _get_project_host(root)
+                root_projects[root] = (project, _git_branch(root) if project else None, host)
+            project, branch, host = root_projects[root]
             if project:
-                return project, branch, shell_dir
-        return None, None, shell_dir
+                return project, branch, host, shell_dir
+        return None, None, None, shell_dir
     except Exception:
-        return None, None, shell_dir
+        return None, None, None, shell_dir
+
+
+def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """Per-call (project, branch, shell_dir), the shape setup scripts from before the host was added unpack."""
+    project, branch, _host, shell_dir = _repo_and_host_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
+    return project, branch, shell_dir
 
 
 # --- Bash calls in scope for the repo gate: a segment runs a git write subcommand or writes the working tree; anything unclassifiable is not gated ---
@@ -7813,10 +7896,11 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 start = os.path.join(cwd or '', call_cwd) if isinstance(call_cwd, str) and call_cwd else cwd
             start = start if start and os.path.isabs(start) else None
             # Attribute this tool call to the repo it worked in; rides on the tool_use entry as the per-call project.
-            tool_project, tool_branch, _ = _repo_for_tool_use(
+            tool_project, tool_branch, tool_host, _ = _repo_and_host_for_tool_use(
                 shaped.get('tool_name'), shaped.get('tool_input'), start, root_projects)
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch
+            shaped['git_host'] = tool_host
             if shaped.get('tool_name') == 'Bash':
                 command = (shaped.get('tool_input') or {}).get('command')
                 found = next((c for c in command_outputs if c['command'] == command), None)
@@ -7904,7 +7988,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
     if not model:
         model = _antigravity_model(event, session_id)
 
-    turn_project = _get_project(cwd)
+    turn_project, turn_host = _get_project_host(cwd)
     return {
         'conversation_id': session_id or 'unknown',
         'model': model,
@@ -7915,6 +7999,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         # prompt row, or tool-less turns) inherit the session cwd's repo.
         'project': turn_project,
         'git_branch': _git_branch(cwd) if turn_project else None,
+        'git_host': turn_host,
         'account_identity': build_account_identity(event, probe=True),
     }
 
