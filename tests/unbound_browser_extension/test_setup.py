@@ -145,99 +145,51 @@ class TestHost:
 
 
 class TestRemoveOldPolicy:
-    """Only an older setup wrote the Chrome policy, and it left a marker. Removal follows that marker."""
+    """Clear removes only the Linux file an older setup created for itself. An old entry anywhere else is the same
+    string the org would set, so nothing on the device tells the two apart, and it stays."""
 
-    @pytest.fixture
-    def marker(self, tmp_path, monkeypatch):
-        path = tmp_path / "merge-list-added"
-        monkeypatch.setattr(SETUP, "_merge_marker", lambda system: path)
-        return path
-
-    def test_mac_removes_what_the_older_setup_wrote_and_keeps_the_rest(self, tmp_path, monkeypatch, marker):
-        path = tmp_path / "com.google.Chrome.plist"
-        path.write_bytes(plistlib.dumps({"ExtensionInstallForcelist": [OTHER, OURS], "BookmarkBarEnabled": True, **MERGE}))
-        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
-        marker.write_text("")
-        with patch.object(SETUP.subprocess, "run") as run:
-            assert SETUP.remove_old_policy("darwin") is True
-            assert SETUP.remove_old_policy("darwin") is False
-        assert run.call_args[0][0] == ["killall", "cfprefsd"] and run.call_count == 1
-        assert plistlib.loads(path.read_bytes()) == {"ExtensionInstallForcelist": [OTHER], "BookmarkBarEnabled": True}
-
-    def test_mac_deletes_a_plist_that_held_only_our_entries(self, tmp_path, monkeypatch, marker):
-        path = tmp_path / "com.google.Chrome.plist"
-        path.write_bytes(plistlib.dumps({"ExtensionInstallForcelist": [OURS], **MERGE}))
-        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
-        marker.write_text("")
-        with patch.object(SETUP.subprocess, "run"):
-            assert SETUP.remove_old_policy("darwin") is True
-        assert not path.exists()
-
-    def test_without_the_marker_the_entry_is_the_orgs_own_and_stays(self, tmp_path, monkeypatch, marker):
-        """An MDM profile or Group Policy now sets the same entry. Setup must never strip it."""
-        policy = {"ExtensionInstallForcelist": [OURS], **MERGE}
-        plist = tmp_path / "com.google.Chrome.plist"
-        plist.write_bytes(plistlib.dumps(policy))
-        monkeypatch.setattr(SETUP, "MAC_POLICY", plist)
-        managed = tmp_path / "managed" / "unbound-browser-extension.json"
-        managed.parent.mkdir()
-        managed.write_text(json.dumps(policy))
-        monkeypatch.setattr(SETUP, "LINUX_POLICY", managed)
-        with patch.object(SETUP.subprocess, "run") as run:
-            assert SETUP.remove_old_policy("darwin") is False
-            assert SETUP.remove_old_policy("linux") is False
-        run.assert_not_called()
-        assert plistlib.loads(plist.read_bytes()) == policy and json.loads(managed.read_text()) == policy
-
-    def test_linux_file_of_the_older_setup_goes_away(self, tmp_path, monkeypatch, marker):
+    def test_linux_file_of_the_older_setup_goes_away(self, tmp_path, monkeypatch):
         path = tmp_path / "managed" / "unbound-browser-extension.json"
         path.parent.mkdir()
         path.write_text(json.dumps({"ExtensionInstallForcelist": [OURS], **MERGE}))
         monkeypatch.setattr(SETUP, "LINUX_POLICY", path)
-        marker.write_text(str(path))
         assert SETUP.remove_old_policy("linux") is True
         assert not path.exists()
         assert SETUP.remove_old_policy("linux") is False
 
-    def test_linux_drops_the_merge_entry_only_from_the_file_the_older_setup_put_it_in(self, tmp_path, monkeypatch, marker):
+    def test_linux_keeps_anything_else_in_setups_own_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "managed" / "unbound-browser-extension.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"ExtensionInstallForcelist": [OTHER, OURS], "HomepageLocation": "x", **MERGE}))
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", path)
+        assert SETUP.remove_old_policy("linux") is True
+        assert json.loads(path.read_text()) == {"ExtensionInstallForcelist": [OTHER], "HomepageLocation": "x"}
+
+    def test_linux_never_edits_another_policy_file(self, tmp_path, monkeypatch):
         managed = tmp_path / "managed"
         managed.mkdir()
         monkeypatch.setattr(SETUP, "LINUX_POLICY", managed / "unbound-browser-extension.json")
-        (managed / "a.json").write_text(json.dumps(MERGE))
-        (managed / "b.json").write_text(json.dumps({
-            "PolicyListMultipleSourceMergeList": ["URLBlocklist", "ExtensionInstallForcelist"],
-            "ExtensionInstallForcelist": [OTHER, OURS], "HomepageLocation": "x"}))
-        (managed / "broken.json").write_text("not json")
-        marker.write_text(str(managed / "b.json"))
-        assert SETUP.remove_old_policy("linux") is True
-        assert json.loads((managed / "b.json").read_text()) == {
-            "PolicyListMultipleSourceMergeList": ["URLBlocklist"], "ExtensionInstallForcelist": [OTHER],
-            "HomepageLocation": "x"}
-        assert json.loads((managed / "a.json").read_text()) == MERGE
-        assert (managed / "broken.json").read_text() == "not json"
-
-    def test_linux_never_edits_a_file_the_older_setup_did_not_write(self, tmp_path, monkeypatch, marker):
-        """The org may now force the same extension from its own policy file. A clear must leave that file alone."""
-        managed = tmp_path / "managed"
-        managed.mkdir()
-        ours = managed / "unbound-browser-extension.json"
-        monkeypatch.setattr(SETUP, "LINUX_POLICY", ours)
-        ours.write_text(json.dumps({"ExtensionInstallForcelist": [OURS], **MERGE}))
-        orgs = {"ExtensionInstallForcelist": [OTHER, OURS]}
+        orgs = {"ExtensionInstallForcelist": [OTHER, OURS], **MERGE}
         (managed / "org.json").write_text(json.dumps(orgs))
-        marker.write_text(str(ours))
-        assert SETUP.remove_old_policy("linux") is True
-        assert not ours.exists()
+        assert SETUP.remove_old_policy("linux") is False
         assert json.loads((managed / "org.json").read_text()) == orgs
 
-    def test_an_unreadable_policy_file_is_left_alone(self, tmp_path, monkeypatch, marker):
-        path = tmp_path / "com.google.Chrome.plist"
-        path.write_bytes(b"not a plist")
-        monkeypatch.setattr(SETUP, "MAC_POLICY", path)
-        marker.write_text("")
-        with pytest.raises(Exception):
-            SETUP.remove_old_policy("darwin")
-        assert path.read_bytes() == b"not a plist"
+    @pytest.mark.parametrize("system", ["darwin", "windows"])
+    def test_macos_and_windows_policy_is_never_touched(self, monkeypatch, system):
+        """There the old entry shares the managed plist or the HKLM key with the org's own policy."""
+        touched = []
+        monkeypatch.setattr(SETUP, "_write_file", lambda *a: touched.append(a))
+        monkeypatch.setattr(SETUP.subprocess, "run", lambda *a, **k: touched.append(a))
+        assert SETUP.remove_old_policy(system) is False
+        assert touched == []
+
+    def test_an_unreadable_file_is_left_alone(self, tmp_path, monkeypatch):
+        path = tmp_path / "unbound-browser-extension.json"
+        path.write_text("not json")
+        monkeypatch.setattr(SETUP, "LINUX_POLICY", path)
+        with pytest.raises(ValueError):
+            SETUP.remove_old_policy("linux")
+        assert path.read_text() == "not json"
 
 
 class TestBinaryHost:
@@ -401,36 +353,6 @@ class TestWriteConfig:
         os.link(protected, tmp_path / ".unbound" / "config.json")
         assert SETUP._write_config(tmp_path, "tok", None) is False
         assert protected.read_text() == "keep"
-
-
-class TestClearKeepsTheMarkerOnFailure:
-    def _clear(self, tmp_path, monkeypatch, policy_ok):
-        marker = tmp_path / "host" / "merge-list-added"
-        marker.parent.mkdir()
-        marker.write_text("")
-        monkeypatch.setattr(SETUP, "check_admin_privileges", lambda: True)
-        monkeypatch.setattr(SETUP, "_system", lambda: "linux")
-        monkeypatch.setattr(SETUP, "host_dir", lambda system: tmp_path / "host")
-        monkeypatch.setattr(SETUP, "_merge_marker", lambda system: marker)
-        monkeypatch.setattr(SETUP, "remove_host", lambda system: True)
-
-        def remove_old_policy(system):
-            if not policy_ok:
-                raise OSError("read-only")
-            return True
-
-        monkeypatch.setattr(SETUP, "remove_old_policy", remove_old_policy)
-        return SETUP.clear_setup(), marker
-
-    def test_a_failed_policy_cleanup_keeps_the_marker_for_a_retry(self, tmp_path, monkeypatch):
-        ok, marker = self._clear(tmp_path, monkeypatch, policy_ok=False)
-        assert ok is False
-        assert marker.exists(), "without the marker a retry would take the old entry for the org's own"
-
-    def test_a_clean_clear_removes_the_marker_and_the_host_folder(self, tmp_path, monkeypatch):
-        ok, marker = self._clear(tmp_path, monkeypatch, policy_ok=True)
-        assert ok is True
-        assert not marker.exists() and not marker.parent.exists()
 
 
 class TestOutput:

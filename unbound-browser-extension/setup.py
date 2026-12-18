@@ -7,7 +7,6 @@ import json
 import ntpath
 import os
 import platform
-import plistlib
 import stat
 import subprocess
 import sys
@@ -25,9 +24,7 @@ MERGE_LIST = "PolicyListMultipleSourceMergeList"
 HOST_NAME = "com.unbound.host"
 DEFAULT_GATEWAY_URL = "https://api.getunbound.ai"
 
-MAC_POLICY = Path("/Library/Managed Preferences/com.google.Chrome.plist")
 LINUX_POLICY = Path("/etc/opt/chrome/policies/managed/unbound-browser-extension.json")
-WINDOWS_POLICY_KEY = r"SOFTWARE\Policies\Google\Chrome"
 WINDOWS_HOST_KEY = r"SOFTWARE\Google\Chrome\NativeMessagingHosts" + "\\" + HOST_NAME
 
 DEBUG = False
@@ -301,14 +298,13 @@ def install_host(system: str, binary: str = "") -> bool:
 
 
 def _merge_marker(system: str) -> Path:
-    """Left by an older setup that wrote the Chrome policy itself. No setup writes it now."""
+    """Left by an older setup that wrote the Chrome policy itself. No setup writes it now; clear removes it."""
     return host_dir(system) / "merge-list-added"
 
 
 def remove_host(system: str) -> bool:
     changed = False
-    # The marker stays: clear removes it only after the old policy entry is gone, so a failed clear can be retried.
-    for path in [p for p, _, _ in host_files(system, host_python(system))]:
+    for path in [p for p, _, _ in host_files(system, host_python(system))] + [_merge_marker(system)]:
         try:
             path.unlink()
             changed = True
@@ -323,115 +319,27 @@ def remove_host(system: str) -> bool:
     return changed
 
 
-def _read_windows_policy() -> dict:
-    winreg, view = _windows_registry()
-    policies = {}
-    for name in (FORCELIST, MERGE_LIST):
-        try:
-            with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, WINDOWS_POLICY_KEY + "\\" + name, 0,
-                                  winreg.KEY_READ | view) as key:
-                values, i = [], 0
-                while True:
-                    try:
-                        value_name, data, _ = winreg.EnumValue(key, i)
-                    except OSError:
-                        break
-                    values.append((int(value_name) if value_name.isdigit() else 0, data))
-                    i += 1
-            policies[name] = [data for _, data in sorted(values, key=lambda v: v[0])]
-        except OSError:
-            pass
-    return policies
-
-
-def _write_windows_policy(old: dict, new: dict) -> None:
-    """Each list policy is a key of values named 1, 2, 3...; rewrite the ones that changed."""
-    winreg, view = _windows_registry()
-    for name in (FORCELIST, MERGE_LIST):
-        if old.get(name) == new.get(name):
-            continue
-        path = WINDOWS_POLICY_KEY + "\\" + name
-        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, path, 0,
-                                winreg.KEY_READ | winreg.KEY_SET_VALUE | view) as key:
-            while True:
-                try:
-                    winreg.DeleteValue(key, winreg.EnumValue(key, 0)[0])
-                except OSError:
-                    break
-            for i, value in enumerate(new.get(name) or [], start=1):
-                winreg.SetValueEx(key, str(i), 0, winreg.REG_SZ, value)
-        if not new.get(name):
-            try:
-                winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, path, view, 0)
-            except OSError:
-                pass
-
-
-def _read_policy_file(path: Path, system: str) -> dict:
-    """{} when the file is missing. Raises on a file we can't parse, so it is never overwritten."""
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return {}
-    data = plistlib.loads(raw) if system == "darwin" else json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} is not a dictionary")
-    return data
-
-
-def _linux_policy_files() -> dict:
-    """{path: policies} for every file Chrome reads in the managed folder, ours included."""
-    files = {LINUX_POLICY: _read_policy_file(LINUX_POLICY, "linux")}
-    folder = LINUX_POLICY.parent
-    for path in folder.iterdir() if folder.is_dir() else []:
-        if path != LINUX_POLICY and path.is_file():
-            try:
-                files[path] = _read_policy_file(path, "linux")
-            except ValueError:
-                pass  # Chrome skips a file it can't parse, and so do we
-    return files
-
-
-def _remove_old_linux_policy(merge_file: str) -> bool:
-    """Edits only the files the older setup wrote: its own file, and the one its marker names. Any other file in the
-    managed folder belongs to the org, which may now set the same entry there itself."""
-    updated = {}
-    for path, policies in _linux_policy_files().items():
-        if path != LINUX_POLICY and str(path) != merge_file:
-            continue
-        new = without_old_entry(policies, drop_merge=str(path) == merge_file)
-        if new != policies:
-            updated[path] = new
-    for path, policies in updated.items():
-        if policies or path != LINUX_POLICY:
-            _write_file(path, (json.dumps(policies, indent=2) + "\n").encode("utf-8"), 0o644)
-        else:
-            path.unlink()
-    return bool(updated)
-
-
 def remove_old_policy(system: str) -> bool:
-    """Removes the force-install entry an older setup wrote to the device's Chrome policy. True when it changed.
-    Without that setup's marker the entry is the org's own (its MDM or Group Policy set it), so it stays."""
-    marker = _merge_marker(system)
-    if not marker.exists():
+    """Removes the Linux policy file an older setup created for itself. True when it changed.
+
+    Only that file is provably setup's: its name is ours. Everywhere else, an old entry sits beside the org's own
+    policy (the managed plist on macOS, the HKLM policy key on Windows, the org's files on Linux) and is the same
+    string the org would set, so it stays. macOS rebuilds its plist from MDM profiles; an admin removes the rest."""
+    if system != "linux":
         return False
-    if system == "linux":
-        # On Linux the marker names the managed file the merge entry went into.
-        return _remove_old_linux_policy(marker.read_text(encoding="utf-8").strip() or str(LINUX_POLICY))
-    old = _read_windows_policy() if system == "windows" else _read_policy_file(MAC_POLICY, system)
-    new = without_old_entry(old, drop_merge=True)
-    if new == old:
+    try:
+        policies = json.loads(LINUX_POLICY.read_bytes().decode("utf-8"))
+    except FileNotFoundError:
         return False
-    if system == "windows":
-        _write_windows_policy(old, new)
-        return True
+    if not isinstance(policies, dict):
+        raise ValueError(f"{LINUX_POLICY} is not a dictionary")
+    new = without_old_entry(policies, drop_merge=True)
+    if new == policies:
+        return False
     if new:
-        _write_file(MAC_POLICY, plistlib.dumps(new), 0o644)
+        _write_file(LINUX_POLICY, (json.dumps(new, indent=2) + "\n").encode("utf-8"), 0o644)
     else:
-        MAC_POLICY.unlink()
-    # cfprefsd caches managed preferences; restarting it makes the change visible right away.
-    subprocess.run(["killall", "cfprefsd"], capture_output=True, timeout=10)
+        LINUX_POLICY.unlink()
     return True
 
 
@@ -632,15 +540,6 @@ def clear_setup() -> bool:
         except Exception as e:
             print(f"❌ Could not remove {label}: {e}")
             ok = False
-    if ok:
-        try:
-            _merge_marker(system).unlink()
-        except FileNotFoundError:
-            pass
-        try:
-            host_dir(system).rmdir()
-        except OSError:
-            pass
     # Silent when nothing was installed, so a clear on a device without the extension prints nothing.
     if ok and removed:
         print("✅ Unbound extension host removed")

@@ -102,19 +102,13 @@ def _clear(monkeypatch):
     return clear_cmd.run([])
 
 
-def test_clear_removes_the_host_and_the_policy_an_older_setup_wrote(browser_extension, monkeypatch):
+def test_clear_removes_the_host_and_the_marker_and_leaves_the_mac_policy(browser_extension, monkeypatch):
+    """The managed plist on macOS also holds the org's own policy, so a clear never edits it."""
     setup_cmd._setup_browser_extension()
-    _old_policy(browser_extension)
+    policy = _old_policy(browser_extension)
     assert _clear(monkeypatch) == 0
     assert not browser_extension.manifest.exists()
-    assert not browser_extension.module.MAC_POLICY.exists()
-
-
-def test_clear_keeps_a_policy_the_org_set_itself(browser_extension, monkeypatch):
-    setup_cmd._setup_browser_extension()
-    policy = _old_policy(browser_extension, marker=False)
-    assert _clear(monkeypatch) == 0
-    assert not browser_extension.manifest.exists()
+    assert not (browser_extension.root / "host" / "merge-list-added").exists()
     assert plistlib.loads(browser_extension.module.MAC_POLICY.read_bytes()) == policy
 
 
