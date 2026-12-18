@@ -1364,9 +1364,15 @@ TOOL_NAME, TOOL_CLI = "Cursor", "cursor-agent"
 HOOK_ERROR_LOG = (".cursor/hooks/error.log", "cursor")  # this tool's log under a home, and its hook_source
 # Per OS: (machine-wide paths, paths under a home), beside the CLI's own folders.
 TOOL_FOOTPRINTS = {
-    "darwin": (("Applications/Cursor.app",), ("Applications/Cursor.app",)),
-    "linux": (("opt/Cursor", "opt/cursor", "usr/share/cursor", "usr/bin/cursor", "usr/local/bin/cursor"),
-              ("Applications/Cursor*.AppImage", "Applications/cursor*.AppImage", ".local/bin/cursor")),
+    # Cursor ships as Grok Build.app since the rebrand; older installs keep the
+    # original bundle, so both names count as installed.
+    "darwin": (("Applications/Cursor.app", "Applications/Grok Build.app"),
+               ("Applications/Cursor.app", "Applications/Grok Build.app")),
+    # Linux keeps the cursor directories and adds grok-build as the launcher.
+    "linux": (("opt/Cursor", "opt/cursor", "usr/share/cursor", "usr/bin/cursor", "usr/local/bin/cursor",
+               "usr/bin/grok-build", "usr/local/bin/grok-build"),
+              ("Applications/Cursor*.AppImage", "Applications/cursor*.AppImage", ".local/bin/cursor",
+               ".local/bin/grok-build")),
     "windows": (("Program Files/Cursor",), ("AppData/Local/Programs/cursor",)),
 }
 

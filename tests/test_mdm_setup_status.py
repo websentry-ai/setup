@@ -142,6 +142,25 @@ def test_a_tool_that_is_not_installed_is_reported_skipped_and_still_set_up(run, 
     assert r.writes, "reporting only: everything is still written"
 
 
+@pytest.mark.parametrize("os_name,where,relpath", [
+    ("Darwin", "machine", "Applications/Grok Build.app"),
+    ("Darwin", "home", "Applications/Grok Build.app"),
+    ("Linux", "machine", "usr/bin/grok-build"),
+])
+def test_cursor_renamed_grok_build_reports_configured(run, tmp_path, os_name, where, relpath):
+    """Cursor's rebranded install, with no Cursor-named file left, is installed: the real check, a sandbox root."""
+    real = load_module(MODULES["cursor"]).tool_installed  # before run() swaps in its stub
+    r = run("cursor")
+    root = tmp_path / "root"
+    target = (root if where == "machine" else r.home) / relpath
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.mkdir()
+    r.mp.setattr(r.m.platform, "system", lambda: os_name)
+    r.mp.setattr(r.m, "tool_installed", lambda homes, *a, **k: real(homes, machine_root=root))
+    assert r() is True
+    assert (r.report["status"], r.report["reason"]) == ("configured", None)
+
+
 DEFERRED = [
     ("claude-code", "set_env_var_system_wide", (False, False), "Failed to set UNBOUND_BACKEND_URL"),
     ("claude-code", "setup_managed_hooks", False, "Failed to configure managed hooks"),
