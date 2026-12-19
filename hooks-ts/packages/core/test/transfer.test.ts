@@ -606,6 +606,19 @@ test("a failure the turn records later never replaces an answer the reserve alre
   ]);
 });
 
+test("a reserve lookup that hangs past the DNS timeout never stops a transfer's lookup", async () => {
+  const lookup: LookupLike = async (host) => {
+    if (host === "build-box") {
+      await sleep(1_700);
+      return [];
+    }
+    return host === "files.example" ? ["93.184.216.34"] : [];
+  };
+  const found = await transfer("ssh build-box uptime; curl -T f https://files.example/up", "/", { execFile: fakeSsh(), lookup });
+  assert.deepEqual(found?.endpoints.at(-1), { direction: "out", host: "files.example", resolved_host: "files.example", address: "public" });
+  await sleep(300);
+});
+
 test("a lookup cut short by the reserve never stops a later transfer's lookup", async () => {
   // 20 ms are left for web1, whose lookup takes 100 ms; files.example still resolves with the turn's own budget.
   let reads = 0;

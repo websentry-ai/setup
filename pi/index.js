@@ -5772,22 +5772,23 @@ function kindOf(raw) {
   for (const [kind, list] of KIND_LISTS) if (list.check(address, family)) return kind;
   return "public";
 }
-var hungLookups = 0;
+var hungLookups = { main: 0, reserve: 0 };
 var systemLookup = async (host) => (await dnsLookup(host, { all: true, verbatim: true })).map((entry) => entry.address);
 async function resolveAddresses(host, timeoutMs, state) {
-  if (hungLookups > 0) return [];
+  const kind = state.reserve ? "reserve" : "main";
+  if (hungLookups[kind] > 0) return [];
   let timer;
   let settled = false;
   let timedOut = false;
   const pending = Promise.resolve().then(() => state.lookup(host)).then((found) => found, () => []).finally(() => {
     settled = true;
-    if (timedOut) hungLookups--;
+    if (timedOut) hungLookups[kind]--;
   });
   const timeout = new Promise((done) => {
     timer = setTimeout(() => {
       if (!settled) {
         timedOut = true;
-        hungLookups++;
+        hungLookups[kind]++;
       }
       done([]);
     }, timeoutMs);
@@ -5804,7 +5805,7 @@ async function addresses(host, state, lookup = true) {
   const cached = state.addresses.get(host);
   if (cached !== void 0) return cached;
   const remaining = state.deadline - state.now();
-  const found = remaining > (state.reserve ? DNS_TIMEOUT_MS - 1 : 0) ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
+  const found = remaining > 0 ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
   state.addresses.set(host, found);
   return found;
 }

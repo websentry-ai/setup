@@ -4188,28 +4188,30 @@ function kindOf(raw: string): AddressKind {
   return "public";
 }
 
-/** Lookups still in flight after their timeout; while one is, no other starts, so a hung resolver holds at most
- *  one libuv thread, which pi's file reads share. */
-let hungLookups = 0;
+/** Lookups still in flight after their timeout; while one is, no other of its kind starts, so a hung resolver holds at
+ *  most one libuv thread for each, which pi's file reads share. The reserve's are kept apart so they never stop a
+ *  transfer's. */
+const hungLookups = { main: 0, reserve: 0 };
 
 const systemLookup: LookupLike = async (host) =>
   (await dnsLookup(host, { all: true, verbatim: true })).map((entry) => entry.address);
 
 /** The host's addresses from the system resolver; [] when it fails or takes longer than `timeoutMs`. */
 async function resolveAddresses(host: string, timeoutMs: number, state: State): Promise<readonly string[]> {
-  if (hungLookups > 0) return [];
+  const kind = state.reserve ? "reserve" : "main";
+  if (hungLookups[kind] > 0) return [];
   let timer: NodeJS.Timeout | undefined;
   let settled = false;
   let timedOut = false;
   const pending = Promise.resolve().then(() => state.lookup(host)).then((found) => found, () => [] as string[]).finally(() => {
     settled = true;
-    if (timedOut) hungLookups--;
+    if (timedOut) hungLookups[kind]--;
   });
   const timeout = new Promise<readonly string[]>((done) => {
     timer = setTimeout(() => {
       if (!settled) {
         timedOut = true;
-        hungLookups++;
+        hungLookups[kind]++;
       }
       done([]);
     }, timeoutMs);
@@ -4230,9 +4232,7 @@ async function addresses(host: string, state: State, lookup = true): Promise<rea
   const cached = state.addresses.get(host);
   if (cached !== undefined) return cached;
   const remaining = state.deadline - state.now();
-  // A reserve lookup starts only with a full DNS timeout left, so one it cuts short never holds up a transfer's.
-  const found = remaining > (state.reserve ? DNS_TIMEOUT_MS - 1 : 0)
-    ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
+  const found = remaining > 0 ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
   state.addresses.set(host, found);
   return found;
 }
