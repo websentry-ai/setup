@@ -555,6 +555,19 @@ test("a hanging lookup is cut off, the turn ends on time, and a spent budget run
   assert.deepEqual([calls.length, lookups], [0, 0]);
 });
 
+test("a place with no direction leaves half the turn's lookup budget to a transfer", async () => {
+  // Less than half the budget is left after the first reading, so the plain ssh host is not looked up and the copy is.
+  const calls: string[][] = [];
+  let reads = 0;
+  const now = () => (reads++ === 0 ? 0 : 600);
+  const found = await transfer("ssh web1 uptime; scp -F cfg f prod:/tmp", repo(), { execFile: fakeSsh(calls), budgetMs: 1_000, now });
+  assert.deepEqual(found?.endpoints, [
+    { host: "web1", resolved_host: "web1", address: "unresolved" },
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
+  ]);
+  assert.deepEqual(calls.map((call) => call.at(-1)), ["prod"]);
+});
+
 test("only ssh -G is ever run, a call that never ran is not resolved, and errors return what resolved", async () => {
   const calls: string[][] = [];
   const found = await resolveTransfers(

@@ -349,6 +349,9 @@ interface State {
   /** The resolver's search suffixes once read, and the full name each name without a dot was completed to. */
   search?: readonly string[];
   completed: Map<string, string>;
+  /** The turn's wall-clock budget, and the state a place with no direction is looked up in. */
+  budget: number;
+  aside?: State;
 }
 
 type Env = Record<string, string>;
@@ -358,6 +361,14 @@ type Raw = [
   direction: string, destination: string, sshOptions: string[] | undefined, dial?: Dial | undefined,
   proxied?: boolean | "rerouted",
 ];
+
+/** The state a place with no direction is looked up in: caches of its own, and a deadline that leaves half the turn's
+ *  budget to transfers that moved data. */
+function asideState(state: State): State {
+  state.aside ??= { ...state, sshHosts: new Map(), addresses: new Map(), completed: new Map(), search: undefined };
+  return Object.assign(state.aside, { turnText: state.turnText, callText: state.callText,
+    deadline: state.deadline - state.budget / 2 });
+}
 
 /** Run one allowlisted lookup within its timeout and the turn's budget, less keepMs; undefined when refused, slow or
  *  failing. ssh -G is checked here, and reads only the vetted copy of its configs made here, so no call reaches it
@@ -4354,7 +4365,7 @@ async function transferOf(
       // Places with no direction fill a limit of their own, so they can't crowd out a transfer that moved data.
       const undirected = !read[0];
       if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
-      const one = await endpoint(read, call.cwd, state, sure && call.unsure !== true);
+      const one = await endpoint(read, call.cwd, undirected ? asideState(state) : state, sure && call.unsure !== true);
       if (one !== undefined && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
         aside.push(undirected);
@@ -4416,6 +4427,7 @@ export async function resolveShellFacts(
       env: opts.env ?? process.env,
       now,
       deadline: now() + (opts.budgetMs ?? TURN_BUDGET_MS),
+      budget: opts.budgetMs ?? TURN_BUDGET_MS,
       home: opts.home ?? accountHome(),
       sshHosts: new Map(),
       addresses: new Map(),

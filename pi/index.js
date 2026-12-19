@@ -2671,6 +2671,14 @@ var ADDRESS_KINDS = [
   ["link_local", ["169.254.0.0/16", "fe80::/10"]],
   ["cgnat", ["100.64.0.0/10"]]
 ];
+function asideState(state) {
+  state.aside ??= { ...state, sshHosts: /* @__PURE__ */ new Map(), addresses: /* @__PURE__ */ new Map(), completed: /* @__PURE__ */ new Map(), search: void 0 };
+  return Object.assign(state.aside, {
+    turnText: state.turnText,
+    callText: state.callText,
+    deadline: state.deadline - state.budget / 2
+  });
+}
 async function run(argv, state, keepMs = 0) {
   let folder;
   try {
@@ -5895,7 +5903,7 @@ async function transferOf(command2, cwd, state, sure = true) {
       const read = PS_STORED in call.env ? ["", raw[1], raw[2], raw[3], raw[4]] : raw;
       const undirected = !read[0];
       if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
-      const one = await endpoint(read, call.cwd, state, sure && call.unsure !== true);
+      const one = await endpoint(read, call.cwd, undirected ? asideState(state) : state, sure && call.unsure !== true);
       if (one !== void 0 && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
         aside.push(undirected);
@@ -5928,6 +5936,7 @@ async function resolveShellFacts(calls, cwd, opts = {}) {
       env: opts.env ?? process.env,
       now,
       deadline: now() + (opts.budgetMs ?? TURN_BUDGET_MS),
+      budget: opts.budgetMs ?? TURN_BUDGET_MS,
       home: opts.home ?? accountHome(),
       sshHosts: /* @__PURE__ */ new Map(),
       addresses: /* @__PURE__ */ new Map(),

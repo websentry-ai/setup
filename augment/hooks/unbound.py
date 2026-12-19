@@ -4397,6 +4397,15 @@ def _transfer_deadline(state: Dict) -> float:
     return state.setdefault('deadline', time.monotonic() + state.get('budget', _TRANSFER_TURN_BUDGET))
 
 
+def _transfer_aside_state(state: Dict) -> Dict:
+    """The state a place with no direction is looked up in: a cache of its own, and a deadline that leaves half the
+    turn's budget to transfers that moved data."""
+    aside = state.setdefault('aside', {})
+    aside.update(turn_text=state.get('turn_text', ''), call_text=state.get('call_text', ''),
+                 deadline=_transfer_deadline(state) - state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
+    return aside
+
+
 def _transfer_executable(name: str) -> Optional[str]:
     """The program's absolute path from PATH's absolute folders; Windows would otherwise run a copy planted in this
     process's working folder first, whatever folder the child is given. None when there is none."""
@@ -7956,7 +7965,8 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                 # Places with no direction fill a limit of their own, so they can't crowd out a transfer that moved data.
                 if aside.count(not raw[0]) >= _TRANSFER_MAX_ENDPOINTS:
                     continue
-                endpoint = _transfer_endpoint(raw, call_cwd, state, sure and not unsure)
+                lookups = _transfer_aside_state(state) if not raw[0] else state
+                endpoint = _transfer_endpoint(raw, call_cwd, lookups, sure and not unsure)
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
                     aside.append(not raw[0])
