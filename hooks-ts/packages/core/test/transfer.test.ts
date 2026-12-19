@@ -576,6 +576,32 @@ test("a place with no direction leaves half the turn's lookup budget to a transf
     { host: "prod", resolved_host: "203.0.113.9", address: "public" },
   ]);
   assert.equal(again.length, 1);
+  // An answer the turn settles later replaces one the reserve cut short.
+  let reads3 = 0;
+  const late = () => (reads3++ === 0 ? 0 : 600);
+  const settled = await transfer("ssh -F cfg prod uptime; scp -F cfg f prod:/tmp; ssh -F cfg prod df", repo(),
+    { execFile: fakeSsh(), budgetMs: 1_000, now: late });
+  assert.deepEqual(settled?.endpoints, [
+    { host: "prod", resolved_host: "prod", address: "unresolved" },
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
+    { host: "prod", resolved_host: "203.0.113.9", address: "public" },
+  ]);
+});
+
+test("a lookup cut short by the reserve never stops a later transfer's lookup", async () => {
+  // 20 ms are left for web1, whose lookup takes 100 ms; files.example still resolves with the turn's own budget.
+  let reads = 0;
+  const now = () => (reads++ === 0 ? 0 : 480);
+  const lookup: LookupLike = async (host) => {
+    if (host === "web1") {
+      await sleep(100);
+      return [];
+    }
+    return host === "files.example" ? ["93.184.216.34"] : [];
+  };
+  const found = await transfer("ssh web1 uptime; curl -T f https://files.example/up", "/", { execFile: fakeSsh(), lookup, budgetMs: 1_000, now });
+  assert.deepEqual(found?.endpoints.at(-1), { direction: "out", host: "files.example", resolved_host: "files.example", address: "public" });
+  await sleep(150);
 });
 
 test("only ssh -G is ever run, a call that never ran is not resolved, and errors return what resolved", async () => {

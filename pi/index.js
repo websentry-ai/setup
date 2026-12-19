@@ -2678,9 +2678,9 @@ function asideState(state) {
     [state.addresses, aside.addresses],
     [state.completed, aside.completed]
   ]) {
-    for (const [key, value] of from) if (!to.has(key)) to.set(key, value);
+    for (const [key, value] of from) to.set(key, value);
   }
-  aside.search ??= state.search;
+  if (state.search !== void 0) aside.search = state.search;
   return Object.assign(aside, {
     turnText: state.turnText,
     callText: state.callText,
@@ -5782,7 +5782,7 @@ async function resolveAddresses(host, timeoutMs, state) {
   });
   const timeout = new Promise((done) => {
     timer = setTimeout(() => {
-      if (!settled) {
+      if (!settled && timeoutMs >= DNS_TIMEOUT_MS) {
         timedOut = true;
         hungLookups++;
       }

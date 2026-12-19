@@ -368,9 +368,9 @@ function asideState(state: State): State {
   const aside = state.aside ??= { ...state, sshHosts: new Map(), addresses: new Map(), completed: new Map(), search: undefined };
   for (const [from, to] of [[state.sshHosts, aside.sshHosts], [state.addresses, aside.addresses],
     [state.completed, aside.completed]] as [Map<string, unknown>, Map<string, unknown>][]) {
-    for (const [key, value] of from) if (!to.has(key)) to.set(key, value);
+    for (const [key, value] of from) to.set(key, value);
   }
-  aside.search ??= state.search;
+  if (state.search !== undefined) aside.search = state.search;
   return Object.assign(aside, { turnText: state.turnText, callText: state.callText,
     deadline: state.deadline - state.budget / 2 });
 }
@@ -4206,7 +4206,8 @@ async function resolveAddresses(host: string, timeoutMs: number, state: State): 
   });
   const timeout = new Promise<readonly string[]>((done) => {
     timer = setTimeout(() => {
-      if (!settled) {
+      // Only a lookup that outlasts the full DNS timeout counts as hung, not one cut short by a nearer deadline.
+      if (!settled && timeoutMs >= DNS_TIMEOUT_MS) {
         timedOut = true;
         hungLookups++;
       }

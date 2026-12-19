@@ -31,7 +31,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = 'b56e2014c211a6811c5f263099e27ffe7e52d0d6cf77ed4fa24da634e8e85977'
+BLOCK_SHA256 = 'c2177d71305c9ca09f4c1995c6e5fba8538f731e8c140dc2c9922d7f1187d0da'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -1372,6 +1372,12 @@ class TimeLimitTests(TransferTestCase):
                 self.assertEqual(transfer['endpoints'], [_endpoint('out', 'prod', 'private', '10.0.4.12'),
                                                          _endpoint('', 'prod', 'private', '10.0.4.12')])
                 self.assertEqual(len(self.ssh_calls()), 1)
+                # An answer the turn settles later replaces one the reserve cut short.
+                transfer = hook._transfer('ssh prod uptime; scp f prod:/tmp; ssh prod df', self.repo,
+                                          {'budget': 2.0, 'deadline': time.monotonic() + 0.9})
+                self.assertEqual(transfer['endpoints'], [_endpoint('', 'prod', 'unresolved'),
+                                                         _endpoint('out', 'prod', 'private', '10.0.4.12'),
+                                                         _endpoint('', 'prod', 'private', '10.0.4.12')])
 
     def test_a_failed_or_refused_ssh_lookup_never_falls_back_to_dns(self):
         # The config sends example.com elsewhere, so looking up the alias itself would classify the wrong host.
