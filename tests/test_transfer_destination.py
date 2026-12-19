@@ -31,7 +31,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = 'c49f222e170d2f4da8b90c509185614a6e5d1534218da27d1c7485d50a846b79'
+BLOCK_SHA256 = '4598803beb31ae5b6b85f68f8d4b441bf96e4da274efd57fae0d8f5396fed615'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -484,6 +484,10 @@ class SshPipeTests(TransferTestCase):
         self.assert_endpoints('ssh prod "systemctl restart app"', [_endpoint('', 'prod', 'private', '10.0.4.12')],
                               tool='ssh')
         self.assertEqual(self.ssh_calls()[0]['argv'], ['-G', '-F', '<vetted>', '--', 'prod'])
+
+    def test_many_plain_ssh_hosts_never_crowd_out_a_file_sent_after_them(self):
+        command = '; '.join(f'ssh h{n} uptime' for n in range(11)) + '; scp secrets.env prod:/tmp'
+        self.assert_hosts(command, [('', f'h{n}') for n in range(9)] + [('out', 'prod')])
 
 
 class NetcatAndSocatTests(TransferTestCase):

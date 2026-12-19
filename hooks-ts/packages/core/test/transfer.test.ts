@@ -623,6 +623,12 @@ test("a function written name () is only defined, not run", async () => {
   ]) assert.deepEqual(await hosts(command), [["in", "actual.example"]], command);
 });
 
+test("many plain ssh hosts never crowd out a file sent after them", async () => {
+  const command = Array.from({ length: 11 }, (_, n) => `ssh h${n} uptime`).join("; ") + "; scp secrets.env prod:/tmp";
+  const expected: [string, string][] = [...Array.from({ length: 9 }, (_, n): [string, string] => ["", `h${n}`]), ["out", "prod"]];
+  assert.deepEqual(await hosts(command), expected);
+});
+
 test("a compound's pipes and redirections reach the commands inside it", async () => {
   const cases: [string, [string, string][]][] = [
     ["tar c . | (ssh prod 'tar x -C /srv')", [["out", "prod"]]],

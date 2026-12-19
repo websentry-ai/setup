@@ -4338,7 +4338,7 @@ async function transferOf(
 ): Promise<Transfer | undefined> {
   state.callText = command;
   const endpoints: TransferEndpoint[] = [];
-  const stored: boolean[] = [];
+  const aside: boolean[] = [];
   const tools: string[] = [];
   let calls: Call[];
   try {
@@ -4349,22 +4349,23 @@ async function transferOf(
   for (const call of calls) {
     const found = parse(call, state.env, state);
     for (const raw of found?.[1] ?? []) {
-      // Blocks that may never run fill a limit of their own, so they can't crowd out a transfer that ran.
-      if (stored.filter((s) => s === PS_STORED in call.env).length >= MAX_ENDPOINTS) break;
       // A script block only stored may never run: no direction.
       const read: Raw = PS_STORED in call.env ? ["", raw[1], raw[2], raw[3], raw[4]] : raw;
+      // Places with no direction fill a limit of their own, so they can't crowd out a transfer that moved data.
+      const undirected = !read[0];
+      if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
       const one = await endpoint(read, call.cwd, state, sure && call.unsure !== true);
       if (one !== undefined && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
-        stored.push(PS_STORED in call.env);
+        aside.push(undirected);
         tools.push(found?.[0] as string);
       }
     }
   }
   while (endpoints.length > MAX_ENDPOINTS) {
-    const last = stored.lastIndexOf(true);
+    const last = aside.lastIndexOf(true);
     endpoints.splice(last, 1);
-    stored.splice(last, 1);
+    aside.splice(last, 1);
     tools.splice(last, 1);
   }
   return tools[0] === undefined ? undefined : { tool: tools[0], endpoints };

@@ -5881,7 +5881,7 @@ async function endpoint(raw, cwd, state, sure = true) {
 async function transferOf(command2, cwd, state, sure = true) {
   state.callText = command2;
   const endpoints = [];
-  const stored = [];
+  const aside = [];
   const tools = [];
   let calls;
   try {
@@ -5892,20 +5892,21 @@ async function transferOf(command2, cwd, state, sure = true) {
   for (const call of calls) {
     const found = parse(call, state.env, state);
     for (const raw of found?.[1] ?? []) {
-      if (stored.filter((s) => s === PS_STORED in call.env).length >= MAX_ENDPOINTS) break;
       const read = PS_STORED in call.env ? ["", raw[1], raw[2], raw[3], raw[4]] : raw;
+      const undirected = !read[0];
+      if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
       const one = await endpoint(read, call.cwd, state, sure && call.unsure !== true);
       if (one !== void 0 && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
-        stored.push(PS_STORED in call.env);
+        aside.push(undirected);
         tools.push(found?.[0]);
       }
     }
   }
   while (endpoints.length > MAX_ENDPOINTS) {
-    const last = stored.lastIndexOf(true);
+    const last = aside.lastIndexOf(true);
     endpoints.splice(last, 1);
-    stored.splice(last, 1);
+    aside.splice(last, 1);
     tools.splice(last, 1);
   }
   return tools[0] === void 0 ? void 0 : { tool: tools[0], endpoints };
