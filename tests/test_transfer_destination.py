@@ -31,7 +31,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = 'ce737d5701a2616a8364bb4eb55388ab0c25df9563aa5ed132129ee311aa8e37'
+BLOCK_SHA256 = 'c49f222e170d2f4da8b90c509185614a6e5d1534218da27d1c7485d50a846b79'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -468,14 +468,22 @@ class SshPipeTests(TransferTestCase):
             'tar c . | ssh prod "tar x -C /srv"': [('out', 'prod')],
             "ssh prod 'cat /etc/passwd' > passwd.txt": [('in', 'prod')],
             "ssh prod 'tar c /srv' | tar x": [('in', 'prod')],
-            'ssh prod uptime': [],
-            'ssh prod uptime > /dev/null': [],
-            'ssh -N -L 8080:localhost:80 prod': [],
+            'ssh prod uptime': [('', 'prod')],
+            'ssh prod uptime > /dev/null': [('', 'prod')],
+            'ssh -n prod uptime < f': [('', 'prod')],
+            'ssh -N -L 8080:localhost:80 prod': [('', 'prod')],
+            'ssh -G prod': [],
+            'ssh -O check prod': [],
         }
         for command, expected in cases.items():
             self.assert_hosts(command, expected)
         self.assert_endpoints("ssh prod 'cat > f' < secrets.env", [_endpoint('out', 'prod', 'private', '10.0.4.12')],
                               tool='ssh')
+
+    def test_a_plain_ssh_command_reports_the_address_its_nickname_resolves_to(self):
+        self.assert_endpoints('ssh prod "systemctl restart app"', [_endpoint('', 'prod', 'private', '10.0.4.12')],
+                              tool='ssh')
+        self.assertEqual(self.ssh_calls()[0]['argv'], ['-G', '-F', '<vetted>', '--', 'prod'])
 
 
 class NetcatAndSocatTests(TransferTestCase):
@@ -559,7 +567,7 @@ class PowerShellTests(TransferTestCase):
             "tar c . | { cd /tmp && ssh prod 'tar x'; }": [('out', 'prod')],
             'if true; then nc example.com 80; fi < request.txt': [('out', 'example.com')],
             "case x in *) ssh prod 'tar c /srv';; esac | tar x": [('in', 'prod')],
-            "echo $(ssh prod 'cat f') > out.txt": [],
+            "echo $(ssh prod 'cat f') > out.txt": [('', 'prod')],
         }
         for command, expected in cases.items():
             self.assert_hosts(command, expected)

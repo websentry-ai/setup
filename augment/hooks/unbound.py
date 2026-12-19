@@ -7295,8 +7295,9 @@ def _transfer_copy(program: str, args: List[str], env: Dict) -> List[tuple]:
 
 
 def _transfer_ssh_pipe(args: List[str], sends: bool, receives: bool) -> List[tuple]:
-    """ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept. -n, -f, which implies
-    it, and a first -o StdinNull=yes keep stdin unread; ForkAfterAuthentication=yes still sends it."""
+    """ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept, and reached with no
+    direction otherwise. -n, -f, which implies it, and a first -o StdinNull=yes keep stdin unread;
+    ForkAfterAuthentication=yes still sends it."""
     switches = set()
     operands, options = _transfer_ssh_args('ssh', args, switches)
     # -G, -V and -Q only print, and -O check, exit, stop, forward or cancel only controls a master connection.
@@ -7305,7 +7306,8 @@ def _transfer_ssh_pipe(args: List[str], sends: bool, receives: bool) -> List[tup
             any(switch.startswith('-Q=') for switch in switches):
         return []
     sends = sends and not switches & {'-n', '-f', 'StdinNull=yes'}
-    return [(d, operands[0], options) for d, used in (('out', sends), ('in', receives)) if used]
+    moved = [(d, operands[0], options) for d, used in (('out', sends), ('in', receives)) if used]
+    return moved or [('', operands[0], options)]
 
 
 def _transfer_netcat(args: List[str], sends: bool, ncat: bool = False) -> List[tuple]:

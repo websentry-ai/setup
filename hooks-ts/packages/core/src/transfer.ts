@@ -3597,8 +3597,9 @@ function copy(name: string, args: string[], env: Env, processEnv: Record<string,
   return out;
 }
 
-/** ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept. -n, -f, which implies
- *  it, and a first -o StdinNull=yes keep stdin unread; ForkAfterAuthentication=yes still sends it. */
+/** ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept, and reached with no
+ *  direction otherwise. -n, -f, which implies it, and a first -o StdinNull=yes keep stdin unread;
+ *  ForkAfterAuthentication=yes still sends it. */
 function sshPipe(args: string[], fed: boolean, receives: boolean): Raw[] {
   const switches = new Set<string>();
   const [operands, options] = sshArgs("ssh", args, switches);
@@ -3609,7 +3610,9 @@ function sshPipe(args: string[], fed: boolean, receives: boolean): Raw[] {
     [...switches].some((switch_) => switch_.startsWith("-Q="));
   if (destination === undefined || switches.has("StdinNull=bad") || inspects) return [];
   const sends = fed && !switches.has("-n") && !switches.has("-f") && !switches.has("StdinNull=yes");
-  return ([["out", sends], ["in", receives]] as const).filter(([, used]) => used).map(([d]): Raw => [d, destination, options]);
+  const moved = ([["out", sends], ["in", receives]] as const).filter(([, used]) => used)
+    .map(([d]): Raw => [d, destination, options]);
+  return moved.length ? moved : [["", destination, options]];
 }
 
 /** nc's host, sent to when stdin is fed in; ncat --proxy or nc -x resolve it remotely unless ncat --proxy-dns

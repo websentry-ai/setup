@@ -422,7 +422,7 @@ test("every tool's out and in", async () => {
     ["rsync -a prod:/a example.com:/b", [["in", "prod"], ["out", "example.com"]]],
     ["sftp -b batch.txt sftp://deploy@prod:2222/srv", [["in", "prod"]]],
     ["ssh prod 'tar c /srv' | tar x", [["in", "prod"]]],
-    ["ssh prod uptime > /dev/null", []],
+    ["ssh prod uptime > /dev/null", [["", "prod"]]],
     ["nc -w 3 example.com 80 < req.txt", [["out", "example.com"]]],
     ["netcat example.com 80", [["", "example.com"]]],
     ["nc -U /tmp/sock", []],
@@ -631,7 +631,7 @@ test("a compound's pipes and redirections reach the commands inside it", async (
     ["tar c . | { cd /tmp && ssh prod 'tar x'; }", [["out", "prod"]]],
     ["if true; then nc example.com 80; fi < request.txt", [["out", "example.com"]]],
     ["case x in *) ssh prod 'tar c /srv';; esac | tar x", [["in", "prod"]]],
-    ["echo $(ssh prod 'cat f') > out.txt", []],
+    ["echo $(ssh prod 'cat f') > out.txt", [["", "prod"]]],
   ];
   for (const [command, expected] of cases) assert.deepEqual(await hosts(command), expected, command);
   const dir = repo();
