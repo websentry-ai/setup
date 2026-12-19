@@ -362,11 +362,16 @@ type Raw = [
   proxied?: boolean | "rerouted",
 ];
 
-/** The state a place with no direction is looked up in: caches of its own, and a deadline that leaves half the turn's
- *  budget to transfers that moved data. */
+/** The state a place with no direction is looked up in: the turn's settled lookups, caches of its own for the rest,
+ *  and a deadline that leaves half the turn's budget to transfers that moved data. */
 function asideState(state: State): State {
-  state.aside ??= { ...state, sshHosts: new Map(), addresses: new Map(), completed: new Map(), search: undefined };
-  return Object.assign(state.aside, { turnText: state.turnText, callText: state.callText,
+  const aside = state.aside ??= { ...state, sshHosts: new Map(), addresses: new Map(), completed: new Map(), search: undefined };
+  for (const [from, to] of [[state.sshHosts, aside.sshHosts], [state.addresses, aside.addresses],
+    [state.completed, aside.completed]] as [Map<string, unknown>, Map<string, unknown>][]) {
+    for (const [key, value] of from) if (!to.has(key)) to.set(key, value);
+  }
+  aside.search ??= state.search;
+  return Object.assign(aside, { turnText: state.turnText, callText: state.callText,
     deadline: state.deadline - state.budget / 2 });
 }
 

@@ -566,6 +566,16 @@ test("a place with no direction leaves half the turn's lookup budget to a transf
     { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
   ]);
   assert.deepEqual(calls.map((call) => call.at(-1)), ["prod"]);
+  // A host the turn already resolved keeps its answer, and ssh -G runs for it once.
+  const again: string[][] = [];
+  let ticks = 0;
+  const later = () => (ticks++ === 0 ? 0 : 600);
+  const both = await transfer("scp -F cfg f prod:/tmp; ssh -F cfg prod uptime", repo(), { execFile: fakeSsh(again), budgetMs: 1_000, now: later });
+  assert.deepEqual(both?.endpoints, [
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
+    { host: "prod", resolved_host: "203.0.113.9", address: "public" },
+  ]);
+  assert.equal(again.length, 1);
 });
 
 test("only ssh -G is ever run, a call that never ran is not resolved, and errors return what resolved", async () => {

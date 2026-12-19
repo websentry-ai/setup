@@ -2672,8 +2672,16 @@ var ADDRESS_KINDS = [
   ["cgnat", ["100.64.0.0/10"]]
 ];
 function asideState(state) {
-  state.aside ??= { ...state, sshHosts: /* @__PURE__ */ new Map(), addresses: /* @__PURE__ */ new Map(), completed: /* @__PURE__ */ new Map(), search: void 0 };
-  return Object.assign(state.aside, {
+  const aside = state.aside ??= { ...state, sshHosts: /* @__PURE__ */ new Map(), addresses: /* @__PURE__ */ new Map(), completed: /* @__PURE__ */ new Map(), search: void 0 };
+  for (const [from, to] of [
+    [state.sshHosts, aside.sshHosts],
+    [state.addresses, aside.addresses],
+    [state.completed, aside.completed]
+  ]) {
+    for (const [key, value] of from) if (!to.has(key)) to.set(key, value);
+  }
+  aside.search ??= state.search;
+  return Object.assign(aside, {
     turnText: state.turnText,
     callText: state.callText,
     deadline: state.deadline - state.budget / 2
