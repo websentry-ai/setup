@@ -2671,6 +2671,35 @@ var ADDRESS_KINDS = [
   ["link_local", ["169.254.0.0/16", "fe80::/10"]],
   ["cgnat", ["100.64.0.0/10"]]
 ];
+function asideState(state) {
+  const aside = state.aside ??= {
+    ...state,
+    sshHosts: /* @__PURE__ */ new Map(),
+    addresses: /* @__PURE__ */ new Map(),
+    completed: /* @__PURE__ */ new Map(),
+    search: void 0,
+    reserve: true
+  };
+  for (const [key, value] of state.sshHosts) if (value[0]) aside.sshHosts.set(key, value);
+  for (const [key, value] of state.addresses) if (value.length) aside.addresses.set(key, value);
+  for (const [key, value] of state.completed) if (value !== key) aside.completed.set(key, value);
+  if (state.search?.length) aside.search = state.search;
+  return Object.assign(aside, {
+    turnText: state.turnText,
+    callText: state.callText,
+    deadline: state.deadline - state.budget / 2
+  });
+}
+function shareBack(state) {
+  const aside = state.aside;
+  if (aside === void 0) return;
+  for (const [key, value] of aside.sshHosts) if (value[0] && !state.sshHosts.get(key)?.[0]) state.sshHosts.set(key, value);
+  for (const [key, value] of aside.addresses) if (value.length && !state.addresses.get(key)?.length) state.addresses.set(key, value);
+  for (const [key, value] of aside.completed) {
+    if (value !== key && (state.completed.get(key) ?? key) === key) state.completed.set(key, value);
+  }
+  if (aside.search?.length && !state.search?.length) state.search = aside.search;
+}
 async function run(argv, state, keepMs = 0) {
   let folder;
   try {
@@ -5277,7 +5306,8 @@ function sshPipe(args, fed, receives) {
   const inspects = switches.has("-G") || switches.has("-V") || controls.some((c) => switches.has(c)) || [...switches].some((switch_) => switch_.startsWith("-Q="));
   if (destination === void 0 || switches.has("StdinNull=bad") || inspects) return [];
   const sends = fed && !switches.has("-n") && !switches.has("-f") && !switches.has("StdinNull=yes");
-  return [["out", sends], ["in", receives]].filter(([, used]) => used).map(([d]) => [d, destination, options]);
+  const moved = [["out", sends], ["in", receives]].filter(([, used]) => used).map(([d]) => [d, destination, options]);
+  return moved.length ? moved : [["", destination, options]];
 }
 function netcat(args, sends, ncat = false) {
   const positional = [];
@@ -5752,22 +5782,23 @@ function kindOf(raw) {
   for (const [kind, list] of KIND_LISTS) if (list.check(address, family)) return kind;
   return "public";
 }
-var hungLookups = 0;
+var hungLookups = { main: 0, reserve: 0 };
 var systemLookup = async (host) => (await dnsLookup(host, { all: true, verbatim: true })).map((entry) => entry.address);
 async function resolveAddresses(host, timeoutMs, state) {
-  if (hungLookups > 0) return [];
+  const kind = state.reserve ? "reserve" : "main";
+  if (hungLookups[kind] > 0) return [];
   let timer;
   let settled = false;
   let timedOut = false;
   const pending = Promise.resolve().then(() => state.lookup(host)).then((found) => found, () => []).finally(() => {
     settled = true;
-    if (timedOut) hungLookups--;
+    if (timedOut) hungLookups[kind]--;
   });
   const timeout = new Promise((done) => {
     timer = setTimeout(() => {
       if (!settled) {
         timedOut = true;
-        hungLookups++;
+        hungLookups[kind]++;
       }
       done([]);
     }, timeoutMs);
@@ -5880,7 +5911,7 @@ async function endpoint(raw, cwd, state, sure = true) {
 async function transferOf(command2, cwd, state, sure = true) {
   state.callText = command2;
   const endpoints = [];
-  const stored = [];
+  const aside = [];
   const tools = [];
   let calls;
   try {
@@ -5891,23 +5922,26 @@ async function transferOf(command2, cwd, state, sure = true) {
   for (const call of calls) {
     const found = parse(call, state.env, state);
     for (const raw of found?.[1] ?? []) {
-      if (stored.filter((s) => s === PS_STORED in call.env).length >= MAX_ENDPOINTS) break;
       const read = PS_STORED in call.env ? ["", raw[1], raw[2], raw[3], raw[4]] : raw;
-      const one = await endpoint(read, call.cwd, state, sure && call.unsure !== true);
+      const undirected = !read[0];
+      if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
+      const one = await endpoint(read, call.cwd, undirected ? asideState(state) : state, sure && call.unsure !== true);
+      if (undirected) shareBack(state);
       if (one !== void 0 && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
-        stored.push(PS_STORED in call.env);
+        aside.push(undirected);
         tools.push(found?.[0]);
       }
     }
   }
   while (endpoints.length > MAX_ENDPOINTS) {
-    const last = stored.lastIndexOf(true);
+    const last = aside.lastIndexOf(true);
     endpoints.splice(last, 1);
-    stored.splice(last, 1);
+    aside.splice(last, 1);
     tools.splice(last, 1);
   }
-  return tools[0] === void 0 ? void 0 : { tool: tools[0], endpoints };
+  const lead = Math.max(aside.indexOf(false), 0);
+  return tools[0] === void 0 ? void 0 : { tool: tools[lead], endpoints };
 }
 var SHELL_TOOLS = /* @__PURE__ */ new Set(["bash", "powershell"]);
 var NEVER_RAN = /* @__PURE__ */ new Set(["deny", "unavailable"]);
@@ -5926,6 +5960,7 @@ async function resolveShellFacts(calls, cwd, opts = {}) {
       env: opts.env ?? process.env,
       now,
       deadline: now() + (opts.budgetMs ?? TURN_BUDGET_MS),
+      budget: opts.budgetMs ?? TURN_BUDGET_MS,
       home: opts.home ?? accountHome(),
       sshHosts: /* @__PURE__ */ new Map(),
       addresses: /* @__PURE__ */ new Map(),

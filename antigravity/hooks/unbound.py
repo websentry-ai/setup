@@ -415,7 +415,8 @@ def curl_with_auth(auth_headers: List[str], curl_args: List[str], *,
             except OSError:
                 pass
             return None
-        cmd = ["curl", *curl_args, "-H", f"@{tmp_path}"]
+        # Header first: anything after a caller's "--" is a URL to curl, not an option.
+        cmd = ["curl", "-H", f"@{tmp_path}", *curl_args]
         return subprocess.run(cmd, input=input, capture_output=True, timeout=timeout)
     finally:
         try:
@@ -2899,6 +2900,82 @@ def _github_remote_path(remote_url: Optional[str]) -> Optional[str]:
     return None
 
 
+_GIT_HOST_RE = re.compile(r'[a-z0-9_.-]+|\[[0-9a-f:.]+\]')
+_GIT_SITES = frozenset({'github.com', 'gitlab.com', 'bitbucket.org'})
+# The port-443 SSH endpoints of those sites, which name the site itself.
+_GIT_SITE_SSH = {'ssh.github.com': 'github.com', 'altssh.gitlab.com': 'gitlab.com',
+                 'altssh.bitbucket.org': 'bitbucket.org'}
+
+
+def _ssh_config_hostname(alias: str, path: Optional[str] = None, seen: Optional[set] = None) -> Optional[str]:
+    """The HostName ~/.ssh/config gives `alias`, read without running ssh; '' when it is unusable, None when unset."""
+    import fnmatch
+    import glob
+    ssh_dir = os.path.join(os.path.expanduser('~'), '.ssh')
+    path = path or os.path.join(ssh_dir, 'config')
+    # Each file is read once, and at most 32 per lookup, however the Includes nest or repeat.
+    seen = set() if seen is None else seen
+    key = os.path.normcase(os.path.abspath(path))
+    if key in seen or len(seen) >= 32:
+        return None
+    seen.add(key)
+    try:
+        # A regular file only, and only its start: a pipe or device matched by an Include must not hang the hook.
+        if not os.path.isfile(path):
+            return None
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            lines = handle.read(262144).splitlines()
+    except OSError:
+        return None
+    applies = True
+    for line in lines:
+        parts = re.split(r'\s*=\s*|\s+', re.sub(r'\s+#.*$', '', line.strip()), maxsplit=1)
+        key, value = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else '')
+        if not key or key.startswith('#'):
+            continue
+        if key == 'host':
+            patterns = value.lower().split()
+            applies = any(fnmatch.fnmatchcase(alias, p) for p in patterns if not p.startswith('!')) and not any(
+                fnmatch.fnmatchcase(alias, p[1:]) for p in patterns if p.startswith('!'))
+        elif key == 'match':
+            # Only `Match all` is evaluated; any other condition never decides the name.
+            applies = value.lower() == 'all'
+        elif applies and key == 'include':
+            for pattern in value.split():
+                pattern = os.path.expanduser(pattern.strip('"'))
+                for included in sorted(glob.glob(pattern if os.path.isabs(pattern) else os.path.join(ssh_dir, pattern))):
+                    found = _ssh_config_hostname(alias, included, seen)
+                    if found is not None:
+                        return found
+        elif applies and key == 'hostname':
+            # ssh takes the first value it reads; a name it would not send as a plain host is not guessed at.
+            name = value.strip('"').replace('%h', alias).lower()
+            return name if _GIT_HOST_RE.fullmatch(name) else ''
+    return None
+
+
+def _git_host(remote_url: Optional[str]) -> Optional[str]:
+    """Lowercased host of a remote URL without its login or port; None when it names no plain host."""
+    # A Windows path such as C:/src/x.git or a file:// URL is a local origin, and `helper::address` names a transport.
+    if re.match(r'\s*(?:[A-Za-z]:[\\/]|file:|[\w+.-]+::)', remote_url or '', re.IGNORECASE):
+        return None
+    host = re.sub(r':\d*$', '', _remote_host(remote_url) or '').rstrip('.')
+    if not _GIT_HOST_RE.fullmatch(host):
+        return None
+    url = (remote_url or '').strip()
+    # An SSH alias such as git@github-work: reports the site its HostName names, but only a public site, so one server
+    # keeps one name and no private address from the config is sent.
+    if host not in _GIT_SITES and ('://' not in url or url.lower().startswith(('ssh://', 'git+ssh://', 'ssh+git://'))):
+        # A broken ssh config only costs the host, never the project or pushes around it.
+        try:
+            mapped = (_ssh_config_hostname(host) or '').rstrip('.')
+        except Exception:
+            mapped = ''
+        if _GIT_SITE_SSH.get(mapped, mapped) in _GIT_SITES:
+            host = mapped
+    return _GIT_SITE_SSH.get(host, host)
+
+
 def _git_origin_url(cwd: str) -> Optional[str]:
     """Origin's URL, else None; raises only if git cannot run, so callers fail open."""
     result = subprocess.run(
@@ -2924,9 +3001,9 @@ def _remote_host(remote_url: Optional[str]) -> Optional[str]:
     return host.lower() or None
 
 
-def _get_git_origin_org_repo(cwd: str) -> tuple:
+def _get_git_origin_org_repo(cwd: str, url: Optional[str] = None) -> tuple:
     """Lowercased (org, repo) of `cwd`'s origin; git failure propagates upward."""
-    url = _git_origin_url(cwd)
+    url = _git_origin_url(cwd) if url is None else url
     if not url or not _remote_host(url):
         return (None, None)
     path = _github_remote_path(url)
@@ -2942,15 +3019,16 @@ def _get_git_origin_org_repo(cwd: str) -> tuple:
     repo = _strip_git_suffix(parts[1]).lower()
     return (org or None, repo or None)
 
-def _get_project(cwd: Optional[str]) -> Optional[str]:
-    """Lowercased "<org>/<repo>" for `cwd`'s origin, for analytics; never raises."""
+def _get_project_host(cwd: Optional[str]) -> tuple:
+    """(lowercased "<org>/<repo>", its origin's host) for `cwd`, for analytics; (None, None) when unresolved, never raises."""
     try:
         if not cwd:
-            return None
-        org, repo = _get_git_origin_org_repo(cwd)
-        return f"{org}/{repo}" if org and repo else None
+            return None, None
+        url = _git_origin_url(cwd)
+        org, repo = _get_git_origin_org_repo(cwd, url or '')
+        return (f"{org}/{repo}", _git_host(url)) if org and repo else (None, None)
     except Exception:
-        return None
+        return None, None
 
 
 def _git_branch(root: Optional[str]) -> Optional[str]:
@@ -3139,8 +3217,8 @@ def _next_shell_dir(command: str, shell_dir: Optional[str]) -> Optional[str]:
         return shell_dir
 
 
-def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str]]]) -> tuple:
-    """Per-call (project, branch, shell_dir) for a tool call, cached per repo root; (None, None, shell_dir) when nothing resolves."""
+def _repo_and_host_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """Per-call (project, branch, host, shell_dir) for a tool call, cached per repo root; (None, None, None, shell_dir) when nothing resolves."""
     try:
         tool_input = tool_input or {}
         candidates = []
@@ -3167,14 +3245,20 @@ def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], she
             if not root:
                 continue
             if root not in root_projects:
-                project = _get_project(root)
-                root_projects[root] = (project, _git_branch(root) if project else None)
-            project, branch = root_projects[root]
+                project, host = _get_project_host(root)
+                root_projects[root] = (project, _git_branch(root) if project else None, host)
+            project, branch, host = root_projects[root]
             if project:
-                return project, branch, shell_dir
-        return None, None, shell_dir
+                return project, branch, host, shell_dir
+        return None, None, None, shell_dir
     except Exception:
-        return None, None, shell_dir
+        return None, None, None, shell_dir
+
+
+def _repo_for_tool_use(tool_name: Optional[str], tool_input: Optional[Dict], shell_dir: Optional[str], root_projects: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]) -> tuple:
+    """Per-call (project, branch, shell_dir), the shape setup scripts from before the host was added unpack."""
+    project, branch, _host, shell_dir = _repo_and_host_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
+    return project, branch, shell_dir
 
 
 # --- Bash calls in scope for the repo gate: a segment runs a git write subcommand or writes the working tree; anything unclassifiable is not gated ---
@@ -4162,6 +4246,23 @@ _TRANSFER_ADDRESS_KINDS = (
 def _transfer_deadline(state: Dict) -> float:
     """When this turn's lookups must stop; a caller may seed a shorter budget in state."""
     return state.setdefault('deadline', time.monotonic() + state.get('budget', _TRANSFER_TURN_BUDGET))
+
+
+def _transfer_settled(key, value) -> bool:
+    """Whether a cached lookup is an answer the turn's two states can share: a hostname, addresses or a completed name."""
+    kind = key[0] if isinstance(key, tuple) else key
+    return bool(kind == 'ssh' and value and value[0] or kind in ('address', 'search') and value
+                or kind == 'completed' and value is not None and value != key[1])
+
+
+def _transfer_aside_state(state: Dict) -> Dict:
+    """The state a place with no direction is looked up in: the turn's successful lookups, a cache of its own for the
+    rest, and a deadline that leaves half the turn's budget to transfers that moved data."""
+    aside = state.setdefault('aside', {})
+    aside.update((key, value) for key, value in state.items() if _transfer_settled(key, value))
+    aside.update(turn_text=state.get('turn_text', ''), call_text=state.get('call_text', ''),
+                 deadline=_transfer_deadline(state) - state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
+    return aside
 
 
 def _transfer_executable(name: str) -> Optional[str]:
@@ -7062,8 +7163,9 @@ def _transfer_copy(program: str, args: List[str], env: Dict) -> List[tuple]:
 
 
 def _transfer_ssh_pipe(args: List[str], sends: bool, receives: bool) -> List[tuple]:
-    """ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept. -n, -f, which implies
-    it, and a first -o StdinNull=yes keep stdin unread; ForkAfterAuthentication=yes still sends it."""
+    """ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept, and reached with no
+    direction otherwise. -n, -f, which implies it, and a first -o StdinNull=yes keep stdin unread;
+    ForkAfterAuthentication=yes still sends it."""
     switches = set()
     operands, options = _transfer_ssh_args('ssh', args, switches)
     # -G, -V and -Q only print, and -O check, exit, stop, forward or cancel only controls a master connection.
@@ -7072,7 +7174,8 @@ def _transfer_ssh_pipe(args: List[str], sends: bool, receives: bool) -> List[tup
             any(switch.startswith('-Q=') for switch in switches):
         return []
     sends = sends and not switches & {'-n', '-f', 'StdinNull=yes'}
-    return [(d, operands[0], options) for d, used in (('out', sends), ('in', receives)) if used]
+    moved = [(d, operands[0], options) for d, used in (('out', sends), ('in', receives)) if used]
+    return moved or [('', operands[0], options)]
 
 
 def _transfer_netcat(args: List[str], sends: bool, ncat: bool = False) -> List[tuple]:
@@ -7711,25 +7814,30 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
     try:
         if not isinstance(command, str) or not command.strip():
             return None
-        endpoints, stored, tools, state['call_text'] = [], [], [], command
+        endpoints, aside, tools, state['call_text'] = [], [], [], command
         for program, args, env, call_cwd, other_user, layers, unsure in \
                 _transfer_walk(_TransferLexer(command).read() or [], cwd, {}, 0):
             found = _transfer_parse(program, args, env, other_user, layers, state)
             for raw in (found[1] if found else []):
-                # Blocks that may never run fill a limit of their own, so they can't crowd out a transfer that ran.
-                if stored.count(_TRANSFER_PS_STORED in env) >= _TRANSFER_MAX_ENDPOINTS:
-                    break
                 if _TRANSFER_PS_STORED in env:
                     raw = ('',) + tuple(raw[1:])  # a script block only stored may never run: no direction
-                endpoint = _transfer_endpoint(raw, call_cwd, state, sure and not unsure)
+                # Places with no direction fill a limit of their own, so they can't crowd out a transfer that moved data.
+                if aside.count(not raw[0]) >= _TRANSFER_MAX_ENDPOINTS:
+                    continue
+                lookups = _transfer_aside_state(state) if not raw[0] else state
+                endpoint = _transfer_endpoint(raw, call_cwd, lookups, sure and not unsure)
+                if lookups is not state:  # a transfer reuses what the reserve found, never looks it up again
+                    state.update([(k, v) for k, v in lookups.items()
+                                  if _transfer_settled(k, v) and not _transfer_settled(k, state.get(k))])
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
-                    stored.append(_TRANSFER_PS_STORED in env)
+                    aside.append(not raw[0])
                     tools.append(found[0])
         while len(endpoints) > _TRANSFER_MAX_ENDPOINTS:
-            last = len(stored) - 1 - stored[::-1].index(True)
-            del endpoints[last], stored[last], tools[last]
-        return {'tool': tools[0], 'endpoints': endpoints} if endpoints else None
+            last = len(aside) - 1 - aside[::-1].index(True)
+            del endpoints[last], aside[last], tools[last]
+        lead = aside.index(False) if False in aside else 0  # the tool that moved data names the call
+        return {'tool': tools[lead], 'endpoints': endpoints} if endpoints else None
     except Exception:
         return None
 
@@ -7812,10 +7920,11 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
                 start = os.path.join(cwd or '', call_cwd) if isinstance(call_cwd, str) and call_cwd else cwd
             start = start if start and os.path.isabs(start) else None
             # Attribute this tool call to the repo it worked in; rides on the tool_use entry as the per-call project.
-            tool_project, tool_branch, _ = _repo_for_tool_use(
+            tool_project, tool_branch, tool_host, _ = _repo_and_host_for_tool_use(
                 shaped.get('tool_name'), shaped.get('tool_input'), start, root_projects)
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch
+            shaped['git_host'] = tool_host
             if shaped.get('tool_name') == 'Bash':
                 command = (shaped.get('tool_input') or {}).get('command')
                 found = next((c for c in command_outputs if c['command'] == command), None)
@@ -7903,7 +8012,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
     if not model:
         model = _antigravity_model(event, session_id)
 
-    turn_project = _get_project(cwd)
+    turn_project, turn_host = _get_project_host(cwd)
     return {
         'conversation_id': session_id or 'unknown',
         'model': model,
@@ -7914,6 +8023,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         # prompt row, or tool-less turns) inherit the session cwd's repo.
         'project': turn_project,
         'git_branch': _git_branch(cwd) if turn_project else None,
+        'git_host': turn_host,
         'account_identity': build_account_identity(event, probe=True),
     }
 

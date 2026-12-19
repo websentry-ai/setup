@@ -56,10 +56,23 @@ FOOTPRINTS = [
     ("claude-code", "windows", "home", ".local/bin/claude.exe"),
     ("claude-code", "windows", "home", "AppData/Local/AnthropicClaude"),
     ("cursor", "darwin", "machine", "Applications/Cursor.app"),
+    ("cursor", "darwin", "home", "Applications/Cursor.app"),
+    ("cursor", "darwin", "machine", "Applications/Grok Build.app"),
+    ("cursor", "darwin", "home", "Applications/Grok Build.app"),
     ("cursor", "darwin", "home", ".local/bin/cursor-agent"),
     ("cursor", "linux", "machine", "usr/share/cursor"),
+    ("cursor", "linux", "machine", "opt/Cursor"),
+    ("cursor", "linux", "machine", "opt/cursor"),
     ("cursor", "linux", "machine", "usr/bin/cursor"),
+    ("cursor", "linux", "machine", "usr/local/bin/cursor"),
+    # The rebranded package installs this launcher and keeps usr/bin/cursor only
+    # as a compatibility symlink.
+    ("cursor", "linux", "machine", "usr/bin/grok-build"),
+    ("cursor", "linux", "machine", "usr/local/bin/grok-build"),
+    ("cursor", "linux", "home", ".local/bin/cursor"),
+    ("cursor", "linux", "home", ".local/bin/grok-build"),
     ("cursor", "linux", "home", "Applications/Cursor-1.2.3-x86_64.AppImage"),
+    ("cursor", "linux", "home", "Applications/cursor-1.2.3-x86_64.AppImage"),
     ("cursor", "windows", "home", "AppData/Local/Programs/cursor"),
     ("cursor", "windows", "machine", "Program Files/Cursor"),
     ("codex", "darwin", "machine", "usr/local/bin/codex"),
@@ -138,6 +151,19 @@ def test_a_tool_is_not_found_by_another_tools_footprint(box):
     assert _installed("copilot", "darwin", box) is False
 
 
+def test_the_old_and_rebranded_cursor_bundles_count_together(box):
+    """An updated device can carry both; neither name may cancel the other out."""
+    for relpath in ("Applications/Cursor.app", "Applications/Grok Build.app"):
+        _plant(box[0], relpath)
+    assert _installed("cursor", "darwin", box) is True
+
+
+@pytest.mark.parametrize("tool", sorted(set(MODULES) - {"cursor"}))
+def test_the_rebranded_cursor_bundle_is_not_another_tools_footprint(box, tool):
+    _plant(box[0], "Applications/Grok Build.app")
+    assert _installed(tool, "darwin", box) is False
+
+
 def test_our_own_antigravity_hook_and_gemini_cli_do_not_count_as_antigravity(box):
     """Setup writes ~/.gemini/antigravity-hooks and ~/.gemini/config itself, and the Gemini CLI uses ~/.gemini."""
     _, home = box
@@ -189,3 +215,19 @@ def test_every_copy_is_identical(name):
         return inspect.getsource(obj) if callable(obj) else obj
     first = value("claude-code")
     assert all(value(tool) == first for tool in MODULES), name
+
+
+def test_a_linked_grok_build_launcher_counts_as_installed(box):
+    """The Linux package registers grok-build as an alternatives link, not a plain file."""
+    root, _ = box
+    _plant(root, "usr/share/grok-build-real/grok-build")
+    (root / "usr/bin").mkdir(parents=True)
+    (root / "usr/bin/grok-build").symlink_to("../share/grok-build-real/grok-build")
+    assert _installed("cursor", "linux", box) is True
+
+
+def test_a_broken_grok_build_link_left_after_uninstall_is_not_installed(box):
+    root, _ = box
+    (root / "usr/bin").mkdir(parents=True)
+    (root / "usr/bin/grok-build").symlink_to("../share/gone/grok-build")
+    assert _installed("cursor", "linux", box) is False
