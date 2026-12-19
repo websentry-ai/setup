@@ -376,6 +376,19 @@ function asideState(state: State): State {
     deadline: state.deadline - state.budget / 2 });
 }
 
+/** Copy the reserve's successful lookups into the turn's, so a transfer reuses what the reserve found, never looks it
+ *  up again. */
+function shareBack(state: State): void {
+  const aside = state.aside;
+  if (aside === undefined) return;
+  for (const [key, value] of aside.sshHosts) if (value[0] && !state.sshHosts.get(key)?.[0]) state.sshHosts.set(key, value);
+  for (const [key, value] of aside.addresses) if (value.length && !state.addresses.get(key)?.length) state.addresses.set(key, value);
+  for (const [key, value] of aside.completed) {
+    if (value !== key && (state.completed.get(key) ?? key) === key) state.completed.set(key, value);
+  }
+  if (aside.search?.length && !state.search?.length) state.search = aside.search;
+}
+
 /** Run one allowlisted lookup within its timeout and the turn's budget, less keepMs; undefined when refused, slow or
  *  failing. ssh -G is checked here, and reads only the vetted copy of its configs made here, so no call reaches it
  *  unchecked. */
@@ -4374,6 +4387,7 @@ async function transferOf(
       const undirected = !read[0];
       if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
       const one = await endpoint(read, call.cwd, undirected ? asideState(state) : state, sure && call.unsure !== true);
+      if (undirected) shareBack(state);
       if (one !== undefined && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
         aside.push(undirected);
@@ -4387,7 +4401,8 @@ async function transferOf(
     aside.splice(last, 1);
     tools.splice(last, 1);
   }
-  return tools[0] === undefined ? undefined : { tool: tools[0], endpoints };
+  const lead = Math.max(aside.indexOf(false), 0); // the tool that moved data names the call
+  return tools[0] === undefined ? undefined : { tool: tools[lead] as string, endpoints };
 }
 
 export interface ShellCall {

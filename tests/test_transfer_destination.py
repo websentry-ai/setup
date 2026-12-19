@@ -31,7 +31,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = '49f37941e21170edf8571f067ec515ed275dcf61ad1d481cb4df619c05d29548'
+BLOCK_SHA256 = '5ddba6f4ddf5c363e0c3428cd1a7f344bfd07c277eeda35558cc8a1e8b7f4534'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -1385,6 +1385,20 @@ class TimeLimitTests(TransferTestCase):
                 hook._transfer('scp f prod:/tmp', self.repo, state)
                 self.assertEqual(hook._transfer('ssh prod df', self.repo, state)['endpoints'],
                                  [_endpoint('', 'prod', 'private', '10.0.4.12')])
+                # A transfer reuses what the reserve found, even once the clock runs out, and never looks it up again.
+                Path(self.ssh_log).write_text('')
+                state = {}
+                hook._transfer('ssh prod uptime', self.repo, state)
+                state['deadline'] = time.monotonic() - 1
+                self.assertEqual(hook._transfer('scp f prod:/tmp', self.repo, state)['endpoints'],
+                                 [_endpoint('out', 'prod', 'private', '10.0.4.12')])
+                self.assertEqual(len(self.ssh_calls()), 1)
+
+    def test_the_tool_that_moved_data_names_the_call_not_a_plain_ssh_before_it(self):
+        for hook in HOOKS:
+            with self.subTest(hook=hook.__file__):
+                self.assertEqual(hook._transfer('ssh web1 uptime; scp f prod:/tmp', self.repo, {})['tool'], 'scp')
+                self.assertEqual(hook._transfer('ssh web1 uptime', self.repo, {})['tool'], 'ssh')
 
     def test_a_failed_or_refused_ssh_lookup_never_falls_back_to_dns(self):
         # The config sends example.com elsewhere, so looking up the alias itself would classify the wrong host.

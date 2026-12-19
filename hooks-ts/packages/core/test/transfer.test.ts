@@ -588,8 +588,8 @@ test("a place with no direction leaves half the turn's lookup budget to a transf
   ]);
 });
 
-test("a failure the turn records later never replaces an answer the reserve already has", async () => {
-  // The clock runs out after the first ssh -G, so the copy's lookup fails in the turn's own state.
+test("a transfer reuses the address the reserve already found, even once the clock runs out", async () => {
+  // The clock runs out after the first ssh -G, so a second lookup for the copy would fail.
   let clock = 0;
   const calls: string[][] = [];
   const ssh = fakeSsh(calls);
@@ -602,8 +602,15 @@ test("a failure the turn records later never replaces an answer the reserve alre
     { execFile, budgetMs: 1_000, now: () => clock });
   assert.deepEqual(found?.endpoints, [
     { host: "prod", resolved_host: "203.0.113.9", address: "public" },
-    { direction: "out", host: "prod", resolved_host: "prod", address: "unresolved" },
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
   ]);
+  assert.equal(calls.length, 1);
+});
+
+test("the tool that moved data names the call, not a plain ssh before it", async () => {
+  const found = await transfer("ssh web1 uptime; scp f prod:/tmp", "/", { execFile: fakeSsh() });
+  assert.equal(found?.tool, "scp");
+  assert.equal((await transfer("ssh web1 uptime", "/", { execFile: fakeSsh() }))?.tool, "ssh");
 });
 
 test("a reserve lookup that hangs past the DNS timeout never stops a transfer's lookup", async () => {

@@ -4441,14 +4441,18 @@ def _transfer_deadline(state: Dict) -> float:
     return state.setdefault('deadline', time.monotonic() + state.get('budget', _TRANSFER_TURN_BUDGET))
 
 
+def _transfer_settled(key, value) -> bool:
+    """Whether a cached lookup is an answer the turn's two states can share: a hostname, addresses or a completed name."""
+    kind = key[0] if isinstance(key, tuple) else key
+    return bool(kind == 'ssh' and value and value[0] or kind in ('address', 'search') and value
+                or kind == 'completed' and value is not None and value != key[1])
+
+
 def _transfer_aside_state(state: Dict) -> Dict:
     """The state a place with no direction is looked up in: the turn's successful lookups, a cache of its own for the
     rest, and a deadline that leaves half the turn's budget to transfers that moved data."""
     aside = state.setdefault('aside', {})
-    for key, value in state.items():
-        kind = key[0] if isinstance(key, tuple) else key
-        if kind == 'ssh' and value[0] or kind in ('address', 'search') and value or kind == 'completed' and value != key[1]:
-            aside[key] = value
+    aside.update((key, value) for key, value in state.items() if _transfer_settled(key, value))
     aside.update(turn_text=state.get('turn_text', ''), call_text=state.get('call_text', ''),
                  deadline=_transfer_deadline(state) - state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
     return aside
@@ -8015,6 +8019,9 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
                     continue
                 lookups = _transfer_aside_state(state) if not raw[0] else state
                 endpoint = _transfer_endpoint(raw, call_cwd, lookups, sure and not unsure)
+                if lookups is not state:  # a transfer reuses what the reserve found, never looks it up again
+                    state.update([(k, v) for k, v in lookups.items()
+                                  if _transfer_settled(k, v) and not _transfer_settled(k, state.get(k))])
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
                     aside.append(not raw[0])
@@ -8022,7 +8029,8 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
         while len(endpoints) > _TRANSFER_MAX_ENDPOINTS:
             last = len(aside) - 1 - aside[::-1].index(True)
             del endpoints[last], aside[last], tools[last]
-        return {'tool': tools[0], 'endpoints': endpoints} if endpoints else None
+        lead = aside.index(False) if False in aside else 0  # the tool that moved data names the call
+        return {'tool': tools[lead], 'endpoints': endpoints} if endpoints else None
     except Exception:
         return None
 

@@ -2690,6 +2690,16 @@ function asideState(state) {
     deadline: state.deadline - state.budget / 2
   });
 }
+function shareBack(state) {
+  const aside = state.aside;
+  if (aside === void 0) return;
+  for (const [key, value] of aside.sshHosts) if (value[0] && !state.sshHosts.get(key)?.[0]) state.sshHosts.set(key, value);
+  for (const [key, value] of aside.addresses) if (value.length && !state.addresses.get(key)?.length) state.addresses.set(key, value);
+  for (const [key, value] of aside.completed) {
+    if (value !== key && (state.completed.get(key) ?? key) === key) state.completed.set(key, value);
+  }
+  if (aside.search?.length && !state.search?.length) state.search = aside.search;
+}
 async function run(argv, state, keepMs = 0) {
   let folder;
   try {
@@ -5916,6 +5926,7 @@ async function transferOf(command2, cwd, state, sure = true) {
       const undirected = !read[0];
       if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
       const one = await endpoint(read, call.cwd, undirected ? asideState(state) : state, sure && call.unsure !== true);
+      if (undirected) shareBack(state);
       if (one !== void 0 && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
         aside.push(undirected);
@@ -5929,7 +5940,8 @@ async function transferOf(command2, cwd, state, sure = true) {
     aside.splice(last, 1);
     tools.splice(last, 1);
   }
-  return tools[0] === void 0 ? void 0 : { tool: tools[0], endpoints };
+  const lead = Math.max(aside.indexOf(false), 0);
+  return tools[0] === void 0 ? void 0 : { tool: tools[lead], endpoints };
 }
 var SHELL_TOOLS = /* @__PURE__ */ new Set(["bash", "powershell"]);
 var NEVER_RAN = /* @__PURE__ */ new Set(["deny", "unavailable"]);
