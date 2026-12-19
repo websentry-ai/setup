@@ -5277,7 +5277,8 @@ function sshPipe(args, fed, receives) {
   const inspects = switches.has("-G") || switches.has("-V") || controls.some((c) => switches.has(c)) || [...switches].some((switch_) => switch_.startsWith("-Q="));
   if (destination === void 0 || switches.has("StdinNull=bad") || inspects) return [];
   const sends = fed && !switches.has("-n") && !switches.has("-f") && !switches.has("StdinNull=yes");
-  return [["out", sends], ["in", receives]].filter(([, used]) => used).map(([d]) => [d, destination, options]);
+  const moved = [["out", sends], ["in", receives]].filter(([, used]) => used).map(([d]) => [d, destination, options]);
+  return moved.length ? moved : [["", destination, options]];
 }
 function netcat(args, sends, ncat = false) {
   const positional = [];
