@@ -422,7 +422,7 @@ test("every tool's out and in", async () => {
     ["rsync -a prod:/a example.com:/b", [["in", "prod"], ["out", "example.com"]]],
     ["sftp -b batch.txt sftp://deploy@prod:2222/srv", [["in", "prod"]]],
     ["ssh prod 'tar c /srv' | tar x", [["in", "prod"]]],
-    ["ssh prod uptime > /dev/null", []],
+    ["ssh prod uptime > /dev/null", [["", "prod"]]],
     ["nc -w 3 example.com 80 < req.txt", [["out", "example.com"]]],
     ["netcat example.com 80", [["", "example.com"]]],
     ["nc -U /tmp/sock", []],
@@ -555,6 +555,93 @@ test("a hanging lookup is cut off, the turn ends on time, and a spent budget run
   assert.deepEqual([calls.length, lookups], [0, 0]);
 });
 
+test("a place with no direction leaves half the turn's lookup budget to a transfer", async () => {
+  // Less than half the budget is left after the first reading, so the plain ssh host is not looked up and the copy is.
+  const calls: string[][] = [];
+  let reads = 0;
+  const now = () => (reads++ === 0 ? 0 : 600);
+  const found = await transfer("ssh web1 uptime; scp -F cfg f prod:/tmp", repo(), { execFile: fakeSsh(calls), budgetMs: 1_000, now });
+  assert.deepEqual(found?.endpoints, [
+    { host: "web1", resolved_host: "web1", address: "unresolved" },
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
+  ]);
+  assert.deepEqual(calls.map((call) => call.at(-1)), ["prod"]);
+  // A host the turn already resolved keeps its answer, and ssh -G runs for it once.
+  const again: string[][] = [];
+  let ticks = 0;
+  const later = () => (ticks++ === 0 ? 0 : 600);
+  const both = await transfer("scp -F cfg f prod:/tmp; ssh -F cfg prod uptime", repo(), { execFile: fakeSsh(again), budgetMs: 1_000, now: later });
+  assert.deepEqual(both?.endpoints, [
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
+    { host: "prod", resolved_host: "203.0.113.9", address: "public" },
+  ]);
+  assert.equal(again.length, 1);
+  // An answer the turn settles later replaces one the reserve cut short.
+  let reads3 = 0;
+  const late = () => (reads3++ === 0 ? 0 : 600);
+  const settled = await transfer("ssh -F cfg prod uptime; scp -F cfg f prod:/tmp; ssh -F cfg prod df", repo(),
+    { execFile: fakeSsh(), budgetMs: 1_000, now: late });
+  assert.deepEqual(settled?.endpoints, [
+    { host: "prod", resolved_host: "prod", address: "unresolved" },
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
+    { host: "prod", resolved_host: "203.0.113.9", address: "public" },
+  ]);
+});
+
+test("a transfer reuses the address the reserve already found, even once the clock runs out", async () => {
+  // The clock runs out after the first ssh -G, so a second lookup for the copy would fail.
+  let clock = 0;
+  const calls: string[][] = [];
+  const ssh = fakeSsh(calls);
+  const execFile: ExecFileLike = async (file, args, opts) => {
+    const out = await ssh(file, args, opts);
+    clock = 1_100;
+    return out;
+  };
+  const found = await transfer("ssh -F cfg prod uptime; scp -F cfg f prod:/tmp; ssh -F cfg prod df", repo(),
+    { execFile, budgetMs: 1_000, now: () => clock });
+  assert.deepEqual(found?.endpoints, [
+    { host: "prod", resolved_host: "203.0.113.9", address: "public" },
+    { direction: "out", host: "prod", resolved_host: "203.0.113.9", address: "public" },
+  ]);
+  assert.equal(calls.length, 1);
+});
+
+test("the tool that moved data names the call, not a plain ssh before it", async () => {
+  const found = await transfer("ssh web1 uptime; scp f prod:/tmp", "/", { execFile: fakeSsh() });
+  assert.equal(found?.tool, "scp");
+  assert.equal((await transfer("ssh web1 uptime", "/", { execFile: fakeSsh() }))?.tool, "ssh");
+});
+
+test("a reserve lookup that hangs past the DNS timeout never stops a transfer's lookup", async () => {
+  const lookup: LookupLike = async (host) => {
+    if (host === "build-box") {
+      await sleep(1_700);
+      return [];
+    }
+    return host === "files.example" ? ["93.184.216.34"] : [];
+  };
+  const found = await transfer("ssh build-box uptime; curl -T f https://files.example/up", "/", { execFile: fakeSsh(), lookup });
+  assert.deepEqual(found?.endpoints.at(-1), { direction: "out", host: "files.example", resolved_host: "files.example", address: "public" });
+  await sleep(300);
+});
+
+test("a lookup cut short by the reserve never stops a later transfer's lookup", async () => {
+  // 20 ms are left for web1, whose lookup takes 100 ms; files.example still resolves with the turn's own budget.
+  let reads = 0;
+  const now = () => (reads++ === 0 ? 0 : 480);
+  const lookup: LookupLike = async (host) => {
+    if (host === "web1") {
+      await sleep(100);
+      return [];
+    }
+    return host === "files.example" ? ["93.184.216.34"] : [];
+  };
+  const found = await transfer("ssh web1 uptime; curl -T f https://files.example/up", "/", { execFile: fakeSsh(), lookup, budgetMs: 1_000, now });
+  assert.deepEqual(found?.endpoints.at(-1), { direction: "out", host: "files.example", resolved_host: "files.example", address: "public" });
+  await sleep(150);
+});
+
 test("only ssh -G is ever run, a call that never ran is not resolved, and errors return what resolved", async () => {
   const calls: string[][] = [];
   const found = await resolveTransfers(
@@ -623,6 +710,12 @@ test("a function written name () is only defined, not run", async () => {
   ]) assert.deepEqual(await hosts(command), [["in", "actual.example"]], command);
 });
 
+test("many plain ssh hosts never crowd out a file sent after them", async () => {
+  const command = Array.from({ length: 11 }, (_, n) => `ssh h${n} uptime`).join("; ") + "; scp secrets.env prod:/tmp";
+  const expected: [string, string][] = [...Array.from({ length: 9 }, (_, n): [string, string] => ["", `h${n}`]), ["out", "prod"]];
+  assert.deepEqual(await hosts(command), expected);
+});
+
 test("a compound's pipes and redirections reach the commands inside it", async () => {
   const cases: [string, [string, string][]][] = [
     ["tar c . | (ssh prod 'tar x -C /srv')", [["out", "prod"]]],
@@ -631,7 +724,7 @@ test("a compound's pipes and redirections reach the commands inside it", async (
     ["tar c . | { cd /tmp && ssh prod 'tar x'; }", [["out", "prod"]]],
     ["if true; then nc example.com 80; fi < request.txt", [["out", "example.com"]]],
     ["case x in *) ssh prod 'tar c /srv';; esac | tar x", [["in", "prod"]]],
-    ["echo $(ssh prod 'cat f') > out.txt", []],
+    ["echo $(ssh prod 'cat f') > out.txt", [["", "prod"]]],
   ];
   for (const [command, expected] of cases) assert.deepEqual(await hosts(command), expected, command);
   const dir = repo();

@@ -349,6 +349,10 @@ interface State {
   /** The resolver's search suffixes once read, and the full name each name without a dot was completed to. */
   search?: readonly string[];
   completed: Map<string, string>;
+  /** The turn's wall-clock budget, and the state a place with no direction is looked up in, marked reserve. */
+  budget: number;
+  aside?: State;
+  reserve?: boolean;
 }
 
 type Env = Record<string, string>;
@@ -358,6 +362,32 @@ type Raw = [
   direction: string, destination: string, sshOptions: string[] | undefined, dial?: Dial | undefined,
   proxied?: boolean | "rerouted",
 ];
+
+/** The state a place with no direction is looked up in: the turn's successful lookups, caches of its own for the
+ *  rest, and a deadline that leaves half the turn's budget to transfers that moved data. */
+function asideState(state: State): State {
+  const aside = state.aside ??= { ...state, sshHosts: new Map(), addresses: new Map(), completed: new Map(), search: undefined,
+    reserve: true };
+  for (const [key, value] of state.sshHosts) if (value[0]) aside.sshHosts.set(key, value);
+  for (const [key, value] of state.addresses) if (value.length) aside.addresses.set(key, value);
+  for (const [key, value] of state.completed) if (value !== key) aside.completed.set(key, value);
+  if (state.search?.length) aside.search = state.search;
+  return Object.assign(aside, { turnText: state.turnText, callText: state.callText,
+    deadline: state.deadline - state.budget / 2 });
+}
+
+/** Copy the reserve's successful lookups into the turn's, so a transfer reuses what the reserve found, never looks it
+ *  up again. */
+function shareBack(state: State): void {
+  const aside = state.aside;
+  if (aside === undefined) return;
+  for (const [key, value] of aside.sshHosts) if (value[0] && !state.sshHosts.get(key)?.[0]) state.sshHosts.set(key, value);
+  for (const [key, value] of aside.addresses) if (value.length && !state.addresses.get(key)?.length) state.addresses.set(key, value);
+  for (const [key, value] of aside.completed) {
+    if (value !== key && (state.completed.get(key) ?? key) === key) state.completed.set(key, value);
+  }
+  if (aside.search?.length && !state.search?.length) state.search = aside.search;
+}
 
 /** Run one allowlisted lookup within its timeout and the turn's budget, less keepMs; undefined when refused, slow or
  *  failing. ssh -G is checked here, and reads only the vetted copy of its configs made here, so no call reaches it
@@ -3597,8 +3627,9 @@ function copy(name: string, args: string[], env: Env, processEnv: Record<string,
   return out;
 }
 
-/** ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept. -n, -f, which implies
- *  it, and a first -o StdinNull=yes keep stdin unread; ForkAfterAuthentication=yes still sends it. */
+/** ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept, and reached with no
+ *  direction otherwise. -n, -f, which implies it, and a first -o StdinNull=yes keep stdin unread;
+ *  ForkAfterAuthentication=yes still sends it. */
 function sshPipe(args: string[], fed: boolean, receives: boolean): Raw[] {
   const switches = new Set<string>();
   const [operands, options] = sshArgs("ssh", args, switches);
@@ -3609,7 +3640,9 @@ function sshPipe(args: string[], fed: boolean, receives: boolean): Raw[] {
     [...switches].some((switch_) => switch_.startsWith("-Q="));
   if (destination === undefined || switches.has("StdinNull=bad") || inspects) return [];
   const sends = fed && !switches.has("-n") && !switches.has("-f") && !switches.has("StdinNull=yes");
-  return ([["out", sends], ["in", receives]] as const).filter(([, used]) => used).map(([d]): Raw => [d, destination, options]);
+  const moved = ([["out", sends], ["in", receives]] as const).filter(([, used]) => used)
+    .map(([d]): Raw => [d, destination, options]);
+  return moved.length ? moved : [["", destination, options]];
 }
 
 /** nc's host, sent to when stdin is fed in; ncat --proxy or nc -x resolve it remotely unless ncat --proxy-dns
@@ -4168,28 +4201,30 @@ function kindOf(raw: string): AddressKind {
   return "public";
 }
 
-/** Lookups still in flight after their timeout; while one is, no other starts, so a hung resolver holds at most
- *  one libuv thread, which pi's file reads share. */
-let hungLookups = 0;
+/** Lookups still in flight after their timeout; while one is, no other of its kind starts, so a hung resolver holds at
+ *  most one libuv thread for each, which pi's file reads share. The reserve's are kept apart so they never stop a
+ *  transfer's. */
+const hungLookups = { main: 0, reserve: 0 };
 
 const systemLookup: LookupLike = async (host) =>
   (await dnsLookup(host, { all: true, verbatim: true })).map((entry) => entry.address);
 
 /** The host's addresses from the system resolver; [] when it fails or takes longer than `timeoutMs`. */
 async function resolveAddresses(host: string, timeoutMs: number, state: State): Promise<readonly string[]> {
-  if (hungLookups > 0) return [];
+  const kind = state.reserve ? "reserve" : "main";
+  if (hungLookups[kind] > 0) return [];
   let timer: NodeJS.Timeout | undefined;
   let settled = false;
   let timedOut = false;
   const pending = Promise.resolve().then(() => state.lookup(host)).then((found) => found, () => [] as string[]).finally(() => {
     settled = true;
-    if (timedOut) hungLookups--;
+    if (timedOut) hungLookups[kind]--;
   });
   const timeout = new Promise<readonly string[]>((done) => {
     timer = setTimeout(() => {
       if (!settled) {
         timedOut = true;
-        hungLookups++;
+        hungLookups[kind]++;
       }
       done([]);
     }, timeoutMs);
@@ -4335,7 +4370,7 @@ async function transferOf(
 ): Promise<Transfer | undefined> {
   state.callText = command;
   const endpoints: TransferEndpoint[] = [];
-  const stored: boolean[] = [];
+  const aside: boolean[] = [];
   const tools: string[] = [];
   let calls: Call[];
   try {
@@ -4346,25 +4381,28 @@ async function transferOf(
   for (const call of calls) {
     const found = parse(call, state.env, state);
     for (const raw of found?.[1] ?? []) {
-      // Blocks that may never run fill a limit of their own, so they can't crowd out a transfer that ran.
-      if (stored.filter((s) => s === PS_STORED in call.env).length >= MAX_ENDPOINTS) break;
       // A script block only stored may never run: no direction.
       const read: Raw = PS_STORED in call.env ? ["", raw[1], raw[2], raw[3], raw[4]] : raw;
-      const one = await endpoint(read, call.cwd, state, sure && call.unsure !== true);
+      // Places with no direction fill a limit of their own, so they can't crowd out a transfer that moved data.
+      const undirected = !read[0];
+      if (aside.filter((a) => a === undirected).length >= MAX_ENDPOINTS) continue;
+      const one = await endpoint(read, call.cwd, undirected ? asideState(state) : state, sure && call.unsure !== true);
+      if (undirected) shareBack(state);
       if (one !== undefined && !endpoints.some((e) => JSON.stringify(e) === JSON.stringify(one))) {
         endpoints.push(one);
-        stored.push(PS_STORED in call.env);
+        aside.push(undirected);
         tools.push(found?.[0] as string);
       }
     }
   }
   while (endpoints.length > MAX_ENDPOINTS) {
-    const last = stored.lastIndexOf(true);
+    const last = aside.lastIndexOf(true);
     endpoints.splice(last, 1);
-    stored.splice(last, 1);
+    aside.splice(last, 1);
     tools.splice(last, 1);
   }
-  return tools[0] === undefined ? undefined : { tool: tools[0], endpoints };
+  const lead = Math.max(aside.indexOf(false), 0); // the tool that moved data names the call
+  return tools[0] === undefined ? undefined : { tool: tools[lead] as string, endpoints };
 }
 
 export interface ShellCall {
@@ -4412,6 +4450,7 @@ export async function resolveShellFacts(
       env: opts.env ?? process.env,
       now,
       deadline: now() + (opts.budgetMs ?? TURN_BUDGET_MS),
+      budget: opts.budgetMs ?? TURN_BUDGET_MS,
       home: opts.home ?? accountHome(),
       sshHosts: new Map(),
       addresses: new Map(),

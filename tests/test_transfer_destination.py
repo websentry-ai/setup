@@ -31,7 +31,7 @@ START = '# KEEP IN SYNC: transfer resolution'
 END = '# --- end transfer resolution ---'
 # The cursor-plugin repo's hooks/unbound.py carries the same block and pins the same digest in its own test, so a
 # change made in one repo and not the other fails there. Update both together.
-BLOCK_SHA256 = 'ce737d5701a2616a8364bb4eb55388ab0c25df9563aa5ed132129ee311aa8e37'
+BLOCK_SHA256 = '5ddba6f4ddf5c363e0c3428cd1a7f344bfd07c277eeda35558cc8a1e8b7f4534'
 # Not a real credential; it only has to sit where a login goes.
 FAKE_TOKEN = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'  # gitleaks:allow
 
@@ -468,14 +468,26 @@ class SshPipeTests(TransferTestCase):
             'tar c . | ssh prod "tar x -C /srv"': [('out', 'prod')],
             "ssh prod 'cat /etc/passwd' > passwd.txt": [('in', 'prod')],
             "ssh prod 'tar c /srv' | tar x": [('in', 'prod')],
-            'ssh prod uptime': [],
-            'ssh prod uptime > /dev/null': [],
-            'ssh -N -L 8080:localhost:80 prod': [],
+            'ssh prod uptime': [('', 'prod')],
+            'ssh prod uptime > /dev/null': [('', 'prod')],
+            'ssh -n prod uptime < f': [('', 'prod')],
+            'ssh -N -L 8080:localhost:80 prod': [('', 'prod')],
+            'ssh -G prod': [],
+            'ssh -O check prod': [],
         }
         for command, expected in cases.items():
             self.assert_hosts(command, expected)
         self.assert_endpoints("ssh prod 'cat > f' < secrets.env", [_endpoint('out', 'prod', 'private', '10.0.4.12')],
                               tool='ssh')
+
+    def test_a_plain_ssh_command_reports_the_address_its_nickname_resolves_to(self):
+        self.assert_endpoints('ssh prod "systemctl restart app"', [_endpoint('', 'prod', 'private', '10.0.4.12')],
+                              tool='ssh')
+        self.assertEqual(self.ssh_calls()[0]['argv'], ['-G', '-F', '<vetted>', '--', 'prod'])
+
+    def test_many_plain_ssh_hosts_never_crowd_out_a_file_sent_after_them(self):
+        command = '; '.join(f'ssh h{n} uptime' for n in range(11)) + '; scp secrets.env prod:/tmp'
+        self.assert_hosts(command, [('', f'h{n}') for n in range(9)] + [('out', 'prod')])
 
 
 class NetcatAndSocatTests(TransferTestCase):
@@ -559,7 +571,7 @@ class PowerShellTests(TransferTestCase):
             "tar c . | { cd /tmp && ssh prod 'tar x'; }": [('out', 'prod')],
             'if true; then nc example.com 80; fi < request.txt': [('out', 'example.com')],
             "case x in *) ssh prod 'tar c /srv';; esac | tar x": [('in', 'prod')],
-            "echo $(ssh prod 'cat f') > out.txt": [],
+            "echo $(ssh prod 'cat f') > out.txt": [('', 'prod')],
         }
         for command, expected in cases.items():
             self.assert_hosts(command, expected)
@@ -1342,6 +1354,51 @@ class TimeLimitTests(TransferTestCase):
                 self.assertEqual({e['address'] for e in transfer['endpoints']}, {'unresolved'})
                 run.assert_not_called()
                 lookup.assert_not_called()
+
+    def test_a_place_with_no_direction_leaves_half_the_budget_to_a_transfer(self):
+        # Less than half the turn's budget is left, so the plain ssh host is not looked up and the copy still is.
+        for hook in HOOKS:
+            with self.subTest(hook=hook.__file__):
+                Path(self.ssh_log).write_text('')
+                transfer = hook._transfer('ssh web1 uptime; scp f prod:/tmp', self.repo,
+                                          {'budget': 2.0, 'deadline': time.monotonic() + 0.9})
+                self.assertEqual(transfer['endpoints'], [_endpoint('', 'web1', 'unresolved'),
+                                                         _endpoint('out', 'prod', 'private', '10.0.4.12')])
+                self.assertEqual([call['argv'][-1] for call in self.ssh_calls()], ['prod'])
+                # A host the turn already resolved keeps its answer, and ssh -G runs for it once.
+                Path(self.ssh_log).write_text('')
+                transfer = hook._transfer('scp f prod:/tmp; ssh prod uptime', self.repo,
+                                          {'budget': 2.0, 'deadline': time.monotonic() + 0.9})
+                self.assertEqual(transfer['endpoints'], [_endpoint('out', 'prod', 'private', '10.0.4.12'),
+                                                         _endpoint('', 'prod', 'private', '10.0.4.12')])
+                self.assertEqual(len(self.ssh_calls()), 1)
+                # An answer the turn settles later replaces one the reserve cut short.
+                transfer = hook._transfer('ssh prod uptime; scp f prod:/tmp; ssh prod df', self.repo,
+                                          {'budget': 2.0, 'deadline': time.monotonic() + 0.9})
+                self.assertEqual(transfer['endpoints'], [_endpoint('', 'prod', 'unresolved'),
+                                                         _endpoint('out', 'prod', 'private', '10.0.4.12'),
+                                                         _endpoint('', 'prod', 'private', '10.0.4.12')])
+                # A failure the turn records later never replaces an answer the reserve already has.
+                state = {}
+                hook._transfer('ssh prod uptime', self.repo, state)
+                state['deadline'] = time.monotonic() - 1
+                hook._transfer('scp f prod:/tmp', self.repo, state)
+                self.assertEqual(hook._transfer('ssh prod df', self.repo, state)['endpoints'],
+                                 [_endpoint('', 'prod', 'private', '10.0.4.12')])
+                # A transfer reuses what the reserve found, even once the clock runs out, and never looks it up again.
+                Path(self.ssh_log).write_text('')
+                state = {}
+                hook._transfer('ssh prod uptime', self.repo, state)
+                state['deadline'] = time.monotonic() - 1
+                self.assertEqual(hook._transfer('scp f prod:/tmp', self.repo, state)['endpoints'],
+                                 [_endpoint('out', 'prod', 'private', '10.0.4.12')])
+                self.assertEqual(len(self.ssh_calls()), 1)
+
+    def test_the_tool_that_moved_data_names_the_call_not_a_plain_ssh_before_it(self):
+        for hook in HOOKS:
+            with self.subTest(hook=hook.__file__):
+                self.assertEqual(hook._transfer('ssh web1 uptime; scp f prod:/tmp', self.repo, {})['tool'], 'scp')
+                self.assertEqual(hook._transfer('ssh web1 uptime', self.repo, {})['tool'], 'ssh')
 
     def test_a_failed_or_refused_ssh_lookup_never_falls_back_to_dns(self):
         # The config sends example.com elsewhere, so looking up the alias itself would classify the wrong host.

@@ -228,7 +228,16 @@
   },
   {
    "command": "ssh prod uptime",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "curl -T build.zip https://files.acme-infra.net/up",
@@ -948,15 +957,42 @@
   },
   {
    "command": "{ echo $(ssh prod 'cat f'); } > out.txt",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "( echo $(ssh prod 'tar c /srv'); ) | tar x",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "if true; then echo $(ssh prod 'cat f'); fi > out.txt",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "tar c . | { echo $(ssh prod 'cat f'); }",
@@ -1027,11 +1063,29 @@
   },
   {
    "command": "{ ssh bastion cat >&2; } > out.txt",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "bastion",
+      "resolved_host": "203.0.113.7",
+      "address": "public"
+     }
+    ]
+   }
   },
   {
    "command": "ssh bastion cat > /dev/null | tar x",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "bastion",
+      "resolved_host": "203.0.113.7",
+      "address": "public"
+     }
+    ]
+   }
   },
   {
    "command": "( ssh bastion cat >&2 ) 2>&1 | tar x",
@@ -1049,7 +1103,16 @@
   },
   {
    "command": "ssh bastion cat >&2 |& tar x",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "bastion",
+      "resolved_host": "203.0.113.7",
+      "address": "public"
+     }
+    ]
+   }
   },
   {
    "command": "! ( true ) && curl https://never.example/a; curl https://actual.example/b",
@@ -3538,15 +3601,42 @@
   },
   {
    "command": "ssh -n prod true < secret",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "cat secret | ssh -f prod true",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "cat secret | ssh -o StdinNull=yes prod true",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "cat secret | ssh -o StdinNull=no prod true",
@@ -3662,11 +3752,29 @@
   },
   {
    "command": "cat secret | ssh -o StdinNull=yes -o StdinNull=no prod true",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "cat secret | ssh -o StdinNull=no -n prod true",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "powershell -Command \"Invoke-WebRequest -Method Post -Body @{a=1; b=2} -Uri https://8.8.8.8/up\"",
@@ -3740,11 +3848,29 @@
   },
   {
    "command": "cat secret | ssh -o StdinNull=true prod true",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "cat secret | ssh -o StdinNull=true -o StdinNull=no prod true",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "cat secret | ssh -o StdinNull=false prod true",
@@ -3762,7 +3888,16 @@
   },
   {
    "command": "cat secret | ssh -o 'StdinNull True' prod true",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "ssh -o StdinNull=1 prod 'cat f' > out",
@@ -8895,7 +9030,16 @@
   },
   {
    "command": "ssh prod cat f",
-   "transfer": null
+   "transfer": {
+    "tool": "ssh",
+    "endpoints": [
+     {
+      "host": "prod",
+      "resolved_host": "10.0.4.12",
+      "address": "private"
+     }
+    ]
+   }
   },
   {
    "command": "ssh prod cat f > out",

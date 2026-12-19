@@ -412,6 +412,18 @@ def test_the_real_hook_sends_where_the_transfer_went(tool, sandbox, gateway):
     assert_private(gateway)
 
 
+@pytest.mark.parametrize('tool', sorted(RUNS))
+def test_the_real_hook_sends_the_server_a_plain_ssh_logs_into(tool, sandbox, gateway):
+    command = 'ssh -F backup.conf backup uptime'
+    RUNS[tool](sandbox, hook_env(sandbox, gateway), command=command)
+    calls = [entry for entry in tool_entries(turn_log(gateway, tool)) if command_of(entry) == command]
+    assert len(calls) == 1, json.dumps(tool_entries(turn_log(gateway, tool)))
+    # No direction: the ssh login moved no data, but its nickname still names a real server.
+    assert calls[0].get('transfer') == {'tool': 'ssh', 'endpoints': [
+        {'host': 'backup', 'resolved_host': '10.0.4.12', 'address': 'private'}]}, json.dumps(calls[0], indent=2)
+    assert_private(gateway)
+
+
 def test_claude_a_failed_bash_call_is_logged_once_with_its_transfer(sandbox, gateway):
     run_claude(sandbox, hook_env(sandbox, gateway), failed=True)
     body = turn_log(gateway, 'claude-code')

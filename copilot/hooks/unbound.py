@@ -6228,6 +6228,23 @@ def _transfer_deadline(state: Dict) -> float:
     return state.setdefault('deadline', time.monotonic() + state.get('budget', _TRANSFER_TURN_BUDGET))
 
 
+def _transfer_settled(key, value) -> bool:
+    """Whether a cached lookup is an answer the turn's two states can share: a hostname, addresses or a completed name."""
+    kind = key[0] if isinstance(key, tuple) else key
+    return bool(kind == 'ssh' and value and value[0] or kind in ('address', 'search') and value
+                or kind == 'completed' and value is not None and value != key[1])
+
+
+def _transfer_aside_state(state: Dict) -> Dict:
+    """The state a place with no direction is looked up in: the turn's successful lookups, a cache of its own for the
+    rest, and a deadline that leaves half the turn's budget to transfers that moved data."""
+    aside = state.setdefault('aside', {})
+    aside.update((key, value) for key, value in state.items() if _transfer_settled(key, value))
+    aside.update(turn_text=state.get('turn_text', ''), call_text=state.get('call_text', ''),
+                 deadline=_transfer_deadline(state) - state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
+    return aside
+
+
 def _transfer_executable(name: str) -> Optional[str]:
     """The program's absolute path from PATH's absolute folders; Windows would otherwise run a copy planted in this
     process's working folder first, whatever folder the child is given. None when there is none."""
@@ -9126,8 +9143,9 @@ def _transfer_copy(program: str, args: List[str], env: Dict) -> List[tuple]:
 
 
 def _transfer_ssh_pipe(args: List[str], sends: bool, receives: bool) -> List[tuple]:
-    """ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept. -n, -f, which implies
-    it, and a first -o StdinNull=yes keep stdin unread; ForkAfterAuthentication=yes still sends it."""
+    """ssh used as a pipe: sent to when its stdin is fed in, fetched from when its stdout is kept, and reached with no
+    direction otherwise. -n, -f, which implies it, and a first -o StdinNull=yes keep stdin unread;
+    ForkAfterAuthentication=yes still sends it."""
     switches = set()
     operands, options = _transfer_ssh_args('ssh', args, switches)
     # -G, -V and -Q only print, and -O check, exit, stop, forward or cancel only controls a master connection.
@@ -9136,7 +9154,8 @@ def _transfer_ssh_pipe(args: List[str], sends: bool, receives: bool) -> List[tup
             any(switch.startswith('-Q=') for switch in switches):
         return []
     sends = sends and not switches & {'-n', '-f', 'StdinNull=yes'}
-    return [(d, operands[0], options) for d, used in (('out', sends), ('in', receives)) if used]
+    moved = [(d, operands[0], options) for d, used in (('out', sends), ('in', receives)) if used]
+    return moved or [('', operands[0], options)]
 
 
 def _transfer_netcat(args: List[str], sends: bool, ncat: bool = False) -> List[tuple]:
@@ -9775,25 +9794,30 @@ def _transfer(command: Optional[str], cwd: Optional[str], state: Dict, sure: boo
     try:
         if not isinstance(command, str) or not command.strip():
             return None
-        endpoints, stored, tools, state['call_text'] = [], [], [], command
+        endpoints, aside, tools, state['call_text'] = [], [], [], command
         for program, args, env, call_cwd, other_user, layers, unsure in \
                 _transfer_walk(_TransferLexer(command).read() or [], cwd, {}, 0):
             found = _transfer_parse(program, args, env, other_user, layers, state)
             for raw in (found[1] if found else []):
-                # Blocks that may never run fill a limit of their own, so they can't crowd out a transfer that ran.
-                if stored.count(_TRANSFER_PS_STORED in env) >= _TRANSFER_MAX_ENDPOINTS:
-                    break
                 if _TRANSFER_PS_STORED in env:
                     raw = ('',) + tuple(raw[1:])  # a script block only stored may never run: no direction
-                endpoint = _transfer_endpoint(raw, call_cwd, state, sure and not unsure)
+                # Places with no direction fill a limit of their own, so they can't crowd out a transfer that moved data.
+                if aside.count(not raw[0]) >= _TRANSFER_MAX_ENDPOINTS:
+                    continue
+                lookups = _transfer_aside_state(state) if not raw[0] else state
+                endpoint = _transfer_endpoint(raw, call_cwd, lookups, sure and not unsure)
+                if lookups is not state:  # a transfer reuses what the reserve found, never looks it up again
+                    state.update([(k, v) for k, v in lookups.items()
+                                  if _transfer_settled(k, v) and not _transfer_settled(k, state.get(k))])
                 if endpoint and endpoint not in endpoints:
                     endpoints.append(endpoint)
-                    stored.append(_TRANSFER_PS_STORED in env)
+                    aside.append(not raw[0])
                     tools.append(found[0])
         while len(endpoints) > _TRANSFER_MAX_ENDPOINTS:
-            last = len(stored) - 1 - stored[::-1].index(True)
-            del endpoints[last], stored[last], tools[last]
-        return {'tool': tools[0], 'endpoints': endpoints} if endpoints else None
+            last = len(aside) - 1 - aside[::-1].index(True)
+            del endpoints[last], aside[last], tools[last]
+        lead = aside.index(False) if False in aside else 0  # the tool that moved data names the call
+        return {'tool': tools[lead], 'endpoints': endpoints} if endpoints else None
     except Exception:
         return None
 
