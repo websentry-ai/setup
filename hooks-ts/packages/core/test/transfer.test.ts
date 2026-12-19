@@ -588,6 +588,24 @@ test("a place with no direction leaves half the turn's lookup budget to a transf
   ]);
 });
 
+test("a failure the turn records later never replaces an answer the reserve already has", async () => {
+  // The clock runs out after the first ssh -G, so the copy's lookup fails in the turn's own state.
+  let clock = 0;
+  const calls: string[][] = [];
+  const ssh = fakeSsh(calls);
+  const execFile: ExecFileLike = async (file, args, opts) => {
+    const out = await ssh(file, args, opts);
+    clock = 1_100;
+    return out;
+  };
+  const found = await transfer("ssh -F cfg prod uptime; scp -F cfg f prod:/tmp; ssh -F cfg prod df", repo(),
+    { execFile, budgetMs: 1_000, now: () => clock });
+  assert.deepEqual(found?.endpoints, [
+    { host: "prod", resolved_host: "203.0.113.9", address: "public" },
+    { direction: "out", host: "prod", resolved_host: "prod", address: "unresolved" },
+  ]);
+});
+
 test("a lookup cut short by the reserve never stops a later transfer's lookup", async () => {
   // 20 ms are left for web1, whose lookup takes 100 ms; files.example still resolves with the turn's own budget.
   let reads = 0;

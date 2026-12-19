@@ -6229,10 +6229,13 @@ def _transfer_deadline(state: Dict) -> float:
 
 
 def _transfer_aside_state(state: Dict) -> Dict:
-    """The state a place with no direction is looked up in: the turn's settled lookups, a cache of its own for the rest,
-    and a deadline that leaves half the turn's budget to transfers that moved data."""
+    """The state a place with no direction is looked up in: the turn's successful lookups, a cache of its own for the
+    rest, and a deadline that leaves half the turn's budget to transfers that moved data."""
     aside = state.setdefault('aside', {})
-    aside.update({key: value for key, value in state.items() if isinstance(key, tuple) or key == 'search'})
+    for key, value in state.items():
+        kind = key[0] if isinstance(key, tuple) else key
+        if kind == 'ssh' and value[0] or kind in ('address', 'search') and value or kind == 'completed' and value != key[1]:
+            aside[key] = value
     aside.update(turn_text=state.get('turn_text', ''), call_text=state.get('call_text', ''),
                  deadline=_transfer_deadline(state) - state.get('budget', _TRANSFER_TURN_BUDGET) / 2)
     return aside

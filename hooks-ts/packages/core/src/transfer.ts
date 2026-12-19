@@ -349,9 +349,10 @@ interface State {
   /** The resolver's search suffixes once read, and the full name each name without a dot was completed to. */
   search?: readonly string[];
   completed: Map<string, string>;
-  /** The turn's wall-clock budget, and the state a place with no direction is looked up in. */
+  /** The turn's wall-clock budget, and the state a place with no direction is looked up in, marked reserve. */
   budget: number;
   aside?: State;
+  reserve?: boolean;
 }
 
 type Env = Record<string, string>;
@@ -362,15 +363,15 @@ type Raw = [
   proxied?: boolean | "rerouted",
 ];
 
-/** The state a place with no direction is looked up in: the turn's settled lookups, caches of its own for the rest,
- *  and a deadline that leaves half the turn's budget to transfers that moved data. */
+/** The state a place with no direction is looked up in: the turn's successful lookups, caches of its own for the
+ *  rest, and a deadline that leaves half the turn's budget to transfers that moved data. */
 function asideState(state: State): State {
-  const aside = state.aside ??= { ...state, sshHosts: new Map(), addresses: new Map(), completed: new Map(), search: undefined };
-  for (const [from, to] of [[state.sshHosts, aside.sshHosts], [state.addresses, aside.addresses],
-    [state.completed, aside.completed]] as [Map<string, unknown>, Map<string, unknown>][]) {
-    for (const [key, value] of from) to.set(key, value);
-  }
-  if (state.search !== undefined) aside.search = state.search;
+  const aside = state.aside ??= { ...state, sshHosts: new Map(), addresses: new Map(), completed: new Map(), search: undefined,
+    reserve: true };
+  for (const [key, value] of state.sshHosts) if (value[0]) aside.sshHosts.set(key, value);
+  for (const [key, value] of state.addresses) if (value.length) aside.addresses.set(key, value);
+  for (const [key, value] of state.completed) if (value !== key) aside.completed.set(key, value);
+  if (state.search?.length) aside.search = state.search;
   return Object.assign(aside, { turnText: state.turnText, callText: state.callText,
     deadline: state.deadline - state.budget / 2 });
 }
@@ -4206,8 +4207,7 @@ async function resolveAddresses(host: string, timeoutMs: number, state: State): 
   });
   const timeout = new Promise<readonly string[]>((done) => {
     timer = setTimeout(() => {
-      // Only a lookup that outlasts the full DNS timeout counts as hung, not one cut short by a nearer deadline.
-      if (!settled && timeoutMs >= DNS_TIMEOUT_MS) {
+      if (!settled) {
         timedOut = true;
         hungLookups++;
       }
@@ -4230,7 +4230,9 @@ async function addresses(host: string, state: State, lookup = true): Promise<rea
   const cached = state.addresses.get(host);
   if (cached !== undefined) return cached;
   const remaining = state.deadline - state.now();
-  const found = remaining > 0 ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
+  // A reserve lookup starts only with a full DNS timeout left, so one it cuts short never holds up a transfer's.
+  const found = remaining > (state.reserve ? DNS_TIMEOUT_MS - 1 : 0)
+    ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
   state.addresses.set(host, found);
   return found;
 }

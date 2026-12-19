@@ -2672,15 +2672,18 @@ var ADDRESS_KINDS = [
   ["cgnat", ["100.64.0.0/10"]]
 ];
 function asideState(state) {
-  const aside = state.aside ??= { ...state, sshHosts: /* @__PURE__ */ new Map(), addresses: /* @__PURE__ */ new Map(), completed: /* @__PURE__ */ new Map(), search: void 0 };
-  for (const [from, to] of [
-    [state.sshHosts, aside.sshHosts],
-    [state.addresses, aside.addresses],
-    [state.completed, aside.completed]
-  ]) {
-    for (const [key, value] of from) to.set(key, value);
-  }
-  if (state.search !== void 0) aside.search = state.search;
+  const aside = state.aside ??= {
+    ...state,
+    sshHosts: /* @__PURE__ */ new Map(),
+    addresses: /* @__PURE__ */ new Map(),
+    completed: /* @__PURE__ */ new Map(),
+    search: void 0,
+    reserve: true
+  };
+  for (const [key, value] of state.sshHosts) if (value[0]) aside.sshHosts.set(key, value);
+  for (const [key, value] of state.addresses) if (value.length) aside.addresses.set(key, value);
+  for (const [key, value] of state.completed) if (value !== key) aside.completed.set(key, value);
+  if (state.search?.length) aside.search = state.search;
   return Object.assign(aside, {
     turnText: state.turnText,
     callText: state.callText,
@@ -5782,7 +5785,7 @@ async function resolveAddresses(host, timeoutMs, state) {
   });
   const timeout = new Promise((done) => {
     timer = setTimeout(() => {
-      if (!settled && timeoutMs >= DNS_TIMEOUT_MS) {
+      if (!settled) {
         timedOut = true;
         hungLookups++;
       }
@@ -5801,7 +5804,7 @@ async function addresses(host, state, lookup = true) {
   const cached = state.addresses.get(host);
   if (cached !== void 0) return cached;
   const remaining = state.deadline - state.now();
-  const found = remaining > 0 ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
+  const found = remaining > (state.reserve ? DNS_TIMEOUT_MS - 1 : 0) ? await resolveAddresses(host, Math.min(DNS_TIMEOUT_MS, remaining), state) : [];
   state.addresses.set(host, found);
   return found;
 }
