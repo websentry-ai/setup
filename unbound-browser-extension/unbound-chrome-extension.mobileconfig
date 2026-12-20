@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadType</key>
+			<string>com.google.Chrome</string>
+			<key>PayloadIdentifier</key>
+			<string>ai.getunbound.chrome-extension.policy</string>
+			<key>PayloadUUID</key>
+			<string>1BBE1F83-9CE0-4995-A848-35427C025E7D</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>PayloadDisplayName</key>
+			<string>Google Chrome: Unbound extension</string>
+			<key>ExtensionInstallForcelist</key>
+			<array>
+				<string>dhmncefokekbnfblnlcdappkednipdlc;https://clients2.google.com/service/update2/crx</string>
+			</array>
+		</dict>
+	</array>
+	<key>PayloadDisplayName</key>
+	<string>Unbound Chrome Extension</string>
+	<key>PayloadDescription</key>
+	<string>Installs the Unbound extension in Google Chrome for every user on this Mac.</string>
+	<key>PayloadIdentifier</key>
+	<string>ai.getunbound.chrome-extension</string>
+	<key>PayloadOrganization</key>
+	<string>Unbound Security</string>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>FD871D4D-6FD9-48B5-BFBC-93756373BC04</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

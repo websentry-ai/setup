@@ -1,16 +1,50 @@
 # Unbound Browser Extension
 
-Installs the [Unbound extension](https://chromewebstore.google.com/detail/unbound/dhmncefokekbnfblnlcdappkednipdlc) in Google Chrome for every user on the device. The extension logs chats on ChatGPT, Claude, Gemini and z.ai to the Unbound gateway.
+The [Unbound extension](https://chromewebstore.google.com/detail/unbound/dhmncefokekbnfblnlcdappkednipdlc) logs chats on ChatGPT, Claude, Gemini and other AI sites to the Unbound gateway. A device needs two things:
 
-The script does three things:
+1. **The native host `com.unbound.host`.** The extension uses it to read the device token from `~/.unbound/config.json`. Unbound onboarding installs it on every run. Nothing else is needed for this part.
+2. **The extension itself.** Your org force-installs it in Chrome, from Google Admin or with a Chrome policy from your MDM. See [Install the extension](#install-the-extension).
 
-1. Force-installs the extension from the Chrome Web Store with Chrome's `ExtensionInstallForcelist` policy. Users can't remove or turn it off.
-2. Installs the native host `com.unbound.host`. The extension uses it to read the device token from `~/.unbound/config.json`.
-3. Restarts Chrome on macOS so the extension installs right away. Chrome reopens with the same tabs. If Chrome can't be restarted, it installs the extension the next time it starts.
+The order does not matter. The extension starts to log chats when both are in place.
 
-It needs admin rights and Python 3. Devices that already ran Unbound setup have both, and they already have `~/.unbound/config.json`, so the token is optional.
+Setup does not write the Chrome policy. An earlier version did, and that caused two problems: macOS deletes policy files that do not come from an MDM profile, and a policy written on the device replaces the extensions an admin forces from Google Admin.
 
-## Install
+## Install the extension
+
+Use one method. The extension ID is `dhmncefokekbnfblnlcdappkednipdlc`.
+
+### Google Admin
+
+Use this if your org manages Chrome from Google Admin (Google Workspace or Chrome Enterprise Core).
+
+1. Open **Devices → Chrome → Apps & extensions → Users & browsers**.
+2. Select the organizational unit.
+3. Click **+ → Add Chrome app or extension by ID**, and enter `dhmncefokekbnfblnlcdappkednipdlc` from the Chrome Web Store.
+4. Set the installation policy to **Force install**, and save.
+
+This covers the users in that organizational unit when they sign in to Chrome. For every profile on a device, including personal ones, enroll the browsers in Chrome Enterprise Core and apply the setting under **Managed browsers**.
+
+### Chrome policy from your MDM
+
+Use this if your org manages devices with an MDM and does not manage Chrome from Google Admin. The policy is `ExtensionInstallForcelist` with this entry:
+
+```
+dhmncefokekbnfblnlcdappkednipdlc;https://clients2.google.com/service/update2/crx
+```
+
+| | How to set it |
+|---|---|
+| macOS (Jamf, Kandji, Intune and others) | Upload [`unbound-chrome-extension.mobileconfig`](unbound-chrome-extension.mobileconfig) as a configuration profile, and scope it to the same devices as the Unbound onboarding policy. In Jamf Pro: **Computers → Configuration Profiles → Upload**. |
+| Windows (Intune, Group Policy) | Set **Google Chrome → Extensions → Configure the list of force-installed apps and extensions**. It writes `HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist`. |
+| Linux | Add `{"ExtensionInstallForcelist": ["<the entry above>"]}` to a JSON file in `/etc/opt/chrome/policies/managed/`. |
+
+If your MDM already sets `ExtensionInstallForcelist` for Chrome, add the entry to that list. Do not make a second profile or policy for the same list, because Chrome uses only one of them.
+
+If your org also forces extensions per user from Google Admin, use the Google Admin method. A device-level list can replace a user-level list.
+
+## Install the native host by itself
+
+Onboarding does this for you. To run only this step, with admin rights and Python 3:
 
 macOS and Linux:
 
@@ -23,6 +57,8 @@ Windows, from an elevated Command Prompt:
 ```bat
 curl.exe -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/unbound-browser-extension/setup.py | py -3 -I -
 ```
+
+Devices that already ran Unbound setup have `~/.unbound/config.json`, so the token is optional.
 
 Options:
 
@@ -41,34 +77,33 @@ curl -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/
 curl.exe -fsSL https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/unbound-browser-extension/setup.py | py -3 -I - --clear
 ```
 
-This removes the policy entry and the native host. Chrome then uninstalls the extension. `~/.unbound/config.json` stays, because other Unbound tools use it.
+This removes the native host. `~/.unbound/config.json` stays, because other Unbound tools use it. Every onboarding `--clear` runs this step.
+
+To remove the extension, remove it from Google Admin or remove the Chrome policy in your MDM.
+
+Clear never edits Chrome policy, on any OS. An earlier version of setup wrote the policy itself, and an entry there may now be your own, so clear leaves it. If Chrome still force-installs the extension after a clear, clear prints a warning that names the file or registry key:
+
+- **macOS:** the next MDM profile push rebuilds `/Library/Managed Preferences`, which removes an entry no profile sets.
+- **Linux:** delete `/etc/opt/chrome/policies/managed/unbound-browser-extension.json`, or remove the entry from the file the warning names.
+- **Windows:** open `HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist`. Its values have numbers as names (`1`, `2` and so on). Delete the value whose data starts with `dhmncefokekbnfblnlcdappkednipdlc`.
 
 ## What it changes
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
-| Chrome policy | `/Library/Managed Preferences/com.google.Chrome.plist` | `/etc/opt/chrome/policies/managed/unbound-browser-extension.json` | `HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist` |
 | Host manifest | `/Library/Google/Chrome/NativeMessagingHosts/com.unbound.host.json` | `/etc/opt/chrome/native-messaging-hosts/com.unbound.host.json` | `C:\Program Files\Unbound\BrowserExtension\com.unbound.host.json`, registered at `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.unbound.host` |
 | Host | `/Library/Application Support/Unbound/BrowserExtension/unbound_host.py` | `/opt/unbound/browser-extension/unbound_host.py` | `unbound_host.py` and `unbound_host.bat` in the folder above |
 
 All files are in admin-owned folders, so users can't change them. On macOS and Linux the script stops if a host folder is not owned by root or users can write to it. On Windows it resets the host folder so only administrators and SYSTEM can write to it. Chrome runs the host directly: the `.py` file through its first line on macOS and Linux, and the one-line `.bat` file on Windows.
 
-On Macs set up with the signed runtime (`unbound-hook setup --include-browser-extension`), the host manifest names the `unbound-hook` binary and no `unbound_host.py` is written.
+On Macs set up with the signed runtime (`unbound-hook setup`), the host manifest names the `unbound-hook` binary and no `unbound_host.py` is written.
 
 The host runs on the Python that ran the setup when root owns that Python. Otherwise, for example with Homebrew, it runs on `/usr/bin/python3`. On Windows, the host runs on the setup Python only when it is under Program Files. Otherwise, or when a user can't reach it, each user's own `py -3` runs the host.
 
-The script adds its entry to an existing policy list and leaves other entries alone. It also adds `ExtensionInstallForcelist` to `PolicyListMultipleSourceMergeList`. Without that, Chrome uses only this device's list and ignores extensions forced from Chrome Enterprise Core. Clear removes that merge entry only if this script added it.
-
 ## Check it works
 
-1. Open `chrome://policy`. `ExtensionInstallForcelist` lists `dhmncefokekbnfblnlcdappkednipdlc`.
+1. Open `chrome://policy` and click **Reload policies**. `ExtensionInstallForcelist` lists `dhmncefokekbnfblnlcdappkednipdlc`.
 2. Open `chrome://extensions`. Unbound shows as installed by your organization.
 3. Send a message on chatgpt.com. The chat shows up under **Logs** on the dashboard.
 
-If the extension doesn't appear, restart Chrome. If Logs stay empty, open the extension's service worker console from `chrome://extensions`. `Specified native messaging host not found` means the host isn't installed. `config unreadable` or `no api_key in config` means `~/.unbound/config.json` has no token, so run the script again with `UNBOUND_API_KEY`.
-
-## MDM notes
-
-- **macOS:** macOS can rebuild `/Library/Managed Preferences` from the MDM's profiles. If the extension disappears later, set the policies in a configuration profile for `com.google.Chrome` through your MDM instead: `ExtensionInstallForcelist` = `dhmncefokekbnfblnlcdappkednipdlc;https://clients2.google.com/service/update2/crx`, and `PolicyListMultipleSourceMergeList` = `ExtensionInstallForcelist`. Run the script anyway for the native host.
-- **Windows:** if Group Policy already sets `ExtensionInstallForcelist`, a policy refresh can replace this entry. Add the same entry to the Group Policy instead.
-- **Linux:** if another file in `/etc/opt/chrome/policies/managed/` already sets `ExtensionInstallForcelist`, the script adds its entry to that file, because Chrome reads the list from only one file. If a tool rewrites that file later, add the entry in that tool.
+If the extension doesn't appear, restart Chrome. If Logs stay empty, open the extension's service worker console from `chrome://extensions`. `Specified native messaging host not found` means the host isn't installed, so run onboarding again. `config unreadable` or `no api_key in config` means `~/.unbound/config.json` has no token.

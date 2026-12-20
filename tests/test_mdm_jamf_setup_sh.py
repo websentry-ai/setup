@@ -108,7 +108,8 @@ def test_api_key_alone_is_the_baseline(sandbox, params):
     assert _setup_argv(sandbox, *jamf(*params)) == BASELINE_ARGV
 
 
-def test_parameter_5_turns_the_browser_extension_on(sandbox):
+def test_parameter_5_still_passes_the_flag_for_older_runtimes(sandbox):
+    # A runtime from before the host became the default installs it only with this flag; a current one ignores it.
     assert _setup_argv(sandbox, *jamf("K", "include-browser-extension")) == BASELINE_ARGV + [
         "--include-browser-extension"]
 
