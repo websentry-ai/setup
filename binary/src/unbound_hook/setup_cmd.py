@@ -57,7 +57,6 @@ USAGE = (
     "           [--app_name <name>] [--backfill] [--tools t1,t2,...]\n"
     "           [--skip-managed-settings]   # claude-code only\n"
     "           [--skip-cowork]             # leave Claude Desktop content capture off\n"
-    "           [--include-browser-extension]  # also force-install the Chrome extension\n"
 )
 
 
@@ -71,7 +70,6 @@ def _parse_args(argv):
         "backfill": False,
         "skip_managed_settings": False,
         "skip_cowork": False,
-        "include_browser_extension": False,
         "tools": list(SETUP_TOOLS),
     }
     i = 0
@@ -99,10 +97,8 @@ def _parse_args(argv):
             opts["skip_managed_settings"] = True; i += 1
         elif a == "--skip-cowork":
             opts["skip_cowork"] = True; i += 1
-        elif a == "--include-browser-extension":
-            opts["include_browser_extension"] = True; i += 1
-        elif a == "--include-cowork":
-            # Capture is on by default now; still accepted so commands copied before then keep working.
+        elif a in ("--include-cowork", "--include-browser-extension"):
+            # Both are on by default now; still accepted so commands copied before then keep working.
             i += 1
         elif a == "--tools" and i + 1 < len(argv):
             opts["tools"] = [t.strip() for t in argv[i + 1].split(",") if t.strip()]
@@ -2043,15 +2039,11 @@ def _run_discovery(opts):
 
 
 def _setup_browser_extension():
-    """Force-installs the Chrome extension and makes this binary its native host. The tools above wrote the
-    device token the host reads from each user's config.json."""
+    """Makes this binary the Chrome extension's native host. The org installs the extension itself, from Google
+    Admin or its MDM. The tools above wrote the device token the host reads from each user's config.json."""
     ext = load_browser_extension_module()
-    system = ext._system()
-    ext.install_host(system, binary=str(HOOK_BINARY))
-    changed = ext.set_policy(system, True)
-    print("✅ Unbound extension installed")
-    if changed:
-        ext.restart_chrome()
+    ext.install_host(ext._system(), binary=str(HOOK_BINARY))
+    print("✅ Unbound extension host installed")
     return ("configured", None)
 
 
@@ -2129,11 +2121,10 @@ def run(argv) -> int:
         except Exception as e:
             statuses[tool] = _report_failed_setup(opts, tool, f"error: {e}")
 
-    if opts["include_browser_extension"]:
-        try:
-            statuses["browser-extension"] = _setup_browser_extension()
-        except Exception as e:
-            statuses["browser-extension"] = ("deferred", f"error: {e}")
+    try:
+        statuses["browser-extension"] = _setup_browser_extension()
+    except Exception as e:
+        statuses["browser-extension"] = ("deferred", f"error: {e}")
 
     print(f"\n{'=' * 60}\n[discovery] coding-tool scan\n{'=' * 60}")
     try:

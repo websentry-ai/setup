@@ -360,8 +360,8 @@ def test_pi_step_runs_when_pi_is_detected(monkeypatch, capsys):
         monkeypatch, ["--api-key", "K", "--backfill", "--skip-managed-settings"], True)
 
     assert code == 0
-    assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent"]
-    name, url, args = calls[-1]
+    assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent", onboard.BROWSER_EXTENSION[0]]
+    name, url, args = calls[-2]
     assert url.endswith("/pi/mdm/setup.py")
     # pi has no transcript store and no managed-settings file.
     assert args == ["--api-key", "K"]
@@ -375,7 +375,7 @@ def test_pi_step_is_skipped_when_pi_is_not_detected(monkeypatch, capsys):
     code, calls = _run_main(monkeypatch, ["--api-key", "K"], False)
 
     assert code == 0
-    assert [name for name, _url, _args in calls] == TOOL_NAMES
+    assert [name for name, _url, _args in calls] == TOOL_NAMES + [onboard.BROWSER_EXTENSION[0]]
     out = capsys.readouterr().out
     assert "not detected" in out
     assert "Pi Coding Agent (skipped)" in out
@@ -389,7 +389,7 @@ def test_pi_step_runs_when_detection_raises(monkeypatch):
     code, calls = _run_main(monkeypatch, ["--api-key", "K"], _boom)
 
     assert code == 0
-    assert calls[-1][0] == "Pi Coding Agent"
+    assert calls[-2][0] == "Pi Coding Agent"
 
 
 def test_clear_always_runs_the_pi_step_without_asking_detection(monkeypatch, capsys):
@@ -398,7 +398,7 @@ def test_clear_always_runs_the_pi_step_without_asking_detection(monkeypatch, cap
         monkeypatch, ["--clear"], lambda: pytest.fail("--clear must not consult detection"))
 
     assert code == 0
-    # Every clear also removes the browser extension, after pi.
+    # The browser extension step runs after pi, on a clear as on an install.
     assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent", onboard.BROWSER_EXTENSION[0]]
     assert calls[-2][2] == ["--clear", "--initiated-by", "mdm"]
     out = capsys.readouterr().out
