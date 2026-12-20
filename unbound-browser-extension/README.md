@@ -85,7 +85,7 @@ Clear never edits Chrome policy, on any OS. An earlier version of setup wrote th
 
 - **macOS:** the next MDM profile push rebuilds `/Library/Managed Preferences`, which removes an entry no profile sets.
 - **Linux:** delete `/etc/opt/chrome/policies/managed/unbound-browser-extension.json`, or remove the entry from the file the warning names.
-- **Windows:** delete the `dhmncefokekbnfblnlcdappkednipdlc` value under `HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist`.
+- **Windows:** open `HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist`. Its values have numbers as names (`1`, `2` and so on). Delete the value whose data starts with `dhmncefokekbnfblnlcdappkednipdlc`.
 
 ## What it changes
 
