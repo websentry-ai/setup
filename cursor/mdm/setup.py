@@ -571,6 +571,8 @@ def remove_user_level_hooks(username: str, home_dir: Path) -> bool:
         removed = _remove_cursor_hooks(home_dir)
     except Exception as e:
         debug_print(f"Failed to remove the user-level hooks in {home_dir / '.cursor'}: {e}")
+    if platform.system().lower() != "windows":
+        _run_as_user(username, _remove_user_grok_hooks, home_dir)
     if removed:
         print(f"   Removed user-level hooks for {username} (replaced by enterprise hooks)")
     return removed
@@ -928,16 +930,42 @@ def get_grok_managed_config() -> Optional[Path]:
 
 
 def _strip_grok_hooks_block(text: str) -> str:
-    kept, inside = [], False
-    for line in text.splitlines(keepends=True):
-        mark = line.strip()
-        if mark == GROK_HOOKS_BEGIN:
-            inside = True
-        elif inside and mark == GROK_HOOKS_END:
-            inside = False
-        elif not inside:
-            kept.append(line)
-    return "".join(kept)
+    """The text without our block. Untouched unless both markers are there, in order."""
+    lines = text.splitlines(keepends=True)
+    marks = [line.strip() for line in lines]
+    try:
+        start = marks.index(GROK_HOOKS_BEGIN)
+        end = marks.index(GROK_HOOKS_END, start + 1)
+    except ValueError:
+        return text
+    return "".join(lines[:start] + lines[end + 1:])
+
+
+def _parses_as_toml(text: str) -> bool:
+    """False only when it is known not to parse; older Pythons have no tomllib to ask."""
+    try:
+        import tomllib
+    except ImportError:
+        return True
+    try:
+        tomllib.loads(text)
+        return True
+    except tomllib.TOMLDecodeError:
+        return False
+
+
+def _replace_text(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if os.name != "nt":
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 def render_grok_hooks_block(hooks: dict, command_for) -> str:
@@ -955,21 +983,23 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
 
 
 def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> bool:
-    """Put our block in Grok's managed config, keeping anything else the file holds."""
+    """Put our block in Grok's managed config, keeping anything else the file holds.
+    A file we can't add to cleanly (a broken block of ours, or a result that won't parse) is left as it is."""
     path = path or get_grok_managed_config()
     if path is None:
         return True
     try:
         old = path.read_text(encoding="utf-8") if path.exists() else ""
-        rest = _strip_grok_hooks_block(old).rstrip()
+        rest = _strip_grok_hooks_block(old)
+        if rest == old and GROK_HOOKS_BEGIN in old:
+            raise ValueError("our block there has no end marker")
+        rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
+        if not _parses_as_toml(new):
+            raise ValueError("the file would not parse as TOML with our block added")
         if new != old:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(new, encoding="utf-8")
-            if os.name != "nt":
-                os.chmod(tmp, 0o644)
-            tmp.replace(path)
+            _replace_text(path, new)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
     except Exception as e:
@@ -988,11 +1018,7 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
         if rest == old:
             return True
         if rest.strip():
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(rest.rstrip() + "\n", encoding="utf-8")
-            if os.name != "nt":
-                os.chmod(tmp, 0o644)
-            tmp.replace(path)
+            _replace_text(path, rest.rstrip() + "\n")
         else:
             path.unlink()
         print(f"Cleared Grok CLI hooks from {path}")
@@ -1000,6 +1026,11 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     except Exception as e:
         print(f"Failed to clear Grok CLI hooks from {path}: {e}")
         return False
+
+
+def _remove_user_grok_hooks(home_dir: Path) -> bool:
+    """Run as the user: user-level setup's block in ~/.grok, which points at the user script MDM removes."""
+    return remove_grok_managed_hooks(Path(home_dir) / ".grok" / "managed_config.toml")
 
 
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:

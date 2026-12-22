@@ -423,16 +423,28 @@ def get_grok_managed_config() -> Optional[Path]:
 
 
 def _strip_grok_hooks_block(text: str) -> str:
-    kept, inside = [], False
-    for line in text.splitlines(keepends=True):
-        mark = line.strip()
-        if mark == GROK_HOOKS_BEGIN:
-            inside = True
-        elif inside and mark == GROK_HOOKS_END:
-            inside = False
-        elif not inside:
-            kept.append(line)
-    return "".join(kept)
+    """The text without our block. Untouched unless both markers are there, in order."""
+    lines = text.splitlines(keepends=True)
+    marks = [line.strip() for line in lines]
+    try:
+        start = marks.index(GROK_HOOKS_BEGIN)
+        end = marks.index(GROK_HOOKS_END, start + 1)
+    except ValueError:
+        return text
+    return "".join(lines[:start] + lines[end + 1:])
+
+
+def _parses_as_toml(text: str) -> bool:
+    """False only when it is known not to parse; older Pythons have no tomllib to ask."""
+    try:
+        import tomllib
+    except ImportError:
+        return True
+    try:
+        tomllib.loads(text)
+        return True
+    except tomllib.TOMLDecodeError:
+        return False
 
 
 def write_grok_managed_hooks(hooks_json: Path, script_path: Path) -> bool:
@@ -450,8 +462,13 @@ def write_grok_managed_hooks(hooks_json: Path, script_path: Path) -> bool:
                     lines.append(f"timeout = {entry['timeout']}")
         lines.append(GROK_HOOKS_END)
         old = path.read_text(encoding="utf-8") if path.exists() else ""
-        rest = _strip_grok_hooks_block(old).rstrip()
+        rest = _strip_grok_hooks_block(old)
+        if rest == old and GROK_HOOKS_BEGIN in old:
+            raise ValueError("our block there has no end marker")
+        rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + "\n".join(lines) + "\n"
+        if not _parses_as_toml(new):
+            raise ValueError("the file would not parse as TOML with our block added")
         if new != old:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(new, encoding="utf-8")

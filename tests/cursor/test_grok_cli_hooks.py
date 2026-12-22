@@ -246,3 +246,61 @@ def test_turn_payload_carries_the_brand(monkeypatch):
     monkeypatch.setattr(unbound, "_client_brand", "grok-cli")
     sent = _sent(monkeypatch, lambda: unbound.send_to_api({"conversation_id": "c", "unbound_app_label": "cursor"}, "key"))
     assert (sent["unbound_app_label"], sent["client_brand"]) == ("cursor", "grok-cli")
+
+
+# --- review fixes ---------------------------------------------------------------
+
+_BROKEN = 'model = "grok-4"\n' + mdm.GROK_HOOKS_BEGIN + '\n[[hooks.stop]]\ncommand = "x"\nadmin = "kept"\n'
+
+
+def test_a_block_without_its_end_marker_is_never_stripped(tmp_path):
+    """Otherwise everything after our begin marker, an admin's settings included, would be deleted."""
+    path = tmp_path / "managed_config.toml"
+    path.write_text(_BROKEN)
+    assert mdm.remove_grok_managed_hooks(path)
+    assert path.read_text() == _BROKEN
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert path.read_text() == _BROKEN
+
+
+def test_a_file_our_block_would_break_is_left_alone(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    admin = '[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n'
+    path.write_text(admin)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert path.read_text() == admin
+    assert list(tmp_path.iterdir()) == [path]  # no temp file left behind
+
+
+def test_user_setup_also_refuses_a_broken_block_or_bad_toml(tmp_path, monkeypatch):
+    monkeypatch.setattr(user_setup.platform, "system", lambda: "Darwin")
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    hooks_json = tmp_path / "hooks.json"
+    hooks_json.write_text((REPO / "cursor" / "hooks.json").read_text())
+    path = tmp_path / "managed_config.toml"
+    for text in (_BROKEN, '[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n'):
+        path.write_text(text)
+        assert user_setup.write_grok_managed_hooks(hooks_json, tmp_path / "unbound.py") is False
+        assert path.read_text() == text
+    path.write_text(_BROKEN)
+    assert user_setup.remove_grok_managed_hooks() == "not_found"
+    assert path.read_text() == _BROKEN
+
+
+def test_mdm_removes_the_user_level_grok_block_with_the_user_level_hook(tmp_path, monkeypatch):
+    """The user block points at ~/.cursor/hooks/unbound.py, which MDM deletes; /etc/grok takes over."""
+    home = tmp_path / "home"
+    (home / ".cursor" / "hooks").mkdir(parents=True)
+    (home / ".cursor" / "hooks.json").write_text("{}")
+    (home / ".cursor" / "hooks" / "unbound.py").write_text("")
+    user_file = home / ".grok" / "managed_config.toml"
+    user_file.parent.mkdir()
+    user_file.write_text('model = "grok-4"\n')
+    mdm.write_grok_managed_hooks(HOOKS, lambda ev: str(home / ".cursor" / "hooks" / "unbound.py"), user_file)
+    ran_as = []
+    monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn, *a, **k: ran_as.append(user) or fn(*a, **k))
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+    mdm.remove_user_level_hooks("alice", home)
+    assert ran_as == ["alice"]
+    assert tomllib.loads(user_file.read_text()) == {"model": "grok-4"}
+    assert not (home / ".cursor" / "hooks.json").exists()

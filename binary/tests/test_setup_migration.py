@@ -2175,3 +2175,19 @@ def test_binary_setup_sends_each_receipt_and_deletes_it_on_a_2xx(env, monkeypatc
                           "copilot": None, "augment_code": receipts["augment_code"], "antigravity": None}
     assert not (removals / "claude-code.json").exists()
     assert (removals / "augment_code.json").exists(), "kept for the next run until the backend takes it"
+
+
+def test_cursor_writes_the_grok_cli_block_with_binary_commands(env):
+    _plant_python_era_artifacts(env["home"], env["tmp"])
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    block = (env["tmp"] / "etc-grok" / "managed_config.toml").read_text()
+    assert f'"\\"{BIN}\\" hook cursor preToolUse"' in block
+    assert "hooks/unbound.py" not in block
+    assert not (env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py").exists()
+
+
+def test_a_failed_grok_write_keeps_the_script_a_python_era_grok_block_runs(env, monkeypatch):
+    _plant_python_era_artifacts(env["home"], env["tmp"])
+    monkeypatch.setattr(env["modules"]["cursor"], "write_grok_managed_hooks", lambda *a, **k: False)
+    setup_cmd.run(["--api-key", "admin-key"])
+    assert (env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py").exists()
