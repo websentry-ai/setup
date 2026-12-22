@@ -914,10 +914,29 @@ def _build_user_prompt_payload(recent_user_prompts):
     }
 
 
+_client_brand = 'cursor'
+
+
+def client_brand(event) -> str:
+    """Which name of this one tool ran the hook. The app label stays 'cursor'; this only names it.
+
+    The Grok CLI sets GROK_HOOK_EVENT on every hook it runs. The editor is Grok Build from 3.32,
+    the same boundary discovery uses. Year-style versions (2026.x) are the CLI, not the editor."""
+    if os.environ.get('GROK_HOOK_EVENT'):
+        return 'grok-cli'
+    m = re.match(r'\s*(\d+)\.(\d+)', str(event.get('cursor_version') or ''))
+    if m and (3, 32) <= (int(m.group(1)), int(m.group(2))) and int(m.group(1)) < 100:
+        return 'grok-build'
+    return 'cursor'
+
+
 def send_to_hook_api(request_body, api_key):
     """Send request to /v1/hooks/pretool endpoint."""
     if not api_key:
         return {}
+    metadata = (request_body.get('pre_tool_use_data') or {}).get('metadata')
+    if isinstance(metadata, dict):
+        metadata['client_brand'] = _client_brand
 
     url = f"{UNBOUND_GATEWAY_URL}/v1/hooks/pretool"
     data = json.dumps(request_body)
@@ -10399,6 +10418,7 @@ def send_to_api(exchange, api_key):
         return False
     
     url = f"{UNBOUND_GATEWAY_URL}/v1/hooks/cursor"
+    exchange['client_brand'] = _client_brand
     data = json.dumps(exchange)
 
     for attempt in range(3):
@@ -10956,6 +10976,9 @@ def main():
         except json.JSONDecodeError:
             _emit("{}")
             return
+
+        global _client_brand
+        _client_brand = client_brand(event)
 
         # Get event details
         hook_event_name = event.get('hook_event_name')

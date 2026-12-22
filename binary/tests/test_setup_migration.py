@@ -70,6 +70,8 @@ def env(tmp_path, monkeypatch):
                         lambda: tmp_path / "managed-codex")
     monkeypatch.setattr(modules["cursor"], "get_enterprise_hooks_dir",
                         lambda: tmp_path / "enterprise-cursor")
+    monkeypatch.setattr(modules["cursor"], "get_grok_managed_config",
+                        lambda: tmp_path / "etc-grok" / "managed_config.toml")
     monkeypatch.setattr(modules["augment"], "get_managed_settings_dir",
                         lambda: tmp_path / "managed-augment")
     # NEVER run real launchctl from tests — the dev machine may have live

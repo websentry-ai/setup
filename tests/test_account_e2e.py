@@ -698,6 +698,16 @@ def _without_dropped_keys(body):
     return body
 
 
+def _without_brand(tool, body, checks):
+    """Cursor's hook names which brand ran it on the turn and each check; with no version sent, that is Cursor."""
+    if tool != 'cursor':
+        return
+    assert body.pop('client_brand', None) == 'cursor', 'the PR hook sent no brand on the turn'
+    for check in checks:
+        metadata = check['pre_tool_use_data']['metadata']
+        assert metadata.pop('client_brand', None) == 'cursor', 'the PR hook sent no brand on a check'
+
+
 def _same_turn_twice(tool, tmp_path, gateway_factory, commands, pre=True):
     """The turn log and policy checks the PR hook and the staging hook send for one identical turn."""
     # One session for both, but each run's own clock: the hook drops transcript lines older than the prompt it saw.
@@ -710,6 +720,8 @@ def _same_turn_twice(tool, tmp_path, gateway_factory, commands, pre=True):
             hook = HOOKS[tool] if version == 'pr' else staging_hook(tool, tmp_path)
             body, turn = run_turn(tool, box, capture, commands, hook=hook, session=session, pre=pre)
             checks = [r['body'] for r in capture.requests if 'pretool' in r['path']]
+            if version == 'pr':
+                _without_brand(tool, body, checks)
             results[version] = {'body': _normalise(body, root), 'checks': _normalise(checks, root), 'turn': turn,
                                 'paths': sorted({r['path'] for r in capture.requests})}
         finally:

@@ -18,6 +18,7 @@ import socketserver
 import socket
 import hashlib
 import json
+import shlex
 
 HOOKS_URL = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/cursor/hooks.json"
 SCRIPT_URL = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/cursor/unbound.py"
@@ -409,6 +410,77 @@ def rewrite_hook_commands_for_windows(hooks_json_path: Path, script_path: Path) 
     return True
 
 
+GROK_HOOKS_BEGIN = "# >>> unbound cursor hooks (written by Unbound setup; edits here are replaced)"
+GROK_HOOKS_END = "# <<< unbound cursor hooks"
+
+
+def get_grok_managed_config() -> Optional[Path]:
+    """The Grok CLI (the Cursor CLI on its grok channel) runs Cursor-format entries from
+    $GROK_HOME/managed_config.toml even when it ignores ~/.cursor/hooks.json. None on Windows."""
+    if platform.system().lower() == "windows":
+        return None
+    return Path(os.environ.get("GROK_HOME") or Path.home() / ".grok") / "managed_config.toml"
+
+
+def _strip_grok_hooks_block(text: str) -> str:
+    kept, inside = [], False
+    for line in text.splitlines(keepends=True):
+        mark = line.strip()
+        if mark == GROK_HOOKS_BEGIN:
+            inside = True
+        elif inside and mark == GROK_HOOKS_END:
+            inside = False
+        elif not inside:
+            kept.append(line)
+    return "".join(kept)
+
+
+def write_grok_managed_hooks(hooks_json: Path, script_path: Path) -> bool:
+    """Mirror hooks.json's events and timeouts as Grok TOML entries, keeping anything else the file holds."""
+    path = get_grok_managed_config()
+    if path is None:
+        return True
+    try:
+        command = json.dumps(shlex.quote(str(script_path)))
+        lines = [GROK_HOOKS_BEGIN]
+        for event, entries in json.loads(hooks_json.read_text(encoding="utf-8"))["hooks"].items():
+            for entry in entries:
+                lines += [f"[[hooks.{event}]]", f"command = {command}"]
+                if isinstance(entry.get("timeout"), int):
+                    lines.append(f"timeout = {entry['timeout']}")
+        lines.append(GROK_HOOKS_END)
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        rest = _strip_grok_hooks_block(old).rstrip()
+        new = (rest + "\n\n" if rest else "") + "\n".join(lines) + "\n"
+        if new != old:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(new, encoding="utf-8")
+        print("✅ Grok CLI hooks written")
+        return True
+    except Exception as e:
+        print(f"⚠️  Could not write Grok CLI hooks to {path}: {e}")
+        return False
+
+
+def remove_grok_managed_hooks() -> str:
+    path = get_grok_managed_config()
+    if path is None or not path.exists():
+        return "not_found"
+    try:
+        old = path.read_text(encoding="utf-8")
+        rest = _strip_grok_hooks_block(old)
+        if rest == old:
+            return "not_found"
+        if rest.strip():
+            path.write_text(rest.rstrip() + "\n", encoding="utf-8")
+        else:
+            path.unlink()
+        return "cleared"
+    except Exception as e:
+        print(f"Failed to clear Grok CLI hooks from {path}: {e}")
+        return "failed"
+
+
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL):
     hooks_dir = Path.home() / ".cursor" / "hooks"
     hooks_json = Path.home() / ".cursor" / "hooks.json"
@@ -434,6 +506,9 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL):
         print("✅ Made unbound.py executable")
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
+
+    # Same hook for the Grok CLI. A failure here leaves Cursor itself covered, so it doesn't fail setup.
+    write_grok_managed_hooks(hooks_json, script_path)
 
     return True
 
@@ -600,6 +675,11 @@ def clear_setup() -> bool:
     elif _r == "failed":
         any_failed = True
     _r = _clear_path(Path.home() / ".cursor" / "hooks" / "unbound.py", "Cursor unbound.py hook")
+    if _r == "cleared":
+        any_cleared = True
+    elif _r == "failed":
+        any_failed = True
+    _r = remove_grok_managed_hooks()
     if _r == "cleared":
         any_cleared = True
     elif _r == "failed":

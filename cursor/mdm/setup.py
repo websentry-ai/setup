@@ -913,6 +913,95 @@ def rewrite_gateway_url_in_file(path: Path, gateway_url: str) -> None:
         path.write_text(new_text, encoding="utf-8")
 
 
+GROK_HOOKS_BEGIN = "# >>> unbound cursor hooks (written by Unbound setup; edits here are replaced)"
+GROK_HOOKS_END = "# <<< unbound cursor hooks"
+
+
+def get_grok_managed_config() -> Optional[Path]:
+    """Grok's root-owned admin config, or None where there is none (Windows).
+
+    The Grok CLI is the Cursor CLI on its grok channel. It never reads Cursor's enterprise
+    hooks.json, but always runs Cursor-format entries listed here, and users can't disable them."""
+    if platform.system().lower() in ("darwin", "linux"):
+        return Path("/etc/grok/managed_config.toml")
+    return None
+
+
+def _strip_grok_hooks_block(text: str) -> str:
+    kept, inside = [], False
+    for line in text.splitlines(keepends=True):
+        mark = line.strip()
+        if mark == GROK_HOOKS_BEGIN:
+            inside = True
+        elif inside and mark == GROK_HOOKS_END:
+            inside = False
+        elif not inside:
+            kept.append(line)
+    return "".join(kept)
+
+
+def render_grok_hooks_block(hooks: dict, command_for) -> str:
+    """Cursor's own entries as Grok admin-tier TOML, one per hooks.json entry, same events and timeouts.
+    Commands are absolute: an admin-tier entry runs from its config file's folder."""
+    lines = [GROK_HOOKS_BEGIN]
+    for event, entries in hooks.items():
+        for entry in entries:
+            lines.append(f"[[hooks.{event}]]")
+            lines.append(f"command = {json.dumps(command_for(event))}")
+            if isinstance(entry.get("timeout"), int):
+                lines.append(f"timeout = {entry['timeout']}")
+    lines.append(GROK_HOOKS_END)
+    return "\n".join(lines) + "\n"
+
+
+def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> bool:
+    """Put our block in Grok's managed config, keeping anything else the file holds."""
+    path = path or get_grok_managed_config()
+    if path is None:
+        return True
+    try:
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        rest = _strip_grok_hooks_block(old).rstrip()
+        new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
+        if new != old:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(new, encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(tmp, 0o644)
+            tmp.replace(path)
+        print(f"✅ Grok CLI hooks written to {path}")
+        return True
+    except Exception as e:
+        print(f"⚠️  Could not write Grok CLI hooks to {path}: {e}")
+        return False
+
+
+def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
+    """Take our block out of Grok's managed config; delete the file if nothing else is left."""
+    path = path or get_grok_managed_config()
+    if path is None or not path.exists():
+        return True
+    try:
+        old = path.read_text(encoding="utf-8")
+        rest = _strip_grok_hooks_block(old)
+        if rest == old:
+            return True
+        if rest.strip():
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(rest.rstrip() + "\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(tmp, 0o644)
+            tmp.replace(path)
+        else:
+            path.unlink()
+        print(f"Cleared Grok CLI hooks from {path}")
+        return True
+    except Exception as e:
+        print(f"Failed to clear Grok CLI hooks from {path}: {e}")
+        return False
+
+
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     enterprise_dir = get_enterprise_hooks_dir()
     hooks_dir = enterprise_dir / "hooks"
@@ -972,6 +1061,9 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         print("✅ Made unbound.py executable")
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
+
+    # Same hook for the Grok CLI. A failure here leaves Cursor itself covered, so it doesn't fail setup.
+    write_grok_managed_hooks(json.loads(new_hooks_content)["hooks"], lambda _event: shlex.quote(str(script_path)))
 
     return True, hooks_changed
 
@@ -1150,6 +1242,9 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
         except Exception as e:
             teardown_failed = True
             print(f"Failed to clear hooks directory: {e}")
+
+    if not remove_grok_managed_hooks():
+        teardown_failed = True
 
     # Remove environment variable from all users
     print("\nClearing environment variables...")
