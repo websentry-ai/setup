@@ -34,8 +34,7 @@ ERROR_LOG = _CONFIG_DIR / "hooks" / "error.log"
 LAST_REPORT_FILE = _CONFIG_DIR / "hooks" / ".last_error_report"
 # Claude Code's shells: Bash everywhere, and its PowerShell tool, on by default on Windows.
 SHELL_TOOL_NAMES = ('Bash', 'PowerShell')
-ALLOWED_NON_MCP_HOOK_NAMES = ['Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep']  # MCP tools (mcp__*) are always checked separately
-NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep'}
+NATIVE_FILE_TOOLS = {'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep', 'Glob'}
 MCP_TOOL_PREFIX = 'mcp__'
 # INVARIANT: every skill entry below carries a tool_use_id - the native one
 # when the tool reports it, otherwise a deterministic synthetic one. The backend
@@ -4491,8 +4490,6 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
         builtin_seg = tool_name[len(MCP_TOOL_PREFIX):].split('__', 1)[0]
         if builtin_seg in COWORK_BUILTIN_MCP_SERVERS:
             return {}
-    if not is_mcp and tool_name not in ALLOWED_NON_MCP_HOOK_NAMES:
-        return {}
 
     cache = load_policy_cache()
     tools_to_check = cache.get('tools_to_check', []) if cache else []
