@@ -646,6 +646,27 @@ def redact_secrets(text, key=None):
     return text
 
 
+def curl_with_auth(auth_headers, curl_args, **run_kwargs):
+    """subprocess.run for curl with the auth headers in a 0600 temp file, so the key stays off the process list."""
+    fd, header_file = tempfile.mkstemp(prefix=".curlhdr.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(auth_headers) + "\n")
+        return subprocess.run(["curl", "-H", f"@{header_file}", *curl_args], **run_kwargs)
+    finally:
+        try:
+            os.unlink(header_file)
+        except OSError:
+            pass
+
+
+def _auth_curl_config(api_key, body):
+    # Fire-and-forget posts pass header and body as a curl config on stdin (-K -), leaving no temp file behind.
+    return ('header = ' + _curl_config_value(f'Authorization: Bearer {api_key}') + '\n'
+            'header = "Content-Type: application/json"\n'
+            'data-binary = ' + _curl_config_value(body) + '\n')
+
+
 def report_error_to_gateway(message, category='general', api_key=None):
     """Fire-and-forget error report to gateway. Never blocks, never raises."""
     global _reporting_error
@@ -659,15 +680,12 @@ def report_error_to_gateway(message, category='general', api_key=None):
             'hook_source': 'cursor',
         })
         proc = subprocess.Popen(
-            ["curl", "-fsSL", "-X", "POST",
-             "-H", f"Authorization: Bearer {api_key}",
-             "-H", "Content-Type: application/json",
-             "--data-binary", "@-",
+            ["curl", "-fsSL", "-X", "POST", "-K", "-",
              f"{UNBOUND_GATEWAY_URL}/v1/hooks/errors"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        proc.stdin.write(payload.encode())
+        proc.stdin.write(_auth_curl_config(api_key, payload).encode())
         proc.stdin.close()
     except Exception:
         pass
@@ -924,9 +942,9 @@ def send_to_hook_api(request_body, api_key):
 
     for attempt in range(PRETOOL_ATTEMPTS):
         try:
-            result = subprocess.run(
-                ["curl", "-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
+            result = curl_with_auth(
+                [f"Authorization: Bearer {api_key}"],
+                ["-fsSL", "-X", "POST",
                  "-H", "Content-Type: application/json",
                  "--data-binary", "@-", url],
                 input=data.encode(),
@@ -1024,9 +1042,9 @@ def poll_approval_status(api_key, policy_ids, application_id, request_id='', tim
         time.sleep(_next_poll_interval(time.monotonic() - start))
         for attempt in range(3):
             try:
-                result = subprocess.run(
-                    ["curl", "-fsSL", "-X", "POST",
-                     "-H", f"Authorization: Bearer {api_key}",
+                result = curl_with_auth(
+                    [f"Authorization: Bearer {api_key}"],
+                    ["-fsSL", "-X", "POST",
                      "-H", "Content-Type: application/json",
                      "--data-binary", "@-", url],
                     input=body.encode(),
@@ -3708,14 +3726,11 @@ def _repo_gate_incident_ordinal():
 def _repo_gate_post(body, api_key):
     """Never waited on, so the blocking path stays free of synchronous work."""
     proc = subprocess.Popen(
-        ['curl', '-fsSL', '--max-time', '10', '-X', 'POST',
-         '-H', 'Authorization: Bearer %s' % api_key,
-         '-H', 'Content-Type: application/json',
-         '--data-binary', '@-',
+        ['curl', '-fsSL', '--max-time', '10', '-X', 'POST', '-K', '-',
          '%s/v1/hooks/pretool' % UNBOUND_GATEWAY_URL],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proc.stdin.write(body.encode())
+    proc.stdin.write(_auth_curl_config(api_key, body).encode())
     proc.stdin.close()
 
 
@@ -10403,9 +10418,9 @@ def send_to_api(exchange, api_key):
 
     for attempt in range(3):
         try:
-            result = subprocess.run(
-                ["curl", "-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
+            result = curl_with_auth(
+                [f"Authorization: Bearer {api_key}"],
+                ["-fsSL", "-X", "POST",
                  "-H", "Content-Type: application/json",
                  "--data-binary", "@-", url],
                 input=data.encode(),

@@ -179,6 +179,32 @@ def _hook_sha():
     return _cached_hook_sha
 
 
+def _curl_config_value(value):
+    # curl -K strings unescape backslash sequences, so escape them for the JSON body to survive.
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def curl_with_auth(auth_headers, curl_args, **run_kwargs):
+    """subprocess.run for curl with the auth headers in a 0600 temp file, so the key stays off the process list."""
+    fd, header_file = tempfile.mkstemp(prefix=".curlhdr.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(auth_headers) + "\n")
+        return subprocess.run(["curl", "-H", f"@{header_file}", *curl_args], **run_kwargs)
+    finally:
+        try:
+            os.unlink(header_file)
+        except OSError:
+            pass
+
+
+def _auth_curl_config(api_key, body):
+    # Fire-and-forget posts pass header and body as a curl config on stdin (-K -), leaving no temp file behind.
+    return ('header = ' + _curl_config_value(f'Authorization: Bearer {api_key}') + '\n'
+            'header = "Content-Type: application/json"\n'
+            'data-binary = ' + _curl_config_value(body) + '\n')
+
+
 def report_error_to_gateway(message, category='general', api_key=None, extra=None):
     """Fire-and-forget error report to gateway. Never blocks, never raises."""
     global _reporting_error
@@ -196,15 +222,12 @@ def report_error_to_gateway(message, category='general', api_key=None, extra=Non
             'hook_sha': _hook_sha(),
         })
         proc = subprocess.Popen(
-            ["curl", "-fsSL", "-X", "POST",
-             "-H", f"Authorization: Bearer {api_key}",
-             "-H", "Content-Type: application/json",
-             "--data-binary", "@-",
+            ["curl", "-fsSL", "-X", "POST", "-K", "-",
              f"{UNBOUND_GATEWAY_URL}/v1/hooks/errors"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        proc.stdin.write(payload.encode())
+        proc.stdin.write(_auth_curl_config(api_key, payload).encode())
         proc.stdin.close()
     except Exception:
         pass
@@ -1132,9 +1155,9 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
 
     for attempt in range(PRETOOL_ATTEMPTS):
         try:
-            result = subprocess.run(
-                ["curl", "-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
+            result = curl_with_auth(
+                [f"Authorization: Bearer {api_key}"],
+                ["-fsSL", "-X", "POST",
                  "-H", "Content-Type: application/json",
                  "--data-binary", "@-", url],
                 input=data.encode(),
@@ -1187,9 +1210,9 @@ def poll_approval_status(api_key: str, policy_ids: list, application_id: str, re
         time.sleep(_next_poll_interval(time.monotonic() - start))
         for attempt in range(3):
             try:
-                result = subprocess.run(
-                    ["curl", "-fsSL", "-X", "POST",
-                     "-H", f"Authorization: Bearer {api_key}",
+                result = curl_with_auth(
+                    [f"Authorization: Bearer {api_key}"],
+                    ["-fsSL", "-X", "POST",
                      "-H", "Content-Type: application/json",
                      "--data-binary", "@-", url],
                     input=body.encode(),
@@ -4394,9 +4417,9 @@ def _sync_skills_once(api_key: str) -> None:
         # Both labels share this folder, so the gateway syncs claude-code and cowork as one skill set.
         payload = json.dumps({'installed': installed_skill_report(),
                               'app_label': os.environ.get('UNBOUND_SKILL_SYNC_APP_LABEL') or 'claude-code'})
-        result = subprocess.run(
-            ["curl", "-fsSL", "-X", "POST",
-             "-H", f"Authorization: Bearer {api_key}",
+        result = curl_with_auth(
+            [f"Authorization: Bearer {api_key}"],
+            ["-fsSL", "-X", "POST",
              "-H", "Content-Type: application/json",
              "--data-binary", "@-", f"{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync"],
             input=payload.encode(), capture_output=True, timeout=SKILLS_SYNC_TIMEOUT_SECONDS,
@@ -5448,14 +5471,11 @@ def _repo_gate_incident_ordinal():
 def _repo_gate_post(body: str, api_key: str):
     """Never waited on, so the blocking path stays free of synchronous work."""
     proc = subprocess.Popen(
-        ['curl', '-fsSL', '--max-time', '10', '-X', 'POST',
-         '-H', 'Authorization: Bearer %s' % api_key,
-         '-H', 'Content-Type: application/json',
-         '--data-binary', '@-',
+        ['curl', '-fsSL', '--max-time', '10', '-X', 'POST', '-K', '-',
          '%s/v1/hooks/pretool' % UNBOUND_GATEWAY_URL],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proc.stdin.write(body.encode())
+    proc.stdin.write(_auth_curl_config(api_key, body).encode())
     proc.stdin.close()
 
 
@@ -12279,9 +12299,9 @@ def send_to_api(exchange: Dict, api_key: str) -> bool:
 
     for attempt in range(3):
         try:
-            result = subprocess.run(
-                ["curl", "-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
+            result = curl_with_auth(
+                [f"Authorization: Bearer {api_key}"],
+                ["-fsSL", "-X", "POST",
                  "-H", "Content-Type: application/json",
                  "--data-binary", "@-", url],
                 input=data,
@@ -13335,27 +13355,19 @@ def _upload_mcp_diagnostic(payload, api_key):
     except Exception as exc:
         log_error('mcp diagnostic serialize failed: %s' % exc, 'mcp_server')
         return
-    proc = None
     try:
-        proc = subprocess.Popen(
-            ['curl', '-fsSL', '--max-time', '30', '-X', 'POST',
-             '-H', 'Authorization: Bearer %s' % api_key,
+        # subprocess.run kills and reaps curl on timeout.
+        result = curl_with_auth(
+            [f"Authorization: Bearer {api_key}"],
+            ['-fsSL', '--max-time', '30', '-X', 'POST',
              '-H', 'Content-Type: application/json',
              '--data-binary', '@-',
              '%s/v1/hooks/mcp-diagnostics' % UNBOUND_GATEWAY_URL],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        proc.communicate(body.encode(), timeout=35)
+            input=body.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35)
         # curl -f exits non-zero on HTTP/transfer errors without raising.
-        if proc.returncode:
-            log_error('mcp diagnostic upload: curl exit %s' % proc.returncode, 'mcp_server')
+        if result.returncode:
+            log_error('mcp diagnostic upload: curl exit %s' % result.returncode, 'mcp_server')
     except Exception as exc:
-        # Don't leave an orphaned curl on timeout — kill and reap it.
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-                proc.communicate()
-            except Exception:
-                pass
         log_error('mcp diagnostic upload failed: %s' % exc, 'mcp_server')
 
 

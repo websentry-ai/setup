@@ -434,6 +434,18 @@ def curl_with_auth(auth_headers: List[str], curl_args: List[str], *,
             pass
 
 
+def _curl_config_value(value):
+    # curl -K strings unescape backslash sequences, so escape them for the JSON body to survive.
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _auth_curl_config(api_key, body):
+    # Fire-and-forget posts pass header and body as a curl config on stdin (-K -), leaving no temp file behind.
+    return ('header = ' + _curl_config_value(f'Authorization: Bearer {api_key}') + '\n'
+            'header = "Content-Type: application/json"\n'
+            'data-binary = ' + _curl_config_value(body) + '\n')
+
+
 def _hook_sha():
     """Hash of the running file, so a report names the hook version that made it."""
     global _cached_hook_sha
@@ -3714,14 +3726,11 @@ def _repo_gate_incident_ordinal():
 def _repo_gate_post(body, api_key):
     """Never waited on, so the blocking path stays free of synchronous work."""
     proc = subprocess.Popen(
-        ['curl', '-fsSL', '--max-time', '10', '-X', 'POST',
-         '-H', 'Authorization: Bearer %s' % api_key,
-         '-H', 'Content-Type: application/json',
-         '--data-binary', '@-',
+        ['curl', '-fsSL', '--max-time', '10', '-X', 'POST', '-K', '-',
          '%s/v1/hooks/pretool' % UNBOUND_GATEWAY_URL],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proc.stdin.write(body.encode())
+    proc.stdin.write(_auth_curl_config(api_key, body).encode())
     proc.stdin.close()
 
 

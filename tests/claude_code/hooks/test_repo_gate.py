@@ -982,9 +982,10 @@ class TestIncidentReporting(RepoGateCase):
         argv = popen.call_args.args[0]
         self.assertEqual(argv[0], 'curl')
         self.assertTrue(argv[-1].endswith('/v1/hooks/pretool'))
-        self.assertIn('Authorization: Bearer KEY', argv)
+        self.assertNotIn('KEY', ' '.join(argv))
         self.assertIn('--max-time', argv)
-        proc.stdin.write.assert_called_once_with(b'{"repository": "acme/widgets"}')
+        proc.stdin.write.assert_called_once_with(
+            unbound._auth_curl_config('KEY', '{"repository": "acme/widgets"}').encode())
         proc.stdin.close.assert_called_once_with()
 
     def test_a_hung_gateway_still_blocks(self):

@@ -1437,9 +1437,10 @@ def test_report_is_handed_off_without_ever_being_waited_on(hook):
     argv = popen.call_args.args[0]
     assert argv[0] == 'curl'
     assert argv[-1].endswith('/v1/hooks/pretool')
-    assert 'Authorization: Bearer KEY' in argv
+    assert 'KEY' not in ' '.join(argv)
     assert '--max-time' in argv, 'a hung gateway must not leave curl forever'
-    proc.stdin.write.assert_called_once_with(b'{"repository": "acme/thing"}')
+    proc.stdin.write.assert_called_once_with(
+        hook._auth_curl_config('KEY', '{"repository": "acme/thing"}').encode())
     proc.stdin.close.assert_called_once_with()
 
 
