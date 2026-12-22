@@ -4496,7 +4496,7 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     need_pull_policies = cache is None or is_cache_stale(cache)
 
     # Every other tool reaches the gateway with the same 40.5s budget as Bash (2 x 20s curl + 0.5s, send_to_hook_api),
-    # inside the 15000s PreToolUse timeout setup.py installs, so a stalled gateway still returns the failure action.
+    # inside every PreToolUse timeout we install (15000s setup.py, 60s container managed-settings.json).
     if (
         tool_name in NATIVE_FILE_TOOLS
         and tool_name not in tools_to_check
@@ -4593,6 +4593,8 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     # A Grep or Glob command is only its pattern, so its approval also names the path it searches.
     approval_key = (f"{tool_name}:{command}:{metadata.get('file_path', '')}" if tool_name in ('Grep', 'Glob')
                     else f"{tool_name}:{command}")
+    if command == tool_name:  # no command was extracted, so the approval is tied to this exact input
+        approval_key += ':' + hashlib.sha256(json.dumps(tool_input, sort_keys=True, default=str).encode()).hexdigest()
     is_retry = _is_approval_retry(approval_key)
 
     # Raw CLAUDE_CODE_ENTRYPOINT, forwarded so the gateway can tell a headless

@@ -1739,6 +1739,20 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
             self.assertEqual(sent, [])
             self.assertEqual(result, {})
 
+    def test_tool_name_only_approval_does_not_cover_other_input(self):
+        approved = []
+        def retry(key):
+            approved.append(key)
+            return len(approved) == 1
+        with patch.object(unbound, "_is_approval_retry", retry), \
+             patch.object(unbound, "_get_approval_marker_data", lambda: {"policyIds": ["p1"]}), \
+             patch.object(unbound, "_clear_approval_marker", lambda: None), \
+             patch.object(unbound, "poll_approval_status", lambda *a, **k: 'approved'):
+            self._send({"todos": [{"content": "a"}]}, ["TodoWrite"], tool_name="TodoWrite")
+            self._send({"todos": [{"content": "b"}]}, ["TodoWrite"], tool_name="TodoWrite")
+        self.assertTrue(all(k.startswith("TodoWrite:TodoWrite:") for k in approved))
+        self.assertNotEqual(approved[0], approved[1])
+
     def test_grep_is_skipped_when_no_policy_needs_it(self):
         sent, result = self._send({"pattern": ".", "path": "test.env"}, ["Read"])
         self.assertEqual(sent, [])
