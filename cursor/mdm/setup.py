@@ -954,10 +954,10 @@ def _parses_as_toml(text: str) -> bool:
         return False
 
 
-def _replace_text(path: Path, text: str) -> None:
-    """Swap in new text through a fresh temp file, keeping an existing file's mode (0644 for a new one)
-    minus group and world write: the file picks a command other users run."""
-    mode = (stat.S_IMODE(os.stat(path).st_mode) if path.exists() else 0o644) & ~0o022
+def _replace_text(path: Path, text: str, mode: Optional[int] = None) -> None:
+    """Swap in new text through a fresh temp file. mode None keeps an existing file's mode."""
+    if mode is None:
+        mode = stat.S_IMODE(os.stat(path).st_mode) if path.exists() else 0o644
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -985,13 +985,20 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Grok reads its admin config as each user, so like the enterprise hooks.json it is always
+# readable by all and writable only by root, whatever mode it was left with.
+GROK_CONFIG_MODE, GROK_DIR_MODE = 0o644, 0o755
+
+
 def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> bool:
     """Put our block in Grok's managed config, keeping anything else the file holds.
-    A file we can't add to cleanly (a broken block of ours, or a result that won't parse) is left as it is."""
+    A file we can't add to cleanly (a link, a broken block of ours, or a result that won't parse) is left as it is."""
     path = path or get_grok_managed_config()
     if path is None:
         return True
     try:
+        if path.is_symlink():
+            raise ValueError("it is a link")
         old = path.read_text(encoding="utf-8") if path.exists() else ""
         rest = _strip_grok_hooks_block(old)
         if rest == old and GROK_HOOKS_BEGIN in old:
@@ -1000,12 +1007,13 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if not _parses_as_toml(new):
             raise ValueError("the file would not parse as TOML with our block added")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(path.parent, GROK_DIR_MODE)
         if new != old:
-            if not path.parent.exists():
-                path.parent.mkdir(parents=True)
-                if os.name != "nt":
-                    os.chmod(path.parent, 0o755)  # Grok reads it as each user, whatever root's umask
-            _replace_text(path, new)
+            _replace_text(path, new, GROK_CONFIG_MODE)
+        elif os.name != "nt":
+            os.chmod(path, GROK_CONFIG_MODE)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
     except Exception as e:
@@ -1013,18 +1021,21 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         return False
 
 
-def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
-    """Take our block out of Grok's managed config; delete the file if nothing else is left."""
+def remove_grok_managed_hooks(path: Optional[Path] = None, mode: Optional[int] = GROK_CONFIG_MODE) -> bool:
+    """Take our block out of Grok's managed config; delete the file if nothing else is left.
+    mode None keeps the file's own mode (a user's file, edited as that user)."""
     path = path or get_grok_managed_config()
     if path is None or not path.exists():
         return True
     try:
+        if path.is_symlink():
+            raise ValueError("it is a link")
         old = path.read_text(encoding="utf-8")
         rest = _strip_grok_hooks_block(old)
         if rest == old:
             return True
         if rest.strip():
-            _replace_text(path, rest.rstrip() + "\n")
+            _replace_text(path, rest.rstrip() + "\n", mode)
         else:
             path.unlink()
         print(f"Cleared Grok CLI hooks from {path}")
@@ -1038,7 +1049,7 @@ def _remove_user_grok_hooks(home_dir: Path) -> bool:
     """Run as the user: user-level setup's block in ~/.grok, which points at the user script MDM removes.
     Only a regular file is read, so a FIFO planted there can't block the run."""
     path = Path(home_dir) / ".grok" / "managed_config.toml"
-    return remove_grok_managed_hooks(path) if path.is_file() else True
+    return remove_grok_managed_hooks(path, mode=None) if path.is_file() and not path.is_symlink() else True
 
 
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:

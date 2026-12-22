@@ -322,14 +322,39 @@ def test_the_user_grok_cleanup_is_time_bounded(tmp_path, monkeypatch):
     assert seen.get("_timeout")
 
 
-def test_a_rewrite_keeps_the_files_mode(tmp_path):
-    path = tmp_path / "managed_config.toml"
+def test_the_system_file_is_always_readable_by_all_and_writable_only_by_root(tmp_path):
+    """Grok reads it as each user; a 0600 file would silently drop the hook, a 0666 one let users change it."""
+    path = tmp_path / "grok" / "managed_config.toml"
+    path.parent.mkdir(mode=0o700)
+    for left_with in (0o600, 0o666):
+        path.write_text('model = "grok-4"\n')
+        os.chmod(path, left_with)
+        mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+        assert oct(path.stat().st_mode & 0o777) == oct(0o644)
+        assert oct(path.parent.stat().st_mode & 0o777) == oct(0o755)
+        os.chmod(path, left_with)
+        mdm.remove_grok_managed_hooks(path)
+        assert oct(path.stat().st_mode & 0o777) == oct(0o644)
+
+
+def test_a_users_own_file_keeps_its_mode_when_mdm_strips_the_user_block(tmp_path):
+    path = tmp_path / ".grok" / "managed_config.toml"
+    path.parent.mkdir()
     path.write_text('model = "grok-4"\n')
-    os.chmod(path, 0o600)
     mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    os.chmod(path, 0o600)
+    assert mdm._remove_user_grok_hooks(tmp_path)
     assert oct(path.stat().st_mode & 0o777) == oct(0o600)
-    mdm.remove_grok_managed_hooks(path)
-    assert oct(path.stat().st_mode & 0o777) == oct(0o600)
+    assert tomllib.loads(path.read_text()) == {"model": "grok-4"}
+
+
+def test_a_linked_config_is_neither_read_nor_replaced(tmp_path):
+    secret = tmp_path / "root-only.toml"
+    secret.write_text('token = "s"\n')
+    link = tmp_path / "managed_config.toml"
+    link.symlink_to(secret)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, link) is False
+    assert link.is_symlink() and secret.read_text() == 'token = "s"\n'
 
 
 def test_a_new_file_is_world_readable(tmp_path):
@@ -369,14 +394,6 @@ def test_user_setup_swaps_the_file_atomically_and_keeps_its_mode(tmp_path, monke
     assert swapped == [path]
     assert oct(path.stat().st_mode & 0o777) == oct(0o600)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["hooks.json", "managed_config.toml"]
-
-
-def test_a_writable_existing_file_loses_group_and_world_write(tmp_path):
-    path = tmp_path / "managed_config.toml"
-    path.write_text('model = "grok-4"\n')
-    os.chmod(path, 0o666)
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
-    assert oct(path.stat().st_mode & 0o777) == oct(0o644)
 
 
 def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
