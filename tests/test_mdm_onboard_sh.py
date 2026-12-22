@@ -31,7 +31,6 @@ TENANT_FRONTEND = "https://tenant-app.example.com"
 
 BASELINE_ARGV = [
     "setup",
-    "--api-key", "K",
     "--backend-url", "https://backend.getunbound.ai",
     "--gateway-url", "https://api.getunbound.ai",
 ]
@@ -253,7 +252,7 @@ def test_jamf_tenant_urls_and_tokens_combine(sandbox):
         "K", "", "https://tenant-backend.example.com", "https://tenant-api.example.com",
         "", "backfill", "skip-managed-settings", TENANT_FRONTEND))
     assert argv == [
-        "setup", "--api-key", "K",
+        "setup",
         "--backend-url", "https://tenant-backend.example.com",
         "--gateway-url", "https://tenant-api.example.com",
         "--frontend-url", TENANT_FRONTEND,
@@ -334,9 +333,18 @@ def test_an_older_runtime_with_the_key_still_clears(tmp_path):
     assert (tmp_path / "old-clear-ran").exists()
 
 
-def test_setup_never_hands_the_key_over_in_env(sandbox):
+def test_setup_hands_the_key_over_in_env_never_argv(sandbox):
+    argv = _setup_argv(sandbox, "--api-key", "MDM-KEY")
+    assert "MDM-KEY" not in argv
+    assert sandbox.hook_env() == ["MDM-KEY <unset>"]
+
+
+def test_install_report_key_never_reaches_curl_argv(sandbox):
     _setup_argv(sandbox, "--api-key", "MDM-KEY")
-    assert set(sandbox.hook_env()) == {"<unset> <unset>"}
+    reports = [c for c in sandbox.curl_calls() if any("install-report" in a for a in c)]
+    assert len(reports) == 1
+    assert "@-" in reports[0]
+    assert not any("MDM-KEY" in arg for arg in reports[0])
 
 
 def test_jamf_clear_ignores_parameter_11(sandbox):

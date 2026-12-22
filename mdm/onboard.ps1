@@ -291,17 +291,14 @@ function Main {
         # on sys.path and PYTHON* variables are ignored; onboard.py imports only the stdlib.
         $pythonArgs = @("-I", $tempPyFile)
 
+        # The admin key goes to onboard.py in env, never argv; onboard.py takes it out of env.
+        if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
+            $env:UNBOUND_MDM_KEY = $ApiKey
+        }
         if ($Clear) {
             $pythonArgs += "--clear"
             $pythonArgs += "--initiated-by"
             $pythonArgs += "mdm"
-            # The admin key goes to the clear in env, never argv; onboard.py takes it out of env.
-            if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
-                $env:UNBOUND_MDM_KEY = $ApiKey
-            }
-        } else {
-            $pythonArgs += "--api-key"
-            $pythonArgs += $ApiKey
         }
 
         # URL overrides apply to both normal and clear modes

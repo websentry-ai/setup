@@ -2090,6 +2090,7 @@ def main() -> bool:
     global DEBUG
 
     args = parse_args(sys.argv)
+    args["api_key"] = args["api_key"] or mdm_key  # a wrapper hands the admin key over in env
     # MDM deployments always run with debug logging enabled -- administrators need full
     # diagnostic output for troubleshooting across managed devices they cannot log into.
     DEBUG = True

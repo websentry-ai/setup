@@ -1224,7 +1224,9 @@ def fetch_api_key_from_mdm(base_url: str, app_name: str, auth_api_key: str, seri
     try:
         time.sleep(random.uniform(0, MDM_RETRY_JITTER_SECONDS))
         result = subprocess.run(
-            ["curl", "-fsSL", "-w", "\n%{http_code}", "--max-time", "30", "--retry", "7", "--retry-max-time", "180", "--retry-connrefused", "-H", f"Authorization: Bearer {auth_api_key}", url],
+            ["curl", "-fsSL", "-w", "\n%{http_code}", "--max-time", "30", "--retry", "7", "--retry-max-time", "180", "--retry-connrefused", "-H", "@-", url],
+            # Header on stdin, so the admin key stays out of the process list.
+            input=f"Authorization: Bearer {auth_api_key}",
             capture_output=True,
             text=True,
             timeout=300
@@ -2419,7 +2421,7 @@ def main():
     gateway_url = DEFAULT_GATEWAY_URL
     frontend_url = None
     app_name = None
-    auth_api_key = None
+    auth_api_key = mdm_key  # a wrapper hands the admin key over in env; --api-key still overrides
 
     args = sys.argv[1:]
     i = 0

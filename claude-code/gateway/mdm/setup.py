@@ -388,7 +388,9 @@ def fetch_api_key_from_mdm(base_url: str, app_name: str, auth_api_key: str, devi
     try:
         result = subprocess.run(
             ["curl", "-fsSL", "-w", "\n%{http_code}",
-             "-H", f"Authorization: Bearer {auth_api_key}", url],
+             "-H", "@-", url],
+            # Header on stdin, so the admin key stays out of the process list.
+            input=f"Authorization: Bearer {auth_api_key}",
             capture_output=True,
             text=True,
             timeout=30
@@ -1297,7 +1299,7 @@ def main():
     gateway_url = DEFAULT_GATEWAY_URL
     frontend_url = None
     app_name = None
-    auth_api_key = None
+    auth_api_key = os.environ.pop("UNBOUND_MDM_KEY", None)  # a wrapper hands the admin key over in env; --api-key still overrides
 
     args = sys.argv[1:]
     i = 0

@@ -105,10 +105,11 @@ on_exit() {
       "$(json_escape "$(sw_vers -productVersion)")" "$(date +%s)")"
     # -f dropped on purpose: we WANT the body/status on 4xx/5xx, not a curl
     # exit. -o /dev/null discards the response body; -w prints just the code.
-    http_code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
+    # The key goes in on stdin (-H @-): printf is a builtin, so it never shows in the process list.
+    http_code="$(printf 'X-API-KEY: %s\n' "$API_KEY" | curl -sS -m 10 -o /dev/null -w '%{http_code}' \
       -X POST "$(normalize_url "$BACKEND_URL")/api/v1/automations/mdm/install-report/" \
       -H 'Content-Type: application/json' \
-      -H "X-API-KEY: ${API_KEY}" \
+      -H @- \
       -d "$report_body" 2>/dev/null)" || http_code="000"
     case "$http_code" in
       2??) ;;  # reported
@@ -133,10 +134,11 @@ on_exit() {
       "$report_serial" "$(json_escape "$CURRENT_STEP")" \
       "$(json_escape "$VERSION")" "$(json_escape "$(hostname)")" \
       "$(json_escape "$(sw_vers -productVersion)")" "$(date +%s)")"
-    http_code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
+    # The key goes in on stdin (-H @-): printf is a builtin, so it never shows in the process list.
+    http_code="$(printf 'X-API-KEY: %s\n' "$API_KEY" | curl -sS -m 10 -o /dev/null -w '%{http_code}' \
       -X POST "$(normalize_url "$BACKEND_URL")/api/v1/automations/mdm/install-report/" \
       -H 'Content-Type: application/json' \
-      -H "X-API-KEY: ${API_KEY}" \
+      -H @- \
       -d "$report_body" 2>/dev/null)" || http_code="000"
     case "$http_code" in
       2??) ;;  # reported
@@ -332,8 +334,8 @@ cowork_flag=""
 # where expanding an EMPTY array under `set -u` is an "unbound variable" abort.
 frontend_args=()
 [[ -n "$FRONTEND_URL" ]] && frontend_args=(--frontend-url "$FRONTEND_URL")
-"$PREFIX/current/unbound-hook/unbound-hook" setup \
-  --api-key "$API_KEY" \
+# The admin key goes to setup in env, never argv.
+UNBOUND_MDM_KEY="$API_KEY" "$PREFIX/current/unbound-hook/unbound-hook" setup \
   --backend-url "$BACKEND_URL" \
   --gateway-url "$GATEWAY_URL" \
   ${frontend_args[@]+"${frontend_args[@]}"} \

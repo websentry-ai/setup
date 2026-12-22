@@ -363,8 +363,8 @@ def test_pi_step_runs_when_pi_is_detected(monkeypatch, capsys):
     assert [name for name, _url, _args in calls] == TOOL_NAMES + ["Pi Coding Agent", onboard.BROWSER_EXTENSION[0]]
     name, url, args = calls[-2]
     assert url.endswith("/pi/mdm/setup.py")
-    # pi has no transcript store and no managed-settings file.
-    assert args == ["--api-key", "K"]
+    # pi has no transcript store and no managed-settings file; the key goes in env.
+    assert args == []
     out = capsys.readouterr().out
     assert "MDM onboarding complete" in out
     assert "Pi Coding Agent" in out

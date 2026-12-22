@@ -2574,7 +2574,7 @@ def main():
     gateway_url = DEFAULT_GATEWAY_URL
     frontend_url = None
     app_name = None
-    auth_api_key = None
+    auth_api_key = mdm_key  # a wrapper hands the admin key over in env; --api-key still overrides
 
     args = sys.argv[1:]
     i = 0

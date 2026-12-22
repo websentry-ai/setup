@@ -923,20 +923,20 @@ def main() -> int:
     api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings = parse_args(args)
     # onboard.ps1 hands the admin key over in env; it leaves env before anything runs.
     mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None) or api_key
-    # Each clear gets the admin key in its env, never on argv, with the admin's backend, the only place the clear
-    # sends it; no other child gets either.
+    # Each tool installer gets the admin key in its env, never on argv; a clear also gets the admin's backend, the
+    # only place the clear sends it. No other child gets either.
     tool_env = None
-    if is_clear and mdm_key:
+    if mdm_key:
         tool_env = {**os.environ, "UNBOUND_MDM_KEY": mdm_key}
-        if backend_url:
+        if is_clear and backend_url:
             tool_env["UNBOUND_MDM_BACKEND_URL"] = backend_url
-    if is_clear and "--api-key" in mdm_args:
+    if "--api-key" in mdm_args:
         del mdm_args[mdm_args.index("--api-key"):mdm_args.index("--api-key") + 2]
 
     # Validate flags. --clear short-circuits the key checks: nothing to
     # authenticate, just remove the configuration.
     if not is_clear:
-        if not api_key:
+        if not mdm_key:
             print("Error: --api-key is required (the MDM admin key).\n", file=sys.stderr)
             print(USAGE, file=sys.stderr)
             return 1
@@ -1010,7 +1010,7 @@ def main() -> int:
     if not is_clear:
         print(f"\n{'=' * 60}\n[Discovery] coding-tool scan\n{'=' * 60}\n")
         discovery_backend = backend_url or DEFAULT_BACKEND_URL
-        scan_key = fetch_device_owner_key(api_key, discovery_backend)
+        scan_key = fetch_device_owner_key(mdm_key, discovery_backend)
         if not scan_key:
             # No owner, no scan — but the tool installs above are done and
             # sound. Skipped, not failed, matching `unbound-hook setup`.

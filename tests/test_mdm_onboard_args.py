@@ -81,18 +81,19 @@ def test_each_clear_gets_the_admin_key_in_env_never_argv(monkeypatch, argv, hand
     assert all(v == (["--clear", "--initiated-by", "mdm"], key, backend, None) for v in seen.values()), seen
 
 
-def test_setup_gets_no_admin_key_in_env(monkeypatch):
+def test_setup_gets_the_admin_key_in_env_never_argv(monkeypatch):
     seen = {}
     monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
-    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, env) or True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, (args, env)) or True)
     monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: None)
-    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "MDM-KEY"])
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "MDM-KEY", "--backend-url", "https://b"])
     # The installer writes UNBOUND_API_KEY as every user's device token, so the admin key must never reach it.
     monkeypatch.setenv("UNBOUND_API_KEY", "MDM-KEY")
     assert onboard.main() == 0
-    ext_env = seen.pop(onboard.BROWSER_EXTENSION[0])
+    _ext_args, ext_env = seen.pop(onboard.BROWSER_EXTENSION[0])
     assert "UNBOUND_API_KEY" not in ext_env and "UNBOUND_MDM_KEY" not in ext_env
-    assert set(seen.values()) == {None}
+    assert seen and all("MDM-KEY" not in args and env["UNBOUND_MDM_KEY"] == "MDM-KEY"
+                        and "UNBOUND_MDM_BACKEND_URL" not in env for args, env in seen.values()), seen
 
 
 @pytest.mark.parametrize("argv, expected", [

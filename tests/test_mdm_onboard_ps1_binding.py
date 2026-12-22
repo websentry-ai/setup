@@ -69,23 +69,23 @@ def test_unknown_argument_fails_before_anything_runs(tmp_path, args, error_id, a
 # Every form a console, doc or already-deployed MDM policy has passed must keep onboarding.
 @pytest.mark.parametrize("args, forwarded", [
     (f"-ApiKey test-key -BackendUrl {_B} -GatewayUrl {_G} -FrontendUrl {_F}",
-     f"--api-key test-key --backend-url {_B} --gateway-url {_G} --frontend-url {_F}"),
+     f"--backend-url {_B} --gateway-url {_G} --frontend-url {_F}"),
     (f"-ApiKey test-key -BackendUrl {_B} -GatewayUrl {_G} -FrontendUrl {_F} -Backfill",
-     f"--api-key test-key --backend-url {_B} --gateway-url {_G} --frontend-url {_F} --backfill"),
-    ("-ApiKey test-key", "--api-key test-key"),
-    ("-ApiKey test-key -Backfill", "--api-key test-key --backfill"),
-    ("-ApiKey test-key -SkipManagedSettings", "--api-key test-key --skip-managed-settings"),
-    ("-ApiKey test-key -SkipCowork", "--api-key test-key --skip-cowork"),
+     f"--backend-url {_B} --gateway-url {_G} --frontend-url {_F} --backfill"),
+    ("-ApiKey test-key", ""),
+    ("-ApiKey test-key -Backfill", "--backfill"),
+    ("-ApiKey test-key -SkipManagedSettings", "--skip-managed-settings"),
+    ("-ApiKey test-key -SkipCowork", "--skip-cowork"),
     ("-Clear -SkipCowork", "--clear --initiated-by mdm"),
-    ("-ApiKey test-key -IncludeCowork", "--api-key test-key"),
-    ("-ApiKey test-key -IncludeBrowserExtension", "--api-key test-key"),
+    ("-ApiKey test-key -IncludeCowork", ""),
+    ("-ApiKey test-key -IncludeBrowserExtension", ""),
     ("-Clear -IncludeBrowserExtension", "--clear --initiated-by mdm"),
     ("-Clear", "--clear --initiated-by mdm"),
     (f"-Clear -BackendUrl {_B}", f"--clear --initiated-by mdm --backend-url {_B}"),
-    ("-ApiKey test-key -DiscoveryKey STALE", "--api-key test-key"),
+    ("-ApiKey test-key -DiscoveryKey STALE", ""),
     (f"-ApiKey test-key -DiscoveryKey STALE -BackendUrl {_B} -GatewayUrl {_G} -Backfill -SetCron",
-     f"--api-key test-key --backend-url {_B} --gateway-url {_G} --backfill"),
-    ("-ApiKey test-key -DiscoveryKey STALE -SetCron", "--api-key test-key"),
+     f"--backend-url {_B} --gateway-url {_G} --backfill"),
+    ("-ApiKey test-key -DiscoveryKey STALE -SetCron", ""),
 ], ids=["configure", "configure-backfill", "default-tenant", "intune", "skip-managed-settings",
         "skip-cowork", "clear-ignores-skip-cowork", "old-include-cowork-ignored", "old-browser-extension-ignored",
         "clear-browser-extension", "clear", "clear-with-url", "stale-discovery-key", "june-2026-console-cron", "june-2026-default-cron"])
@@ -98,20 +98,19 @@ def test_deployed_forms_still_onboard_with_the_same_arguments(tmp_path, args, fo
 def test_deployed_form_still_onboards_as_a_scriptblock(tmp_path):
     code, out = _run_onboard(tmp_path, f"-ApiKey test-key -BackendUrl {_B}", as_scriptblock=True)
     assert code == 0, out
-    assert _forwarded(out) == [f"--api-key test-key --backend-url {_B}"], out
+    assert _forwarded(out) == [f"--backend-url {_B}"], out
 
 
 @pytest.mark.parametrize("args, key", [
     ("-Clear -ApiKey test-key", "test-key"),
     ("-Clear", "<unset>"),
-    ("-ApiKey test-key", "<unset>"),
+    ("-ApiKey test-key", "test-key"),
 ], ids=["clear-with-key", "clear-without-key", "setup"])
-def test_only_a_clear_hands_the_admin_key_to_python_in_env(tmp_path, args, key):
+def test_the_admin_key_goes_to_python_in_env_never_argv(tmp_path, args, key):
     code, out = _run_onboard(tmp_path, args)
     assert code == 0, out
     assert [line[len("STUB-KEY "):].strip() for line in out.splitlines() if line.startswith("STUB-KEY")] == [key]
-    if "-Clear" in args:
-        assert _forwarded(out) == ["--clear --initiated-by mdm"], "the key is never on argv"
+    assert not any("test-key" in line for line in _forwarded(out)), "the key is never on argv"
 
 
 # The stub reports, while it runs, how python was started and the ACL of the folder it was written to.
@@ -141,7 +140,7 @@ def test_installer_runs_isolated_from_a_private_folder_that_is_removed(tmp_path,
         pytest.skip(f"{shell} is not installed")
     code, out = _run_onboard(tmp_path, "-ApiKey test-key", stub_code=_ACL_STUB, shell=shell)
     assert code == 0, out
-    assert _forwarded(out) == ["--api-key test-key"], out
+    assert _forwarded(out) == [""], out
     # -I: the script's folder is not on sys.path and PYTHON* variables are ignored.
     assert _stub_value(out, "STUB-ISOLATED") == "1", out
     # The DACL is protected (no inherited ACE) and grants only SYSTEM and Administrators.

@@ -2058,9 +2058,12 @@ _ADAPTERS = {
 
 
 def run(argv) -> int:
+    # Taken out of env first so no child inherits it; --api-key still works and wins.
+    mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None)
     opts = _parse_args(argv)
     if opts is None:
         return 2
+    opts["api_key"] = opts["api_key"] or mdm_key
     if not opts["api_key"]:
         print("Error: --api-key is required (the MDM admin key).", file=sys.stderr)
         print(USAGE, file=sys.stderr)
