@@ -739,16 +739,25 @@ def redact_secrets(text, key=None):
 
 def curl_with_auth(auth_headers, curl_args, **run_kwargs):
     """subprocess.run for curl with the auth headers in a 0600 temp file, so the key stays off the process list."""
-    fd, header_file = tempfile.mkstemp(prefix=".curlhdr.")
+    header_file = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(auth_headers) + "\n")
+        try:
+            fd, header_file = tempfile.mkstemp(prefix=".curlhdr.")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(auth_headers) + "\n")
+        except OSError:
+            # No writable temp dir: send the headers on stdin instead, never on argv.
+            fallback = _auth_stdin_config(auth_headers, curl_args, run_kwargs.get("input"))
+            if fallback is None:
+                raise
+            return subprocess.run(["curl", *fallback[0]], **{**run_kwargs, "input": fallback[1]})
         return subprocess.run(["curl", "-H", f"@{header_file}", *curl_args], **run_kwargs)
     finally:
-        try:
-            os.unlink(header_file)
-        except OSError:
-            pass
+        if header_file:
+            try:
+                os.unlink(header_file)
+            except OSError:
+                pass
 
 
 def _auth_curl_config(api_key, body):
@@ -756,6 +765,22 @@ def _auth_curl_config(api_key, body):
     return ('header = ' + _curl_config_value(f'Authorization: Bearer {api_key}') + '\n'
             'header = "Content-Type: application/json"\n'
             'data-binary = ' + _curl_config_value(body) + '\n')
+
+
+def _auth_stdin_config(auth_headers, curl_args, body):
+    """Headers plus body as a curl config for stdin (-K -), or None when the body can't go in one config line."""
+    if body is None or "@-" not in curl_args:
+        return None
+    i = curl_args.index("@-")
+    if curl_args[i - 1] != "--data-binary":
+        return None
+    text = body.decode("utf-8") if isinstance(body, bytes) else body
+    data_line = 'data-binary = ' + _curl_config_value(text) + '\n'
+    # curl rejects config lines of 10MB or more.
+    if "\n" in text or "\r" in text or len(data_line.encode("utf-8")) >= 10 * 1024 * 1024:
+        return None
+    config = "".join('header = ' + _curl_config_value(h) + '\n' for h in auth_headers) + data_line
+    return [*curl_args[:i - 1], "-K", "-", *curl_args[i + 1:]], (config.encode("utf-8") if isinstance(body, bytes) else config)
 
 
 def report_error_to_gateway(message, category='general', api_key=None):

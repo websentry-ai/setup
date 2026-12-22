@@ -411,27 +411,29 @@ def curl_with_auth(auth_headers: List[str], curl_args: List[str], *,
     the caller's `--data-binary @-` on stdin. The temp file is deleted in a
     finally. `curl_args` is everything except the auth header (flags + the URL).
 
-    Returns the subprocess.CompletedProcess, or None if the header file could
-    not be written (caller treats that like a failed request → fail-open)."""
-    fd, tmp_path = tempfile.mkstemp(prefix=".curlhdr.", suffix=".txt")
+    Returns the subprocess.CompletedProcess, or None if neither a header file
+    nor a stdin config can carry the headers (caller treats that like a failed request → fail-open)."""
+    tmp_path = None
     try:
         try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".curlhdr.", suffix=".txt")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 # One header per line; curl strips the trailing newline.
                 f.write("\n".join(auth_headers) + "\n")
         except OSError:
+            # No writable temp dir: send the headers on stdin instead, never on argv.
+            fallback = _auth_stdin_config(auth_headers, curl_args, input)
+            if fallback is None:
+                return None
+            return subprocess.run(["curl", *fallback[0]], input=fallback[1], capture_output=True, timeout=timeout)
+        cmd = ["curl", *curl_args, "-H", f"@{tmp_path}"]
+        return subprocess.run(cmd, input=input, capture_output=True, timeout=timeout)
+    finally:
+        if tmp_path:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-            return None
-        cmd = ["curl", *curl_args, "-H", f"@{tmp_path}"]
-        return subprocess.run(cmd, input=input, capture_output=True, timeout=timeout)
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
 
 
 def _curl_config_value(value):
@@ -444,6 +446,22 @@ def _auth_curl_config(api_key, body):
     return ('header = ' + _curl_config_value(f'Authorization: Bearer {api_key}') + '\n'
             'header = "Content-Type: application/json"\n'
             'data-binary = ' + _curl_config_value(body) + '\n')
+
+
+def _auth_stdin_config(auth_headers, curl_args, body):
+    """Headers plus body as a curl config for stdin (-K -), or None when the body can't go in one config line."""
+    if body is None or "@-" not in curl_args:
+        return None
+    i = curl_args.index("@-")
+    if curl_args[i - 1] != "--data-binary":
+        return None
+    text = body.decode("utf-8") if isinstance(body, bytes) else body
+    data_line = 'data-binary = ' + _curl_config_value(text) + '\n'
+    # curl rejects config lines of 10MB or more.
+    if "\n" in text or "\r" in text or len(data_line.encode("utf-8")) >= 10 * 1024 * 1024:
+        return None
+    config = "".join('header = ' + _curl_config_value(h) + '\n' for h in auth_headers) + data_line
+    return [*curl_args[:i - 1], "-K", "-", *curl_args[i + 1:]], (config.encode("utf-8") if isinstance(body, bytes) else config)
 
 
 def _hook_sha():

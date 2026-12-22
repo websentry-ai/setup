@@ -147,6 +147,18 @@ class TestDiagUpload(unittest.TestCase):
             unbound._upload_mcp_diagnostic({'server': 'x'}, 'key')
         mock_log.assert_not_called()
 
+    def test_temp_file_failure_sends_key_on_stdin(self):
+        with patch.object(unbound.tempfile, 'mkstemp', side_effect=OSError('no space')), \
+             patch.object(unbound.subprocess, 'run', return_value=MagicMock(returncode=0)) as run:
+            unbound._upload_mcp_diagnostic({'server': 'x'}, 'SECRETKEY')
+        argv = run.call_args.args[0]
+        stdin = run.call_args.kwargs['input'].decode()
+        self.assertNotIn('SECRETKEY', ' '.join(argv))
+        self.assertEqual(argv[argv.index('-K') + 1], '-')
+        self.assertNotIn('--data-binary', argv)
+        self.assertIn('header = "Authorization: Bearer SECRETKEY"\n', stdin)
+        self.assertIn('data-binary = "{\\"diagnostic\\": {\\"server\\": \\"x\\"}', stdin)
+
 
 class TestDiagInventory(unittest.TestCase):
     def test_summarize_entry_url_strips_userinfo_and_marks_query(self):
