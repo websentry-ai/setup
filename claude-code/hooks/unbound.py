@@ -4495,6 +4495,8 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     tools_to_check = cache.get('tools_to_check', []) if cache else []
     need_pull_policies = cache is None or is_cache_stale(cache)
 
+    # Every other tool reaches the gateway with the same 40.5s budget as Bash (2 x 20s curl + 0.5s, send_to_hook_api),
+    # inside the 15000s PreToolUse timeout setup.py installs, so a stalled gateway still returns the failure action.
     if (
         tool_name in NATIVE_FILE_TOOLS
         and tool_name not in tools_to_check
@@ -4512,10 +4514,11 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
     tool_input = event.get('tool_input') or {}
     if 'file_path' in tool_input:
         metadata['file_path'] = tool_input['file_path']
-    elif tool_name == 'Grep':
-        # The gateway judges a native read by metadata.file_path; Grep names its target by `path` and `glob`.
-        # A folder-wide Grep is judged as a read of the folder, like Bash `grep -r`; rg has no `type` for env files.
-        path, file_glob = (tool_input.get(k) if isinstance(tool_input.get(k), str) else '' for k in ('path', 'glob'))
+    elif tool_name in ('Grep', 'Glob'):
+        # The gateway judges a native read by metadata.file_path; Grep names its target by `path` and `glob`, Glob by
+        # `path` and `pattern`. A folder-wide search is judged as a read of the folder, like Bash `grep -r`.
+        glob_key = 'glob' if tool_name == 'Grep' else 'pattern'
+        path, file_glob = (tool_input.get(k) if isinstance(tool_input.get(k), str) else '' for k in ('path', glob_key))
         # Absolute like Read's file_path, so a policy on an absolute path also matches `../secrets`.
         if path and isinstance(event.get('cwd'), str) and event['cwd']:
             path = os.path.normpath(os.path.join(event['cwd'], path))
@@ -4587,8 +4590,9 @@ def _evaluate_pre_tool_use_policies(event: Dict, api_key: str) -> Dict:
 
             _attach_tool_content_hash(metadata)
 
-    # A Grep's command is only its pattern, so its approval also names the path and glob it searches.
-    approval_key = f"{tool_name}:{command}:{metadata.get('file_path', '')}" if tool_name == 'Grep' else f"{tool_name}:{command}"
+    # A Grep or Glob command is only its pattern, so its approval also names the path it searches.
+    approval_key = (f"{tool_name}:{command}:{metadata.get('file_path', '')}" if tool_name in ('Grep', 'Glob')
+                    else f"{tool_name}:{command}")
     is_retry = _is_approval_retry(approval_key)
 
     # Raw CLAUDE_CODE_ENTRYPOINT, forwarded so the gateway can tell a headless

@@ -1675,9 +1675,9 @@ class TestLocalScriptFingerprint(ProcessPreToolUseBase):
 
 
 class TestGrepPolicyCheck(ProcessPreToolUseBase):
-    def _send(self, tool_input, tools_to_check, response=None):
+    def _send(self, tool_input, tools_to_check, response=None, tool_name="Grep"):
         sent = []
-        event = {"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_input": tool_input,
+        event = {"hook_event_name": "PreToolUse", "tool_name": tool_name, "tool_input": tool_input,
                  "cwd": self.cwd, "session_id": "sess"}
         with patch.object(unbound, "load_policy_cache", lambda: {"tools_to_check": tools_to_check, "ts": 0}), \
              patch.object(unbound, "send_to_hook_api",
@@ -1720,6 +1720,22 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
             self.assertEqual(len(sent), 1)
             self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
             sent, result = self._send({"pattern": "KEY", "path": "public"}, ["Grep"])
+            self.assertEqual(sent, [])
+            self.assertEqual(result, {})
+
+    def test_glob_pattern_is_joined_to_its_path(self):
+        sent, _ = self._send({"pattern": "**/*", "path": "secrets"}, ["Glob"], tool_name="Glob")
+        self.assertEqual(sent[0]["metadata"]["file_path"], os.path.join(self.cwd, "secrets", "**/*"))
+
+    def test_glob_approval_does_not_cover_another_path(self):
+        approved = f"Glob:**/*:{os.path.join(self.cwd, 'public', '**/*')}"
+        with patch.object(unbound, "_is_approval_retry", lambda key: key == approved), \
+             patch.object(unbound, "_get_approval_marker_data", lambda: {"policyIds": ["p1"]}), \
+             patch.object(unbound, "_clear_approval_marker", lambda: None), \
+             patch.object(unbound, "poll_approval_status", lambda *a, **k: 'approved'):
+            sent, _ = self._send({"pattern": "**/*", "path": "secrets"}, ["Glob"], tool_name="Glob")
+            self.assertEqual(len(sent), 1)
+            sent, result = self._send({"pattern": "**/*", "path": "public"}, ["Glob"], tool_name="Glob")
             self.assertEqual(sent, [])
             self.assertEqual(result, {})
 
