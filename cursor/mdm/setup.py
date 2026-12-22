@@ -572,7 +572,7 @@ def remove_user_level_hooks(username: str, home_dir: Path) -> bool:
     except Exception as e:
         debug_print(f"Failed to remove the user-level hooks in {home_dir / '.cursor'}: {e}")
     if platform.system().lower() != "windows":
-        _run_as_user(username, _remove_user_grok_hooks, home_dir)
+        _run_as_user(username, _remove_user_grok_hooks, home_dir, _timeout=HOOK_ERROR_USER_TIMEOUT)
     if removed:
         print(f"   Removed user-level hooks for {username} (replaced by enterprise hooks)")
     return removed
@@ -1029,8 +1029,10 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
 
 
 def _remove_user_grok_hooks(home_dir: Path) -> bool:
-    """Run as the user: user-level setup's block in ~/.grok, which points at the user script MDM removes."""
-    return remove_grok_managed_hooks(Path(home_dir) / ".grok" / "managed_config.toml")
+    """Run as the user: user-level setup's block in ~/.grok, which points at the user script MDM removes.
+    Only a regular file is read, so a FIFO planted there can't block the run."""
+    path = Path(home_dir) / ".grok" / "managed_config.toml"
+    return remove_grok_managed_hooks(path) if path.is_file() else True
 
 
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:

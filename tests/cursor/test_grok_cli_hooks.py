@@ -298,9 +298,25 @@ def test_mdm_removes_the_user_level_grok_block_with_the_user_level_hook(tmp_path
     user_file.write_text('model = "grok-4"\n')
     mdm.write_grok_managed_hooks(HOOKS, lambda ev: str(home / ".cursor" / "hooks" / "unbound.py"), user_file)
     ran_as = []
-    monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn, *a, **k: ran_as.append(user) or fn(*a, **k))
+    monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn, *a, _timeout=None: ran_as.append(user) or fn(*a))
     monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
     mdm.remove_user_level_hooks("alice", home)
     assert ran_as == ["alice"]
     assert tomllib.loads(user_file.read_text()) == {"model": "grok-4"}
     assert not (home / ".cursor" / "hooks.json").exists()
+
+
+def test_a_fifo_in_the_users_grok_folder_is_not_read(tmp_path):
+    """Root MDM setup reads this file as the user; a FIFO would block that read forever."""
+    fifo = tmp_path / ".grok" / "managed_config.toml"
+    fifo.parent.mkdir()
+    os.mkfifo(fifo)
+    assert mdm._remove_user_grok_hooks(tmp_path) is True
+
+
+def test_the_user_grok_cleanup_is_time_bounded(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn, *a, **k: seen.update(k))
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+    mdm.remove_user_level_hooks("alice", tmp_path)
+    assert seen.get("_timeout")
