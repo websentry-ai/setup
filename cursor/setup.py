@@ -442,7 +442,8 @@ def _parses_as_toml(text: str, rest: str = "") -> bool:
     try:
         import tomllib
     except ImportError:
-        return not re.search(r"(?m)^\s*(\[\s*hooks\s*[\].]|hooks\s*[.=])", rest)
+        top = re.split(r"(?m)^\s*\[", rest, maxsplit=1)[0]  # keys before the first table are top-level
+        return not (re.search(r"(?m)^\s*\[\s*hooks\s*[\].]", rest) or re.search(r"(?m)^\s*hooks\s*[.=]", top))
     try:
         tomllib.loads(text)
         return True
@@ -503,6 +504,9 @@ def remove_grok_managed_hooks() -> str:
     try:
         old = path.read_text(encoding="utf-8")
         rest = _strip_grok_hooks_block(old)
+        if rest == old and GROK_HOOKS_BEGIN in old:
+            print(f"Failed to clear Grok CLI hooks from {path}: our block there has no end marker")
+            return "failed"
         if rest == old:
             return "not_found"
         if rest.strip():

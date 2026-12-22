@@ -518,13 +518,13 @@ def _clear_dir_where_asked(folder: Path, keep=frozenset()) -> None:
         _delete_where_asked(child)
 
 
-def _remove_cursor_hooks(home_dir: Path) -> bool:
+def _remove_cursor_hooks(home_dir: Path, keep_script: bool = False) -> bool:
     """Remove ~/.cursor/hooks.json and ~/.cursor/hooks, all but the folder's error.log and the log's
     forwarded place (WEB-6392): errors the gateway has not taken, or a hook writes while setup runs, go out
     on a later run, and nothing twice. Root does this in a folder the user owns, so ~/.cursor and its hooks
     folder are opened without following a link and every removal is made relative to them: a link at either,
     or one swapped in, can't point root at another folder. True when anything was removed."""
-    keep = {Path(HOOK_ERROR_LOG[0]).name, FORWARDED_STATE_NAME}
+    keep = {Path(HOOK_ERROR_LOG[0]).name, FORWARDED_STATE_NAME} | ({"unbound.py"} if keep_script else set())
     if os.name == "nt":  # no dir_fd: each removal goes through a handle checked to be the one asked for
         removed = False
         if os.path.lexists(home_dir / ".cursor" / "hooks.json"):
@@ -567,13 +567,13 @@ def _remove_cursor_hooks(home_dir: Path) -> bool:
 def remove_user_level_hooks(username: str, home_dir: Path) -> bool:
     """Remove user-level Cursor hooks (from normal setup) to prevent duplicate execution."""
     # The user's Grok block runs the script removed below, so it goes first, and the script stays if it can't.
-    if platform.system().lower() != "windows" and \
-            _run_as_user(username, _remove_user_grok_hooks, home_dir, _timeout=HOOK_ERROR_USER_TIMEOUT) is not True:
-        print(f"⚠️  Kept the user-level hooks for {username}: their Grok CLI hooks could not be cleared")
-        return False
+    keep_script = platform.system().lower() != "windows" and \
+        _run_as_user(username, _remove_user_grok_hooks, home_dir, _timeout=HOOK_ERROR_USER_TIMEOUT) is not True
+    if keep_script:
+        print(f"⚠️  Kept ~/.cursor/hooks/unbound.py for {username}: their Grok CLI hooks could not be cleared")
     removed = False
     try:
-        removed = _remove_cursor_hooks(home_dir)
+        removed = _remove_cursor_hooks(home_dir, keep_script)
     except Exception as e:
         debug_print(f"Failed to remove the user-level hooks in {home_dir / '.cursor'}: {e}")
     if removed:
@@ -950,7 +950,8 @@ def _parses_as_toml(text: str, rest: str = "") -> bool:
     try:
         import tomllib
     except ImportError:
-        return not re.search(r"(?m)^\s*(\[\s*hooks\s*[\].]|hooks\s*[.=])", rest)
+        top = re.split(r"(?m)^\s*\[", rest, maxsplit=1)[0]  # keys before the first table are top-level
+        return not (re.search(r"(?m)^\s*\[\s*hooks\s*[\].]", rest) or re.search(r"(?m)^\s*hooks\s*[.=]", top))
     try:
         tomllib.loads(text)
         return True
@@ -1036,6 +1037,8 @@ def remove_grok_managed_hooks(path: Optional[Path] = None, mode: Optional[int] =
             raise ValueError("it is a link")
         old = path.read_text(encoding="utf-8")
         rest = _strip_grok_hooks_block(old)
+        if rest == old and GROK_HOOKS_BEGIN in old:
+            raise ValueError("our block there has no end marker")
         if rest == old:
             return True
         if rest.strip():

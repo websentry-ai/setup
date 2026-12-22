@@ -259,7 +259,7 @@ def test_a_block_without_its_end_marker_is_never_stripped(tmp_path):
     """Otherwise everything after our begin marker, an admin's settings included, would be deleted."""
     path = tmp_path / "managed_config.toml"
     path.write_text(_BROKEN)
-    assert mdm.remove_grok_managed_hooks(path)
+    assert mdm.remove_grok_managed_hooks(path) is False  # so a clear keeps the script its entries still run
     assert path.read_text() == _BROKEN
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
     assert path.read_text() == _BROKEN
@@ -282,7 +282,7 @@ def test_user_setup_also_refuses_a_broken_block_or_bad_toml(tmp_path, monkeypatc
         assert user_setup.write_grok_managed_hooks(hooks_json, tmp_path / "unbound.py") is False
         assert path.read_text() == text
     path.write_text(_BROKEN)
-    assert user_setup.remove_grok_managed_hooks() == "not_found"
+    assert user_setup.remove_grok_managed_hooks() == "failed"
     assert path.read_text() == _BROKEN
 
 
@@ -406,15 +406,18 @@ def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
 # --- a failed Grok step keeps what the old block runs, and is reported -----------
 
 def test_mdm_keeps_the_user_hook_when_the_user_grok_block_cannot_be_cleared(tmp_path, monkeypatch):
-    """The user's Grok block still runs ~/.cursor/hooks/unbound.py, so the script stays until a later run clears both."""
+    """The user's Grok block still runs ~/.cursor/hooks/unbound.py, so only the script stays; hooks.json goes,
+    so Cursor doesn't run the hook twice beside the enterprise one."""
     home = tmp_path / "home"
     (home / ".cursor" / "hooks").mkdir(parents=True)
-    (home / ".cursor" / "hooks" / "unbound.py").write_text("")
     monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
     for result in (False, None):  # cleanup failed, or the user run timed out
+        (home / ".cursor" / "hooks.json").write_text("{}")
+        (home / ".cursor" / "hooks" / "unbound.py").write_text("")
         monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn, *a, _timeout=None, r=result: r)
-        assert mdm.remove_user_level_hooks("alice", home) is False
+        mdm.remove_user_level_hooks("alice", home)
         assert (home / ".cursor" / "hooks" / "unbound.py").exists()
+        assert not (home / ".cursor" / "hooks.json").exists()
 
 
 def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_path, monkeypatch):
@@ -466,6 +469,7 @@ def test_user_clear_keeps_unbound_py_when_the_grok_block_cannot_be_cleared(tmp_p
     ('[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n', False),
     ('[hooks.preToolUse]\ncommand = "/opt/guard.sh"\n', False),
     ('hooks = {}\n', False),
+    ('[agent]\nhooks = true\n', True),  # a key in another table is not Grok's hooks table
 ])
 def test_without_tomllib_a_hooks_table_outside_our_block_is_refused(tmp_path, monkeypatch, admin, ok):
     """Python before 3.11 can't parse TOML; the one clash our [[hooks.x]] entries can cause is still caught."""
