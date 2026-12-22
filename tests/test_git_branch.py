@@ -1,5 +1,6 @@
 """WEB-6034: every hook reports the checked-out branch at the repo root its project came from."""
 
+import io
 import json
 import os
 import subprocess
@@ -391,3 +392,157 @@ class TestAugmentPayload:
         [tu] = _tool_uses(exchange)
         assert (tu["project"], tu["git_branch"], tu.get("git_host")) == ("acme/web", BRANCH, "github.com")
         assert (exchange["project"], exchange["git_branch"], exchange.get("git_host")) == ("acme/web", BRANCH, "github.com")
+
+
+class TestClaudeCodeTurnBranchFromWrites:
+    """WEB-7793: a session opened in a folder holding several repos is filed under the branch its writes hit."""
+
+    @pytest.fixture(autouse=True)
+    def hook(self, tmp_path, monkeypatch):
+        self.unbound = tool_module("claude-code/hooks")
+        self.sent = []
+        monkeypatch.setattr(self.unbound, "AUDIT_LOG", tmp_path / "audit.log")
+        monkeypatch.setattr(self.unbound, "get_api_key", lambda: "K")
+        monkeypatch.setattr(self.unbound, "process_user_prompt_submit", lambda event, key: {})
+        monkeypatch.setattr(self.unbound, "build_account_identity", lambda *a, **k: {})
+        monkeypatch.setattr(self.unbound, "send_to_api", lambda exchange, key: self.sent.append(exchange))
+        self.workspace = tmp_path / "workspace"
+        self.workspace.mkdir()
+        self.web = self._clone("web", "feat/web-a")
+        self.api = self._clone("api", "feat/api-b")
+
+    def _clone(self, name, branch, *init_args):
+        r = self.workspace / name
+        r.mkdir()
+        _git(r, "init", "-q", "-b", "main", *init_args)
+        _git(r, "remote", "add", "origin", "https://github.com/acme/%s.git" % name)
+        _git(r, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init")
+        _git(r, "switch", "-q", "-c", branch)
+        return r
+
+    def _send(self, cwd, **event):
+        event = dict(event, session_id="s", cwd=str(cwd))
+        with patch.object(self.unbound.sys, "stdin", io.StringIO(json.dumps(event))), \
+                patch.object(self.unbound.sys, "stdout", io.StringIO()):
+            self.unbound.main()
+
+    def _prompt(self, cwd=None):
+        self._send(cwd or self.workspace, hook_event_name="UserPromptSubmit", prompt="go")
+
+    def _write(self, path, cwd=None):
+        self._send(cwd or self.workspace, hook_event_name="PostToolUse", tool_name="Write",
+                   tool_input={"file_path": str(path), "content": "x"}, tool_response={})
+
+    def _read(self, path):
+        self._send(self.workspace, hook_event_name="PostToolUse", tool_name="Read",
+                   tool_input={"file_path": str(path)}, tool_response={})
+
+    def _bash(self, command):
+        self._send(self.workspace, hook_event_name="PostToolUse", tool_name="Bash",
+                   tool_input={"command": command}, tool_response={})
+
+    def _stop(self, cwd=None):
+        self._send(cwd or self.workspace, hook_event_name="Stop", last_assistant_message="done")
+        exchange = self.sent.pop()
+        return exchange["project"], exchange["git_branch"], exchange.get("git_host")
+
+    def test_the_repo_written_most_names_the_turn_and_reads_or_commands_do_not(self):
+        self._prompt()
+        self._write(self.web / "a.py")
+        self._read(self.api / "x.py")
+        self._write(self.web / "b.py")
+        self._bash("cd %s && git status" % self.api)
+        self._read(self.api / "y.py")
+        assert self._stop() == ("acme/web", "feat/web-a", "github.com")
+
+    def test_the_branch_is_the_one_checked_out_when_the_write_ran(self):
+        self._prompt()
+        self._write(self.web / "a.py")
+        _git(self.web, "switch", "-q", "-c", "feat/later")
+        assert self._stop() == ("acme/web", "feat/web-a", "github.com")
+
+    def test_a_tie_goes_to_the_later_write(self):
+        self._prompt()
+        self._write(self.web / "a.py")
+        self._write(self.api / "b.py")
+        assert self._stop() == ("acme/api", "feat/api-b", "github.com")
+
+    def test_a_turn_without_writes_keeps_the_sessions_last_write_branch(self):
+        self._prompt()
+        self._write(self.web / "a.py")
+        self._write(self.api / "b.py")
+        self._write(self.api / "c.py")
+        self._stop()
+        _git(self.api, "switch", "-q", "-c", "feat/later")
+        self._prompt()
+        self._read(self.web / "a.py")
+        assert self._stop() == ("acme/api", "feat/api-b", "github.com")
+
+    def test_a_session_that_never_wrote_stays_untagged(self):
+        self._prompt()
+        self._read(self.web / "a.py")
+        self._bash("cd %s && git status" % self.api)
+        assert self._stop() == (None, None, None)
+
+    def test_a_session_opened_in_a_repo_keeps_that_repos_branch(self):
+        self._prompt(cwd=self.web)
+        self._write(self.api / "b.py", cwd=self.web)
+        self._write(self.api / "c.py", cwd=self.web)
+        assert self._stop(cwd=self.web) == ("acme/web", "feat/web-a", "github.com")
+
+    def test_a_write_in_a_linked_worktree_reads_the_worktrees_own_head(self):
+        worktree = self.workspace / "web-wt"
+        _git(self.web, "worktree", "add", "-q", str(worktree), "-b", "fix/in-worktree")
+        self._prompt()
+        self._write(worktree / "a.py")
+        _git(worktree, "switch", "-q", "-c", "fix/later")
+        assert self._stop() == ("acme/web", "fix/in-worktree", "github.com")
+
+    def test_a_write_on_detached_head_keeps_the_repo_and_no_branch(self):
+        _git(self.web, "checkout", "-q", "--detach")
+        self._prompt()
+        self._write(self.web / "a.py")
+        _git(self.web, "switch", "-q", "feat/web-a")
+        assert self._stop() == ("acme/web", None, "github.com")
+
+    def test_the_write_call_carries_its_write_time_branch(self):
+        self._prompt()
+        self._write(self.web / "a.py")
+        _git(self.web, "switch", "-q", "-c", "feat/later")
+        self._send(self.workspace, hook_event_name="Stop", last_assistant_message="done")
+        [tu] = _tool_uses(self.sent.pop())
+        assert (tu["project"], tu["git_branch"]) == ("acme/web", "feat/web-a")
+
+    def test_a_reftable_repo_takes_the_branch_git_reads_at_turn_end(self):
+        try:
+            reftable = self._clone("rt", "feat/rt", "--ref-format=reftable")
+        except subprocess.CalledProcessError:
+            pytest.skip("installed git cannot create reftable repos")
+        self._prompt()
+        self._write(reftable / "a.py")
+        assert self._stop() == ("acme/rt", "feat/rt", "github.com")
+
+    def test_a_write_whose_head_cannot_be_read_takes_the_branch_read_at_turn_end(self):
+        head = self.web / ".git" / "HEAD"
+        head.chmod(0)
+        if os.access(head, os.R_OK):
+            pytest.skip("running as a user that reads any file")
+        self._prompt()
+        try:
+            self._write(self.web / "a.py")
+        finally:
+            head.chmod(0o644)
+        _git(self.web, "switch", "-q", "-c", "feat/later")
+        assert self._stop() == ("acme/web", "feat/later", "github.com")
+
+    def test_the_last_write_outlives_audit_log_trimming(self):
+        self._prompt()
+        self._write(self.api / "a.py")
+        self._stop()
+        self._prompt()
+        for index in range(self.unbound.AUDIT_LOG_TOTAL_LIMIT + 5):
+            self._read(self.web / ("r%d.py" % index))
+        self._stop()
+        self._prompt()
+        self._read(self.web / "a.py")
+        assert self._stop() == ("acme/api", "feat/api-b", "github.com")

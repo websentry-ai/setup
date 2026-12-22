@@ -18,6 +18,7 @@ import tempfile
 import platform
 import uuid
 import threading
+from collections import Counter
 from urllib.parse import unquote, urlparse
 
 
@@ -4923,6 +4924,72 @@ def _git_branch(root: Optional[str]) -> Optional[str]:
         return branch if result.returncode == 0 and branch else None
     except Exception:
         return None
+
+
+def _head_branch(root: str) -> Optional[str]:
+    """Branch checked out at `root`, read from its HEAD file without running git; None on detached HEAD, raises if unknown."""
+    git_dir = Path(root) / '.git'
+    if git_dir.is_file():
+        # A linked worktree's .git is a file naming its own git dir, relative to the worktree.
+        pointer = git_dir.read_text(encoding='utf-8').strip()
+        if not pointer.startswith('gitdir:'):
+            raise ValueError('.git file names no git dir')
+        git_dir = Path(os.path.normpath(os.path.join(root, pointer[len('gitdir:'):].strip())))
+    head = (git_dir / 'HEAD').read_text(encoding='utf-8').strip()
+    prefix = 'ref: refs/heads/'
+    # A reftable repo's HEAD always reads '.invalid'; its branch lives in the reftable.
+    if head.startswith(prefix) and head[len(prefix):] not in ('', '.invalid'):
+        return head[len(prefix):]
+    if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head):
+        return None
+    raise ValueError('HEAD names no branch')
+
+
+def _stamp_write_branch(log_entry: Dict, event: Dict) -> None:
+    """Record on a write call's audit entry the branch its repo had when the write ran (WEB-7793)."""
+    try:
+        if not _is_write_log(log_entry):
+            return
+        candidates, _ = _tool_use_path_candidates(event.get('tool_name'), event.get('tool_input'), event.get('cwd'))
+        root = _find_git_root(candidates[0]) if candidates else None
+        if root:
+            log_entry['write_git_branch'] = _head_branch(root)
+    except Exception:
+        # Left unstamped, so the turn-end branch read names it.
+        pass
+
+
+def _write_time_branch(log_entry: Dict, project: Optional[str], branch: Optional[str]) -> Optional[str]:
+    """A write call's branch as stamped when it ran; the turn-end read for entries logged before stamping existed."""
+    if not project:
+        return None
+    return log_entry['write_git_branch'] if 'write_git_branch' in log_entry else branch
+
+
+def _most_written(writes: List[tuple]) -> tuple:
+    """The (project, branch, host) the writes hit most; a tie goes to the later write."""
+    counts = Counter(writes)
+    best = writes[0]
+    for write in writes:
+        if counts[write] >= counts[best]:
+            best = write
+    return best
+
+
+def _previous_write_target(previous_write: Optional[Dict], cwd: Optional[str], root_projects: Dict) -> tuple:
+    """(project, branch, host) of the session's last write before this turn; Nones when there is none."""
+    if not previous_write:
+        return None, None, None
+    event = previous_write.get('event') or {}
+    project, branch, host, _ = _repo_and_host_for_tool_use(
+        event.get('tool_name'), event.get('tool_input'), event.get('cwd') or cwd, root_projects)
+    return project, _write_time_branch(previous_write, project, branch), host
+
+
+def _is_write_log(log: Dict) -> bool:
+    """True for an audit entry of a write tool call that ran."""
+    event = log.get('event') or {}
+    return event.get('hook_event_name') == 'PostToolUse' and event.get('tool_name') in _WRITE_TOOLS
 
 
 # Per-repo observation tiers for the end-of-turn exchange. The hook reports
@@ -12039,7 +12106,7 @@ def _claude_exit_reinterpreted(command: Optional[str]) -> bool:
         return True
 
 
-def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str] = None, transcript_assistant_messages: Optional[List[str]] = None, model: Optional[str] = None, usage: Optional[Dict] = None, request_initialized: Optional[str] = None, request_completed: Optional[str] = None, cwd: Optional[str] = None, queued_prompts: Optional[List[str]] = None, agent_messages: Optional[List[str]] = None) -> Optional[Dict]:
+def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str] = None, transcript_assistant_messages: Optional[List[str]] = None, model: Optional[str] = None, usage: Optional[Dict] = None, request_initialized: Optional[str] = None, request_completed: Optional[str] = None, cwd: Optional[str] = None, queued_prompts: Optional[List[str]] = None, agent_messages: Optional[List[str]] = None, previous_write: Optional[Dict] = None) -> Optional[Dict]:
     messages = []
     user_prompts = []
     prev_prompt_id = None
@@ -12056,6 +12123,8 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
     transfer_dir = cwd
     turn_seeded = False
     root_projects = {}
+    # (project, branch, host) of each write call, for a turn whose cwd is in no repo.
+    turn_writes = []
     # Every call's input, so a turn that names an ssh config makes no ssh lookups.
     transfer_state = {'turn_text': _transfer_turn_text(
         (log['event'] if 'event' in log else log).get('tool_input') for log in events if isinstance(log, dict))}
@@ -12117,6 +12186,10 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                     tool_name, {**tool_input, 'command': command}, shell_dir, root_projects)
             else:
                 tool_project, tool_branch, tool_host, shell_dir = _repo_and_host_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
+            if tool_name in _WRITE_TOOLS:
+                tool_branch = _write_time_branch(log_entry, tool_project, tool_branch)
+                if tool_project:
+                    turn_writes.append((tool_project, tool_branch, tool_host))
 
             tool_use_entry = _with_call_ts({
                 'type': 'PostToolUse',
@@ -12243,6 +12316,13 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
         model = _get_session_model(session_id) or 'auto'
 
     turn_project, turn_host = _get_project_host(cwd)
+    # A cwd in no repo: the repo the turn wrote to most, else the session's last write (WEB-7793).
+    if turn_project:
+        turn_branch = _git_branch(cwd)
+    elif turn_writes:
+        turn_project, turn_branch, turn_host = _most_written(turn_writes)
+    else:
+        turn_project, turn_branch, turn_host = _previous_write_target(previous_write, cwd, root_projects)
     exchange = {
         'conversation_id': session_id or 'unknown',
         'model': model,
@@ -12252,7 +12332,7 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
         # Turn-level fallback: rows without a per-call project (the user
         # prompt row, or tool-less turns) inherit the session cwd's repo.
         'project': turn_project,
-        'git_branch': _git_branch(cwd) if turn_project else None,
+        'git_branch': turn_branch,
         'git_host': turn_host,
         'account_identity': build_account_identity({'cwd': cwd}, probe=True),
     }
@@ -12320,6 +12400,20 @@ def _keep_latest_stop(logs: List[Dict], kept: List[Dict]) -> List[Dict]:
     return restored + kept if restored else kept
 
 
+def _keep_latest_write(logs: List[Dict], kept: List[Dict]) -> List[Dict]:
+    """Re-attach each session's most recent write when trimming dropped it: a turn without writes takes its branch."""
+    have = {id(log) for log in kept}
+    restored = []
+    for session_id in {log.get('session_id') for log in kept if log.get('session_id')}:
+        latest = None
+        for log in logs:
+            if log.get('session_id') == session_id and _is_write_log(log):
+                latest = log
+        if latest is not None and id(latest) not in have:
+            restored.append(latest)
+    return restored + kept if restored else kept
+
+
 def _log_event_name(log: Dict) -> Optional[str]:
     return (log.get('event') or {}).get('hook_event_name') or log.get('hook_event_name')
 
@@ -12365,7 +12459,7 @@ def cleanup_old_logs():
         ][-AUDIT_LOG_TOTAL_LIMIT:]
     else:
         kept_logs = logs[-AUDIT_LOG_TOTAL_LIMIT:]
-    save_logs(_keep_latest_stop(logs, _keep_open_turns(logs, kept_logs)))
+    save_logs(_keep_latest_write(logs, _keep_latest_stop(logs, _keep_open_turns(logs, kept_logs))))
 
 
 def process_stop_event(event: Dict, api_key: str):
@@ -12382,6 +12476,9 @@ def process_stop_event(event: Dict, api_key: str):
     previous_stop = None
     submitted_prompts = []
     prompt_opens_turn = True
+    # The session's last write, and the last one before this turn opened.
+    last_write = None
+    previous_write = None
 
     for log in logs:
         log_session_id = log.get('session_id') or log.get('event', {}).get('session_id')
@@ -12395,6 +12492,7 @@ def process_stop_event(event: Dict, api_key: str):
                 # text nor the tool calls they already caused are discarded.
                 if prompt_opens_turn:
                     session_events = []
+                    previous_write = last_write
                     prompt_opens_turn = False
                 current_conversation_started = True
                 session_events.append(log)
@@ -12404,6 +12502,8 @@ def process_stop_event(event: Dict, api_key: str):
             else:
                 if current_conversation_started:
                     session_events.append(log)
+                if _is_write_log(log):
+                    last_write = log
                 # Tracked whether or not a turn is open: a Stop retained past log trimming
                 # arrives before this turn's prompt and is still the boundary. This Stop is
                 # already logged, so the one before it marks how far the last upload
@@ -12463,6 +12563,7 @@ def process_stop_event(event: Dict, api_key: str):
         cwd=event.get('cwd'),
         queued_prompts=transcript_queued_prompts,
         agent_messages=transcript_agent_messages,
+        previous_write=previous_write,
     )
 
     if exchange:
@@ -13863,6 +13964,7 @@ def main():
             'session_id': event.get('session_id'),
             'event': event
         }
+        _stamp_write_branch(log_entry, event)
 
         append_to_audit_log(log_entry)
 
