@@ -369,3 +369,22 @@ def test_user_setup_swaps_the_file_atomically_and_keeps_its_mode(tmp_path, monke
     assert swapped == [path]
     assert oct(path.stat().st_mode & 0o777) == oct(0o600)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["hooks.json", "managed_config.toml"]
+
+
+def test_a_writable_existing_file_loses_group_and_world_write(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    path.write_text('model = "grok-4"\n')
+    os.chmod(path, 0o666)
+    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert oct(path.stat().st_mode & 0o777) == oct(0o644)
+
+
+def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
+    path = tmp_path / "grok" / "managed_config.toml"
+    old = os.umask(0o077)
+    try:
+        mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    finally:
+        os.umask(old)
+    assert oct(path.parent.stat().st_mode & 0o777) == oct(0o755)
+    assert oct(path.stat().st_mode & 0o777) == oct(0o644)

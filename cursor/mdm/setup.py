@@ -955,8 +955,9 @@ def _parses_as_toml(text: str) -> bool:
 
 
 def _replace_text(path: Path, text: str) -> None:
-    """Swap in new text through a fresh temp file, keeping an existing file's mode (0644 for a new one)."""
-    mode = stat.S_IMODE(os.stat(path).st_mode) if path.exists() else 0o644
+    """Swap in new text through a fresh temp file, keeping an existing file's mode (0644 for a new one)
+    minus group and world write: the file picks a command other users run."""
+    mode = (stat.S_IMODE(os.stat(path).st_mode) if path.exists() else 0o644) & ~0o022
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1000,7 +1001,10 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         if not _parses_as_toml(new):
             raise ValueError("the file would not parse as TOML with our block added")
         if new != old:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.parent.exists():
+                path.parent.mkdir(parents=True)
+                if os.name != "nt":
+                    os.chmod(path.parent, 0o755)  # Grok reads it as each user, whatever root's umask
             _replace_text(path, new)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
@@ -1264,6 +1268,10 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
     hooks_json = enterprise_dir / "hooks.json"
     hooks_dir = enterprise_dir / "hooks"
 
+    # Before the script goes: the Grok block runs it.
+    if not remove_grok_managed_hooks():
+        teardown_failed = True
+
     # Remove hooks.json
     if hooks_json.exists():
         try:
@@ -1283,8 +1291,6 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
             teardown_failed = True
             print(f"Failed to clear hooks directory: {e}")
 
-    if not remove_grok_managed_hooks():
-        teardown_failed = True
 
     # Remove environment variable from all users
     print("\nClearing environment variables...")
