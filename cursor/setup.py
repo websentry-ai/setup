@@ -18,6 +18,7 @@ import socketserver
 import socket
 import hashlib
 import json
+import re
 import shlex
 
 HOOKS_URL = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/cursor/hooks.json"
@@ -416,10 +417,11 @@ GROK_HOOKS_END = "# <<< unbound cursor hooks"
 
 def get_grok_managed_config() -> Optional[Path]:
     """The Grok CLI (the Cursor CLI on its grok channel) runs Cursor-format entries from
-    $GROK_HOME/managed_config.toml even when it ignores ~/.cursor/hooks.json. None on Windows."""
+    ~/.grok/managed_config.toml even when it ignores ~/.cursor/hooks.json. None on Windows.
+    Fixed at ~/.grok, like the other tools' homes, so MDM finds the same file to clean up."""
     if platform.system().lower() == "windows":
         return None
-    return Path(os.environ.get("GROK_HOME") or Path.home() / ".grok") / "managed_config.toml"
+    return Path.home() / ".grok" / "managed_config.toml"
 
 
 def _strip_grok_hooks_block(text: str) -> str:
@@ -434,12 +436,13 @@ def _strip_grok_hooks_block(text: str) -> str:
     return "".join(lines[:start] + lines[end + 1:])
 
 
-def _parses_as_toml(text: str) -> bool:
-    """False only when it is known not to parse; older Pythons have no tomllib to ask."""
+def _parses_as_toml(text: str, rest: str = "") -> bool:
+    """False when it won't parse. Older Pythons have no tomllib, so there a hooks table or key
+    outside our block (rest), the one thing our [[hooks.x]] entries would clash with, counts as no."""
     try:
         import tomllib
     except ImportError:
-        return True
+        return not re.search(r"(?m)^\s*(\[\s*hooks\s*[\].]|hooks\s*[.=])", rest)
     try:
         tomllib.loads(text)
         return True
@@ -481,7 +484,7 @@ def write_grok_managed_hooks(hooks_json: Path, script_path: Path) -> bool:
             raise ValueError("our block there has no end marker")
         rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + "\n".join(lines) + "\n"
-        if not _parses_as_toml(new):
+        if not _parses_as_toml(new, rest):
             raise ValueError("the file would not parse as TOML with our block added")
         if new != old:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -538,10 +541,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL):
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
 
-    # Same hook for the Grok CLI. A failure here leaves Cursor itself covered, so it doesn't fail setup.
-    write_grok_managed_hooks(hooks_json, script_path)
-
-    return True
+    # Same hook for the Grok CLI; like the files above, a failed write fails setup.
+    return write_grok_managed_hooks(hooks_json, script_path)
 
 
 def find_cursor_exe() -> Optional[str]:
@@ -700,21 +701,16 @@ def clear_setup() -> bool:
             print("Failed to clear UNBOUND_DEVICE_TOKEN")
             any_failed = True
 
-    _r = _clear_path(Path.home() / ".cursor" / "hooks.json", "Cursor hooks.json")
-    if _r == "cleared":
-        any_cleared = True
-    elif _r == "failed":
-        any_failed = True
-    _r = _clear_path(Path.home() / ".cursor" / "hooks" / "unbound.py", "Cursor unbound.py hook")
-    if _r == "cleared":
-        any_cleared = True
-    elif _r == "failed":
-        any_failed = True
-    _r = remove_grok_managed_hooks()
-    if _r == "cleared":
-        any_cleared = True
-    elif _r == "failed":
-        any_failed = True
+    # The Grok block runs unbound.py, so the script stays if the block can't be cleared.
+    grok = remove_grok_managed_hooks()
+    paths = [(Path.home() / ".cursor" / "hooks.json", "Cursor hooks.json")]
+    if grok != "failed":
+        paths.append((Path.home() / ".cursor" / "hooks" / "unbound.py", "Cursor unbound.py hook"))
+    for _r in [grok] + [_clear_path(p, label) for p, label in paths]:
+        if _r == "cleared":
+            any_cleared = True
+        elif _r == "failed":
+            any_failed = True
 
     if any_cleared:
         print("Cleared")

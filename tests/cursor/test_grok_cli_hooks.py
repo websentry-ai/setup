@@ -35,6 +35,16 @@ def _entries(toml_text):
     return tomllib.loads(toml_text)["hooks"]
 
 
+def _user_home(monkeypatch, home):
+    """User-level setup on a Mac whose home is `home`; returns its Grok file and a copy of hooks.json."""
+    monkeypatch.setattr(user_setup.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(user_setup.Path, "home", classmethod(lambda cls: home))
+    hooks_json = home / "hooks.json"
+    hooks_json.parent.mkdir(parents=True, exist_ok=True)
+    hooks_json.write_text((REPO / "cursor" / "hooks.json").read_text())
+    return home / ".grok" / "managed_config.toml", hooks_json
+
+
 # --- the TOML block ---------------------------------------------------------
 
 def test_block_mirrors_every_hooks_json_entry_with_its_timeout():
@@ -148,8 +158,8 @@ def test_mdm_setup_hooks_writes_grok_entries_for_the_enterprise_script(tmp_path,
     assert set(parsed) == set(HOOKS)
 
 
-def test_mdm_setup_still_succeeds_when_the_grok_write_fails(tmp_path, monkeypatch):
-    """Cursor itself stays covered, so a Grok failure must not fail Cursor's setup."""
+def test_mdm_setup_defers_when_the_grok_write_fails(tmp_path, monkeypatch):
+    """Like a failed hooks.json write: setup reports deferred so the next run retries."""
     enterprise = tmp_path / "Cursor"
     blocker = tmp_path / "blocker"
     blocker.write_text("")
@@ -162,19 +172,18 @@ def test_mdm_setup_still_succeeds_when_the_grok_write_fails(tmp_path, monkeypatc
         dest.write_text((REPO / "cursor" / ("hooks.json" if url == mdm.HOOKS_URL else "unbound.py")).read_text())
         return True
     monkeypatch.setattr(mdm, "download_file", fake_download)
-    assert mdm.setup_hooks()[0] is True
+    assert mdm.setup_hooks()[0] is False
 
 
 # --- user-level setup ---------------------------------------------------------
 
-def test_user_setup_writes_under_grok_home(tmp_path, monkeypatch):
-    monkeypatch.setattr(user_setup.platform, "system", lambda: "Darwin")
-    monkeypatch.setenv("GROK_HOME", str(tmp_path / "gh"))
-    hooks_json = tmp_path / "hooks.json"
-    hooks_json.write_text((REPO / "cursor" / "hooks.json").read_text())
+def test_user_setup_writes_under_dot_grok_whatever_grok_home_says(tmp_path, monkeypatch):
+    """Fixed at ~/.grok like the other tools' homes, so MDM's cleanup finds the same file."""
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "elsewhere"))
+    path, hooks_json = _user_home(monkeypatch, tmp_path / "home dir")
     script = tmp_path / "home dir" / ".cursor" / "hooks" / "unbound.py"
     assert user_setup.write_grok_managed_hooks(hooks_json, script)
-    path = tmp_path / "gh" / "managed_config.toml"
+    assert not (tmp_path / "elsewhere").exists()
     parsed = _entries(path.read_text())
     assert set(parsed) == set(HOOKS)
     assert shlex.split(parsed["preToolUse"][0]["command"]) == [str(script)]
@@ -182,13 +191,6 @@ def test_user_setup_writes_under_grok_home(tmp_path, monkeypatch):
     assert user_setup.remove_grok_managed_hooks() == "cleared"
     assert not path.exists()
     assert user_setup.remove_grok_managed_hooks() == "not_found"
-
-
-def test_user_setup_defaults_to_dot_grok(monkeypatch, tmp_path):
-    monkeypatch.setattr(user_setup.platform, "system", lambda: "Linux")
-    monkeypatch.delenv("GROK_HOME", raising=False)
-    monkeypatch.setattr(user_setup.Path, "home", classmethod(lambda cls: tmp_path))
-    assert user_setup.get_grok_managed_config() == tmp_path / ".grok" / "managed_config.toml"
 
 
 def test_user_and_mdm_blocks_use_the_same_markers():
@@ -273,11 +275,8 @@ def test_a_file_our_block_would_break_is_left_alone(tmp_path):
 
 
 def test_user_setup_also_refuses_a_broken_block_or_bad_toml(tmp_path, monkeypatch):
-    monkeypatch.setattr(user_setup.platform, "system", lambda: "Darwin")
-    monkeypatch.setenv("GROK_HOME", str(tmp_path))
-    hooks_json = tmp_path / "hooks.json"
-    hooks_json.write_text((REPO / "cursor" / "hooks.json").read_text())
-    path = tmp_path / "managed_config.toml"
+    path, hooks_json = _user_home(monkeypatch, tmp_path)
+    path.parent.mkdir()
     for text in (_BROKEN, '[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n'):
         path.write_text(text)
         assert user_setup.write_grok_managed_hooks(hooks_json, tmp_path / "unbound.py") is False
@@ -363,8 +362,8 @@ def test_a_new_file_is_world_readable(tmp_path):
     assert oct(path.stat().st_mode & 0o777) == oct(0o644)
 
 
-def test_mdm_setup_survives_a_hooks_json_that_is_not_json(tmp_path, monkeypatch):
-    """A captive portal can answer the download with HTML; setup must still finish and report."""
+def test_mdm_setup_defers_on_a_hooks_json_that_is_not_json(tmp_path, monkeypatch):
+    """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
     grok = tmp_path / "etc-grok" / "managed_config.toml"
     monkeypatch.setattr(mdm, "get_enterprise_hooks_dir", lambda: enterprise)
@@ -376,16 +375,13 @@ def test_mdm_setup_survives_a_hooks_json_that_is_not_json(tmp_path, monkeypatch)
         dest.write_text("<html>sign in</html>" if url == mdm.HOOKS_URL else "")
         return True
     monkeypatch.setattr(mdm, "download_file", fake_download)
-    assert mdm.setup_hooks()[0] is True
+    assert mdm.setup_hooks()[0] is False
     assert not grok.exists()
 
 
 def test_user_setup_swaps_the_file_atomically_and_keeps_its_mode(tmp_path, monkeypatch):
-    monkeypatch.setattr(user_setup.platform, "system", lambda: "Darwin")
-    monkeypatch.setenv("GROK_HOME", str(tmp_path))
-    hooks_json = tmp_path / "hooks.json"
-    hooks_json.write_text((REPO / "cursor" / "hooks.json").read_text())
-    path = tmp_path / "managed_config.toml"
+    path, hooks_json = _user_home(monkeypatch, tmp_path)
+    path.parent.mkdir()
     path.write_text('model = "grok-4"\n')
     os.chmod(path, 0o600)
     real_replace, swapped = user_setup.os.replace, []
@@ -393,7 +389,7 @@ def test_user_setup_swaps_the_file_atomically_and_keeps_its_mode(tmp_path, monke
     assert user_setup.write_grok_managed_hooks(hooks_json, tmp_path / "unbound.py")
     assert swapped == [path]
     assert oct(path.stat().st_mode & 0o777) == oct(0o600)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["hooks.json", "managed_config.toml"]
+    assert [p.name for p in path.parent.iterdir()] == ["managed_config.toml"]
 
 
 def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
@@ -405,3 +401,79 @@ def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
         os.umask(old)
     assert oct(path.parent.stat().st_mode & 0o777) == oct(0o755)
     assert oct(path.stat().st_mode & 0o777) == oct(0o644)
+
+
+# --- a failed Grok step keeps what the old block runs, and is reported -----------
+
+def test_mdm_keeps_the_user_hook_when_the_user_grok_block_cannot_be_cleared(tmp_path, monkeypatch):
+    """The user's Grok block still runs ~/.cursor/hooks/unbound.py, so the script stays until a later run clears both."""
+    home = tmp_path / "home"
+    (home / ".cursor" / "hooks").mkdir(parents=True)
+    (home / ".cursor" / "hooks" / "unbound.py").write_text("")
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+    for result in (False, None):  # cleanup failed, or the user run timed out
+        monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn, *a, _timeout=None, r=result: r)
+        assert mdm.remove_user_level_hooks("alice", home) is False
+        assert (home / ".cursor" / "hooks" / "unbound.py").exists()
+
+
+def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_path, monkeypatch):
+    enterprise = tmp_path / "Cursor"
+    (enterprise / "hooks").mkdir(parents=True)
+    (enterprise / "hooks" / "unbound.py").write_text("")
+    (enterprise / "hooks.json").write_text("{}")
+    monkeypatch.setattr(mdm, "get_enterprise_hooks_dir", lambda: enterprise)
+    monkeypatch.setattr(mdm, "remove_grok_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(mdm, "get_all_user_homes", lambda: [])
+    for name in ("check_admin_privileges", "_remove_env_var_for_all_users"):
+        monkeypatch.setattr(mdm, name, lambda *a, **k: True)
+    for name in ("record_removal", "restart_cursor"):
+        monkeypatch.setattr(mdm, name, lambda *a, **k: None)
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+    assert mdm.clear_setup(argv=[]) is False
+    assert (enterprise / "hooks" / "unbound.py").exists()
+
+
+def test_user_setup_fails_when_the_grok_write_fails(tmp_path, monkeypatch):
+    path, _ = _user_home(monkeypatch, tmp_path)
+    path.parent.mkdir()
+    path.write_text(_BROKEN)
+
+    def fake_download(url, dest, gateway_url=None):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text((REPO / "cursor" / ("hooks.json" if url == user_setup.HOOKS_URL else "unbound.py")).read_text())
+        return True
+    monkeypatch.setattr(user_setup, "download_file", fake_download)
+    assert user_setup.setup_hooks() is False
+
+
+def test_user_clear_keeps_unbound_py_when_the_grok_block_cannot_be_cleared(tmp_path, monkeypatch):
+    _user_home(monkeypatch, tmp_path)
+    script = tmp_path / ".cursor" / "hooks" / "unbound.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("")
+    (tmp_path / ".cursor" / "hooks.json").write_text("{}")
+    monkeypatch.setattr(user_setup, "remove_grok_managed_hooks", lambda: "failed")
+    monkeypatch.setattr(user_setup, "remove_env_var", lambda *a, **k: ("not_found", ""))
+    assert user_setup.clear_setup() is False
+    assert script.exists()
+    assert not (tmp_path / ".cursor" / "hooks.json").exists()
+
+
+@pytest.mark.parametrize("admin,ok", [
+    ('model = "grok-4"\n', True),
+    ('[[hooks.PreToolUse]]\ncommand = "/opt/guard.sh"\n', True),
+    ('[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n', False),
+    ('[hooks.preToolUse]\ncommand = "/opt/guard.sh"\n', False),
+    ('hooks = {}\n', False),
+])
+def test_without_tomllib_a_hooks_table_outside_our_block_is_refused(tmp_path, monkeypatch, admin, ok):
+    """Python before 3.11 can't parse TOML; the one clash our [[hooks.x]] entries can cause is still caught."""
+    monkeypatch.setitem(__import__("sys").modules, "tomllib", None)
+    path = tmp_path / "managed_config.toml"
+    path.write_text(admin)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is ok
+    upath, hooks_json = _user_home(monkeypatch, tmp_path / "u")
+    upath.parent.mkdir()
+    upath.write_text(admin)
+    assert user_setup.write_grok_managed_hooks(hooks_json, tmp_path / "unbound.py") is ok

@@ -2191,3 +2191,5 @@ def test_a_failed_grok_write_keeps_the_script_a_python_era_grok_block_runs(env, 
     monkeypatch.setattr(env["modules"]["cursor"], "write_grok_managed_hooks", lambda *a, **k: False)
     setup_cmd.run(["--api-key", "admin-key"])
     assert (env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py").exists()
+    [report] = [k for a, k in env["notified"] if a[1] == "cursor"]
+    assert (report["status"], report["reason"]) == ("deferred", "grok managed_config.toml write failed")

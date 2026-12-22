@@ -566,13 +566,16 @@ def _remove_cursor_hooks(home_dir: Path) -> bool:
 
 def remove_user_level_hooks(username: str, home_dir: Path) -> bool:
     """Remove user-level Cursor hooks (from normal setup) to prevent duplicate execution."""
+    # The user's Grok block runs the script removed below, so it goes first, and the script stays if it can't.
+    if platform.system().lower() != "windows" and \
+            _run_as_user(username, _remove_user_grok_hooks, home_dir, _timeout=HOOK_ERROR_USER_TIMEOUT) is not True:
+        print(f"⚠️  Kept the user-level hooks for {username}: their Grok CLI hooks could not be cleared")
+        return False
     removed = False
     try:
         removed = _remove_cursor_hooks(home_dir)
     except Exception as e:
         debug_print(f"Failed to remove the user-level hooks in {home_dir / '.cursor'}: {e}")
-    if platform.system().lower() != "windows":
-        _run_as_user(username, _remove_user_grok_hooks, home_dir, _timeout=HOOK_ERROR_USER_TIMEOUT)
     if removed:
         print(f"   Removed user-level hooks for {username} (replaced by enterprise hooks)")
     return removed
@@ -941,12 +944,13 @@ def _strip_grok_hooks_block(text: str) -> str:
     return "".join(lines[:start] + lines[end + 1:])
 
 
-def _parses_as_toml(text: str) -> bool:
-    """False only when it is known not to parse; older Pythons have no tomllib to ask."""
+def _parses_as_toml(text: str, rest: str = "") -> bool:
+    """False when it won't parse. Older Pythons have no tomllib, so there a hooks table or key
+    outside our block (rest), the one thing our [[hooks.x]] entries would clash with, counts as no."""
     try:
         import tomllib
     except ImportError:
-        return True
+        return not re.search(r"(?m)^\s*(\[\s*hooks\s*[\].]|hooks\s*[.=])", rest)
     try:
         tomllib.loads(text)
         return True
@@ -1005,7 +1009,7 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
             raise ValueError("our block there has no end marker")
         rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
-        if not _parses_as_toml(new):
+        if not _parses_as_toml(new, rest):
             raise ValueError("the file would not parse as TOML with our block added")
         path.parent.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
@@ -1112,13 +1116,14 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
 
-    # Same hook for the Grok CLI. A failure here leaves Cursor itself covered, so it doesn't fail setup.
+    # Same hook for the Grok CLI; like hooks.json, a failed write defers setup so a re-run retries.
     try:
         cursor_hooks = json.loads(new_hooks_content)["hooks"]
     except Exception as e:
-        print(f"⚠️  Skipped the Grok CLI hooks: hooks.json did not parse ({e})")
-    else:
-        write_grok_managed_hooks(cursor_hooks, lambda _event: shlex.quote(str(script_path)))
+        print(f"⚠️  Could not write the Grok CLI hooks: hooks.json did not parse ({e})")
+        return False, hooks_changed
+    if not write_grok_managed_hooks(cursor_hooks, lambda _event: shlex.quote(str(script_path))):
+        return False, hooks_changed
 
     return True, hooks_changed
 
@@ -1279,8 +1284,9 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
     hooks_json = enterprise_dir / "hooks.json"
     hooks_dir = enterprise_dir / "hooks"
 
-    # Before the script goes: the Grok block runs it.
-    if not remove_grok_managed_hooks():
+    # The Grok block runs the script, so the script stays if the block can't be cleared.
+    grok_cleared = remove_grok_managed_hooks()
+    if not grok_cleared:
         teardown_failed = True
 
     # Remove hooks.json
@@ -1293,7 +1299,7 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
             print(f"Failed to clear hooks.json: {e}")
 
     # Remove hooks directory
-    if hooks_dir.exists():
+    if hooks_dir.exists() and grok_cleared:
         try:
             import shutil
             shutil.rmtree(hooks_dir)
