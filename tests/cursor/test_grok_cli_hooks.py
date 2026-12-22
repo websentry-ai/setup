@@ -161,7 +161,10 @@ def test_mdm_setup_defers_when_the_grok_write_fails(tmp_path, monkeypatch):
         dest.write_text((REPO / "cursor" / ("hooks.json" if url == mdm.HOOKS_URL else "unbound.py")).read_text())
         return True
     monkeypatch.setattr(mdm, "download_file", fake_download)
+    restarts = []
+    monkeypatch.setattr(mdm, "restart_cursor", lambda: restarts.append(1))
     assert mdm.setup_hooks()[0] is False
+    assert restarts == [1]  # hooks.json was new, and a later run would see it unchanged
 
 
 # --- the hook names the brand by version ---------------------------------------
@@ -324,6 +327,7 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
     ('[hooks.preToolUse]\ncommand = "/opt/guard.sh"\n', False),
     ('hooks = {}\n', False),
     ('"hooks" = {}\n', False),
+    ('[[hooks]]\ncommand = "/opt/x"\n', False),
     ('[agent]\nhooks = true\n', True),  # a key in another table is not Grok's hooks table
 ])
 def test_without_tomllib_a_hooks_table_outside_our_block_is_refused(tmp_path, monkeypatch, admin, ok):

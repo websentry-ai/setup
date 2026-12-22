@@ -947,7 +947,8 @@ def _parses_as_toml(text: str, rest: str = "") -> bool:
     except ImportError:
         top = re.split(r"(?m)^\s*\[", rest, maxsplit=1)[0]  # keys before the first table are top-level
         hooks = r"""\s*["']?hooks["']?\s*"""
-        return not (re.search(r"(?m)^\s*\[" + hooks + r"[\].]", rest) or re.search(r"(?m)^" + hooks + r"[.=]", top))
+        table = r"(?m)^\s*(\[" + hooks + r"[\].]|\[\[" + hooks + r"\]\])"
+        return not (re.search(table, rest) or re.search(r"(?m)^" + hooks + r"[.=]", top))
     try:
         tomllib.loads(text)
         return True
@@ -1112,6 +1113,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         print(f"⚠️  Could not write the Grok CLI hooks: hooks.json did not parse ({e})")
         return False, hooks_changed
     if not write_grok_managed_hooks(cursor_hooks, lambda _event: shlex.quote(str(script_path))):
+        if hooks_changed:  # Cursor's hooks are in place; a later run sees hooks.json unchanged and wouldn't restart
+            restart_cursor()
         return False, hooks_changed
 
     return True, hooks_changed
@@ -2655,8 +2658,6 @@ def main():
     if not hooks_success:
         print("\n❌ Failed to setup hooks")
         report("deferred", "Failed to setup hooks")
-        if hooks_changed:  # the Grok step can fail after hooks.json changed; a later run wouldn't restart
-            restart_cursor()
         return False
     debug_print("Hooks setup complete")
 
