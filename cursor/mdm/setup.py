@@ -955,12 +955,14 @@ def _parses_as_toml(text: str) -> bool:
 
 
 def _replace_text(path: Path, text: str) -> None:
+    """Swap in new text through a fresh temp file, keeping an existing file's mode (0644 for a new one)."""
+    mode = stat.S_IMODE(os.stat(path).st_mode) if path.exists() else 0o644
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         if os.name != "nt":
-            os.chmod(tmp, 0o644)
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         if os.path.lexists(tmp):
@@ -1096,7 +1098,12 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         print(f"⚠️  Could not make script executable: {e}")
 
     # Same hook for the Grok CLI. A failure here leaves Cursor itself covered, so it doesn't fail setup.
-    write_grok_managed_hooks(json.loads(new_hooks_content)["hooks"], lambda _event: shlex.quote(str(script_path)))
+    try:
+        cursor_hooks = json.loads(new_hooks_content)["hooks"]
+    except Exception as e:
+        print(f"⚠️  Skipped the Grok CLI hooks: hooks.json did not parse ({e})")
+    else:
+        write_grok_managed_hooks(cursor_hooks, lambda _event: shlex.quote(str(script_path)))
 
     return True, hooks_changed
 

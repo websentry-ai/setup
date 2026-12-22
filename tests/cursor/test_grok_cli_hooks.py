@@ -320,3 +320,36 @@ def test_the_user_grok_cleanup_is_time_bounded(tmp_path, monkeypatch):
     monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
     mdm.remove_user_level_hooks("alice", tmp_path)
     assert seen.get("_timeout")
+
+
+def test_a_rewrite_keeps_the_files_mode(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    path.write_text('model = "grok-4"\n')
+    os.chmod(path, 0o600)
+    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert oct(path.stat().st_mode & 0o777) == oct(0o600)
+    mdm.remove_grok_managed_hooks(path)
+    assert oct(path.stat().st_mode & 0o777) == oct(0o600)
+
+
+def test_a_new_file_is_world_readable(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert oct(path.stat().st_mode & 0o777) == oct(0o644)
+
+
+def test_mdm_setup_survives_a_hooks_json_that_is_not_json(tmp_path, monkeypatch):
+    """A captive portal can answer the download with HTML; setup must still finish and report."""
+    enterprise = tmp_path / "Cursor"
+    grok = tmp_path / "etc-grok" / "managed_config.toml"
+    monkeypatch.setattr(mdm, "get_enterprise_hooks_dir", lambda: enterprise)
+    monkeypatch.setattr(mdm, "get_grok_managed_config", lambda: grok)
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+
+    def fake_download(url, dest, gateway_url=None):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("<html>sign in</html>" if url == mdm.HOOKS_URL else "")
+        return True
+    monkeypatch.setattr(mdm, "download_file", fake_download)
+    assert mdm.setup_hooks()[0] is True
+    assert not grok.exists()
