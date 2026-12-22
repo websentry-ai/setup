@@ -99,17 +99,39 @@ def test_setup_gets_the_admin_key_in_env_never_argv(monkeypatch):
 @pytest.mark.parametrize("argv, expected", [
     (["--clear", "--initiated-by", "mdm"], ["--clear", "--initiated-by", "mdm"]),  # onboard.ps1 passes it
     (["--clear", "--initiated-by", "user"], ["--clear", "--initiated-by", "user"]),
-    (["--api-key", "K"], ["--api-key", "K"]),  # only a clear is a removal
+    (["--api-key", "K"], []),  # only a clear is a removal
 ])
 def test_the_flag_is_added_once_and_only_to_a_clear(argv, expected):
     assert onboard.parse_args(argv)[2] == expected
 
 
-def test_api_key_and_backend_url_still_pass_through():
+def test_backend_url_passes_through_and_api_key_is_consumed():
     api_key, discovery_key, mdm_args, backend, _clear, skip = onboard.parse_args(
         ["--api-key", "K", "--backend-url", "https://b", "--skip-managed-settings"])
     assert (api_key, backend, skip, discovery_key) == ("K", "https://b", True, None)
-    assert mdm_args == ["--api-key", "K", "--backend-url", "https://b"]
+    assert mdm_args == ["--backend-url", "https://b"]
+
+
+def test_every_api_key_is_consumed_and_the_last_wins():
+    api_key, _d, mdm_args, _b, _c, _s = onboard.parse_args(
+        ["--api-key", "OLD", "--api-key=MID", "--backfill", "--api-key", "NEW"])
+    assert api_key == "NEW"
+    assert mdm_args == ["--backfill"]
+
+
+def test_explicit_api_key_wins_over_an_inherited_env_key(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("UNBOUND_MDM_KEY", "REVOKED")
+    monkeypatch.setattr(onboard, "check_admin_privileges", lambda: True)
+    monkeypatch.setattr(onboard, "run_tool", lambda name, url, args, env=None: seen.setdefault(name, (args, env)) or True)
+    monkeypatch.setattr(onboard, "fetch_device_owner_key", lambda key, url: seen.setdefault("owner", key) and None)
+    monkeypatch.setattr(onboard.sys, "argv", ["onboard.py", "--api-key", "OLD", "--api-key", "NEW"])
+    assert onboard.main() == 0
+    assert seen.pop("owner") == "NEW"
+    seen.pop(onboard.BROWSER_EXTENSION[0])
+    assert seen and all(not any(k in args for k in ("OLD", "NEW", "REVOKED")) and env["UNBOUND_MDM_KEY"] == "NEW"
+                        for args, env in seen.values()), seen
+    assert "UNBOUND_MDM_KEY" not in os.environ
 
 
 def test_device_identity_matches_the_per_tool_mdm_scripts():

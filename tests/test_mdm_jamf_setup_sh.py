@@ -12,7 +12,6 @@ import pytest
 
 from tests.conftest import REPO
 from tests.test_mdm_onboard_sh import (
-    BASELINE_ARGV,
     BASH,
     HOOK_STUB,
     OLD_CLEAR_HOOK_STUB,
@@ -24,6 +23,14 @@ from tests.test_mdm_onboard_sh import (
 )
 
 pytestmark = pytest.mark.skipif(not os.path.exists(BASH), reason="needs /bin/bash")
+
+# jamf-setup.sh still passes the key on argv: the pkg's runtime may predate reading it from env.
+BASELINE_ARGV = [
+    "setup",
+    "--api-key", "K",
+    "--backend-url", "https://backend.getunbound.ai",
+    "--gateway-url", "https://api.getunbound.ai",
+]
 
 
 def _script(prefix: Path) -> str:

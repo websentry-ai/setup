@@ -593,8 +593,8 @@ def parse_args(argv: list) -> tuple:
     --discovery-key is consumed here and NOT forwarded to the per-tool MDM
     scripts (they don't recognize it; would error). --skip-managed-settings is
     consumed too and re-added per tool, since only Claude Code acts on it.
-    Everything else passes through. We also peek at --api-key (to resolve the
-    device owner) and --backend-url (to default discovery's --domain).
+    --api-key is consumed too; installers get it in env. Everything else passes
+    through. We also peek at --backend-url (to default discovery's --domain).
     """
     api_key = None
     discovery_key = None   # deprecated; "" when the flag came with no value
@@ -616,10 +616,13 @@ def parse_args(argv: list) -> tuple:
                 discovery_key = ""
                 i += 1
             continue
+        # The last --api-key wins, as with argparse.
+        if token.startswith("--api-key="):
+            api_key = token.split("=", 1)[1]
+            i += 1
+            continue
         if token == "--api-key" and i + 1 < len(argv):
             api_key = argv[i + 1]
-            mdm_args.append(token)
-            mdm_args.append(argv[i + 1])
             i += 2
             continue
         if token == "--backend-url" and i + 1 < len(argv):
@@ -921,8 +924,9 @@ def main() -> int:
     args = [arg for arg in args if arg != BROWSER_EXTENSION_FLAG]
 
     api_key, discovery_key, mdm_args, backend_url, is_clear, skip_managed_settings = parse_args(args)
-    # onboard.ps1 hands the admin key over in env; it leaves env before anything runs.
-    mdm_key = os.environ.pop("UNBOUND_MDM_KEY", None) or api_key
+    # onboard.ps1 hands the admin key over in env; it leaves env before anything runs. An explicit --api-key wins.
+    env_key = os.environ.pop("UNBOUND_MDM_KEY", None)
+    mdm_key = api_key or env_key
     # Each tool installer gets the admin key in its env, never on argv; a clear also gets the admin's backend, the
     # only place the clear sends it. No other child gets either.
     tool_env = None
@@ -930,8 +934,6 @@ def main() -> int:
         tool_env = {**os.environ, "UNBOUND_MDM_KEY": mdm_key}
         if is_clear and backend_url:
             tool_env["UNBOUND_MDM_BACKEND_URL"] = backend_url
-    if "--api-key" in mdm_args:
-        del mdm_args[mdm_args.index("--api-key"):mdm_args.index("--api-key") + 2]
 
     # Validate flags. --clear short-circuits the key checks: nothing to
     # authenticate, just remove the configuration.
