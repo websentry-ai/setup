@@ -1087,8 +1087,8 @@ def extract_command_for_pretool(event: Dict) -> str:
     # WebSearch: query
     if tool_name == 'WebSearch' and 'query' in tool_input:
         return tool_input['query']
-    # Task: prompt
-    if tool_name == 'Task' and 'prompt' in tool_input:
+    # Task / Agent (the subagent tool's current name): prompt
+    if tool_name in ('Task', 'Agent') and 'prompt' in tool_input:
         return tool_input['prompt']
     # Default: tool name
     return tool_name
