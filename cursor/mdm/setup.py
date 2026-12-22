@@ -518,13 +518,13 @@ def _clear_dir_where_asked(folder: Path, keep=frozenset()) -> None:
         _delete_where_asked(child)
 
 
-def _remove_cursor_hooks(home_dir: Path, keep_script: bool = False) -> bool:
+def _remove_cursor_hooks(home_dir: Path) -> bool:
     """Remove ~/.cursor/hooks.json and ~/.cursor/hooks, all but the folder's error.log and the log's
     forwarded place (WEB-6392): errors the gateway has not taken, or a hook writes while setup runs, go out
     on a later run, and nothing twice. Root does this in a folder the user owns, so ~/.cursor and its hooks
     folder are opened without following a link and every removal is made relative to them: a link at either,
     or one swapped in, can't point root at another folder. True when anything was removed."""
-    keep = {Path(HOOK_ERROR_LOG[0]).name, FORWARDED_STATE_NAME} | ({"unbound.py"} if keep_script else set())
+    keep = {Path(HOOK_ERROR_LOG[0]).name, FORWARDED_STATE_NAME}
     if os.name == "nt":  # no dir_fd: each removal goes through a handle checked to be the one asked for
         removed = False
         if os.path.lexists(home_dir / ".cursor" / "hooks.json"):
@@ -566,14 +566,9 @@ def _remove_cursor_hooks(home_dir: Path, keep_script: bool = False) -> bool:
 
 def remove_user_level_hooks(username: str, home_dir: Path) -> bool:
     """Remove user-level Cursor hooks (from normal setup) to prevent duplicate execution."""
-    # The user's Grok block runs the script removed below, so it goes first, and the script stays if it can't.
-    keep_script = platform.system().lower() != "windows" and \
-        _run_as_user(username, _remove_user_grok_hooks, home_dir, _timeout=HOOK_ERROR_USER_TIMEOUT) is not True
-    if keep_script:
-        print(f"⚠️  Kept ~/.cursor/hooks/unbound.py for {username}: their Grok CLI hooks could not be cleared")
     removed = False
     try:
-        removed = _remove_cursor_hooks(home_dir, keep_script)
+        removed = _remove_cursor_hooks(home_dir)
     except Exception as e:
         debug_print(f"Failed to remove the user-level hooks in {home_dir / '.cursor'}: {e}")
     if removed:
@@ -951,7 +946,8 @@ def _parses_as_toml(text: str, rest: str = "") -> bool:
         import tomllib
     except ImportError:
         top = re.split(r"(?m)^\s*\[", rest, maxsplit=1)[0]  # keys before the first table are top-level
-        return not (re.search(r"(?m)^\s*\[\s*hooks\s*[\].]", rest) or re.search(r"(?m)^\s*hooks\s*[.=]", top))
+        hooks = r"""\s*["']?hooks["']?\s*"""
+        return not (re.search(r"(?m)^\s*\[" + hooks + r"[\].]", rest) or re.search(r"(?m)^" + hooks + r"[.=]", top))
     try:
         tomllib.loads(text)
         return True
@@ -959,16 +955,14 @@ def _parses_as_toml(text: str, rest: str = "") -> bool:
         return False
 
 
-def _replace_text(path: Path, text: str, mode: Optional[int] = None) -> None:
-    """Swap in new text through a fresh temp file. mode None keeps an existing file's mode."""
-    if mode is None:
-        mode = stat.S_IMODE(os.stat(path).st_mode) if path.exists() else 0o644
+def _replace_text(path: Path, text: str) -> None:
+    """Swap in new text through a fresh temp file, readable by all and writable only by root."""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         if os.name != "nt":
-            os.chmod(tmp, mode)
+            os.chmod(tmp, GROK_CONFIG_MODE)
         os.replace(tmp, path)
     except BaseException:
         if os.path.lexists(tmp):
@@ -983,7 +977,7 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
     for event, entries in hooks.items():
         for entry in entries:
             lines.append(f"[[hooks.{event}]]")
-            lines.append(f"command = {json.dumps(command_for(event))}")
+            lines.append(f"command = {json.dumps(command_for(event), ensure_ascii=False)}")
             if isinstance(entry.get("timeout"), int):
                 lines.append(f"timeout = {entry['timeout']}")
     lines.append(GROK_HOOKS_END)
@@ -1016,7 +1010,7 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         if os.name != "nt":
             os.chmod(path.parent, GROK_DIR_MODE)
         if new != old:
-            _replace_text(path, new, GROK_CONFIG_MODE)
+            _replace_text(path, new)
         elif os.name != "nt":
             os.chmod(path, GROK_CONFIG_MODE)
         print(f"✅ Grok CLI hooks written to {path}")
@@ -1026,9 +1020,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         return False
 
 
-def remove_grok_managed_hooks(path: Optional[Path] = None, mode: Optional[int] = GROK_CONFIG_MODE) -> bool:
-    """Take our block out of Grok's managed config; delete the file if nothing else is left.
-    mode None keeps the file's own mode (a user's file, edited as that user)."""
+def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
+    """Take our block out of Grok's managed config; delete the file if nothing else is left."""
     path = path or get_grok_managed_config()
     if path is None or not path.exists():
         return True
@@ -1042,7 +1035,7 @@ def remove_grok_managed_hooks(path: Optional[Path] = None, mode: Optional[int] =
         if rest == old:
             return True
         if rest.strip():
-            _replace_text(path, rest.rstrip() + "\n", mode)
+            _replace_text(path, rest.rstrip() + "\n")
         else:
             path.unlink()
         print(f"Cleared Grok CLI hooks from {path}")
@@ -1050,13 +1043,6 @@ def remove_grok_managed_hooks(path: Optional[Path] = None, mode: Optional[int] =
     except Exception as e:
         print(f"Failed to clear Grok CLI hooks from {path}: {e}")
         return False
-
-
-def _remove_user_grok_hooks(home_dir: Path) -> bool:
-    """Run as the user: user-level setup's block in ~/.grok, which points at the user script MDM removes.
-    Only a regular file is read, so a FIFO planted there can't block the run."""
-    path = Path(home_dir) / ".grok" / "managed_config.toml"
-    return remove_grok_managed_hooks(path, mode=None) if path.is_file() and not path.is_symlink() else True
 
 
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
@@ -1310,7 +1296,6 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
         except Exception as e:
             teardown_failed = True
             print(f"Failed to clear hooks directory: {e}")
-
 
     # Remove environment variable from all users
     print("\nClearing environment variables...")
@@ -2670,6 +2655,8 @@ def main():
     if not hooks_success:
         print("\n❌ Failed to setup hooks")
         report("deferred", "Failed to setup hooks")
+        if hooks_changed:  # the Grok step can fail after hooks.json changed; a later run wouldn't restart
+            restart_cursor()
         return False
     debug_print("Hooks setup complete")
 

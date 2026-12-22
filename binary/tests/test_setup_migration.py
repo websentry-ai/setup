@@ -2193,3 +2193,12 @@ def test_a_failed_grok_write_keeps_the_script_a_python_era_grok_block_runs(env, 
     assert (env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py").exists()
     [report] = [k for a, k in env["notified"] if a[1] == "cursor"]
     assert (report["status"], report["reason"]) == ("deferred", "grok managed_config.toml write failed")
+
+
+def test_a_deferred_grok_write_still_restarts_cursor_for_a_changed_hooks_json(env, monkeypatch):
+    _plant_python_era_artifacts(env["home"], env["tmp"])
+    cursor, restarts = env["modules"]["cursor"], []
+    monkeypatch.setattr(cursor, "write_grok_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(cursor, "restart_cursor", lambda: restarts.append(1))
+    setup_cmd.run(["--api-key", "admin-key"])
+    assert restarts == [1]

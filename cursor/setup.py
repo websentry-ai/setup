@@ -18,8 +18,6 @@ import socketserver
 import socket
 import hashlib
 import json
-import re
-import shlex
 
 HOOKS_URL = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/cursor/hooks.json"
 SCRIPT_URL = "https://raw.githubusercontent.com/websentry-ai/setup/refs/heads/main/cursor/unbound.py"
@@ -411,114 +409,6 @@ def rewrite_hook_commands_for_windows(hooks_json_path: Path, script_path: Path) 
     return True
 
 
-GROK_HOOKS_BEGIN = "# >>> unbound cursor hooks (written by Unbound setup; edits here are replaced)"
-GROK_HOOKS_END = "# <<< unbound cursor hooks"
-
-
-def get_grok_managed_config() -> Optional[Path]:
-    """The Grok CLI (the Cursor CLI on its grok channel) runs Cursor-format entries from
-    ~/.grok/managed_config.toml even when it ignores ~/.cursor/hooks.json. None on Windows.
-    Fixed at ~/.grok, like the other tools' homes, so MDM finds the same file to clean up."""
-    if platform.system().lower() == "windows":
-        return None
-    return Path.home() / ".grok" / "managed_config.toml"
-
-
-def _strip_grok_hooks_block(text: str) -> str:
-    """The text without our block. Untouched unless both markers are there, in order."""
-    lines = text.splitlines(keepends=True)
-    marks = [line.strip() for line in lines]
-    try:
-        start = marks.index(GROK_HOOKS_BEGIN)
-        end = marks.index(GROK_HOOKS_END, start + 1)
-    except ValueError:
-        return text
-    return "".join(lines[:start] + lines[end + 1:])
-
-
-def _parses_as_toml(text: str, rest: str = "") -> bool:
-    """False when it won't parse. Older Pythons have no tomllib, so there a hooks table or key
-    outside our block (rest), the one thing our [[hooks.x]] entries would clash with, counts as no."""
-    try:
-        import tomllib
-    except ImportError:
-        top = re.split(r"(?m)^\s*\[", rest, maxsplit=1)[0]  # keys before the first table are top-level
-        return not (re.search(r"(?m)^\s*\[\s*hooks\s*[\].]", rest) or re.search(r"(?m)^\s*hooks\s*[.=]", top))
-    try:
-        tomllib.loads(text)
-        return True
-    except tomllib.TOMLDecodeError:
-        return False
-
-
-def _replace_text(path: Path, text: str) -> None:
-    """Swap in new text through a temp file, so an interrupted run never leaves half a block."""
-    tmp = path.with_name("." + path.name + ".%d.tmp" % os.getpid())
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        if path.exists():
-            shutil.copymode(path, tmp)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
-        raise
-
-
-def write_grok_managed_hooks(hooks_json: Path, script_path: Path) -> bool:
-    """Mirror hooks.json's events and timeouts as Grok TOML entries, keeping anything else the file holds."""
-    path = get_grok_managed_config()
-    if path is None:
-        return True
-    try:
-        command = json.dumps(shlex.quote(str(script_path)))
-        lines = [GROK_HOOKS_BEGIN]
-        for event, entries in json.loads(hooks_json.read_text(encoding="utf-8"))["hooks"].items():
-            for entry in entries:
-                lines += [f"[[hooks.{event}]]", f"command = {command}"]
-                if isinstance(entry.get("timeout"), int):
-                    lines.append(f"timeout = {entry['timeout']}")
-        lines.append(GROK_HOOKS_END)
-        old = path.read_text(encoding="utf-8") if path.exists() else ""
-        rest = _strip_grok_hooks_block(old)
-        if rest == old and GROK_HOOKS_BEGIN in old:
-            raise ValueError("our block there has no end marker")
-        rest = rest.rstrip()
-        new = (rest + "\n\n" if rest else "") + "\n".join(lines) + "\n"
-        if not _parses_as_toml(new, rest):
-            raise ValueError("the file would not parse as TOML with our block added")
-        if new != old:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _replace_text(path, new)
-        print("✅ Grok CLI hooks written")
-        return True
-    except Exception as e:
-        print(f"⚠️  Could not write Grok CLI hooks to {path}: {e}")
-        return False
-
-
-def remove_grok_managed_hooks() -> str:
-    path = get_grok_managed_config()
-    if path is None or not path.exists():
-        return "not_found"
-    try:
-        old = path.read_text(encoding="utf-8")
-        rest = _strip_grok_hooks_block(old)
-        if rest == old and GROK_HOOKS_BEGIN in old:
-            print(f"Failed to clear Grok CLI hooks from {path}: our block there has no end marker")
-            return "failed"
-        if rest == old:
-            return "not_found"
-        if rest.strip():
-            _replace_text(path, rest.rstrip() + "\n")
-        else:
-            path.unlink()
-        return "cleared"
-    except Exception as e:
-        print(f"Failed to clear Grok CLI hooks from {path}: {e}")
-        return "failed"
-
-
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL):
     hooks_dir = Path.home() / ".cursor" / "hooks"
     hooks_json = Path.home() / ".cursor" / "hooks.json"
@@ -545,8 +435,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL):
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
 
-    # Same hook for the Grok CLI; like the files above, a failed write fails setup.
-    return write_grok_managed_hooks(hooks_json, script_path)
+    return True
 
 
 def find_cursor_exe() -> Optional[str]:
@@ -705,16 +594,16 @@ def clear_setup() -> bool:
             print("Failed to clear UNBOUND_DEVICE_TOKEN")
             any_failed = True
 
-    # The Grok block runs unbound.py, so the script stays if the block can't be cleared.
-    grok = remove_grok_managed_hooks()
-    paths = [(Path.home() / ".cursor" / "hooks.json", "Cursor hooks.json")]
-    if grok != "failed":
-        paths.append((Path.home() / ".cursor" / "hooks" / "unbound.py", "Cursor unbound.py hook"))
-    for _r in [grok] + [_clear_path(p, label) for p, label in paths]:
-        if _r == "cleared":
-            any_cleared = True
-        elif _r == "failed":
-            any_failed = True
+    _r = _clear_path(Path.home() / ".cursor" / "hooks.json", "Cursor hooks.json")
+    if _r == "cleared":
+        any_cleared = True
+    elif _r == "failed":
+        any_failed = True
+    _r = _clear_path(Path.home() / ".cursor" / "hooks" / "unbound.py", "Cursor unbound.py hook")
+    if _r == "cleared":
+        any_cleared = True
+    elif _r == "failed":
+        any_failed = True
 
     if any_cleared:
         print("Cleared")
