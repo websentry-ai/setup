@@ -12056,6 +12056,7 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
     transfer_dir = cwd
     turn_seeded = False
     root_projects = {}
+    last_write = None
     # Every call's input, so a turn that names an ssh config makes no ssh lookups.
     transfer_state = {'turn_text': _transfer_turn_text(
         (log['event'] if 'event' in log else log).get('tool_input') for log in events if isinstance(log, dict))}
@@ -12117,6 +12118,8 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
                     tool_name, {**tool_input, 'command': command}, shell_dir, root_projects)
             else:
                 tool_project, tool_branch, tool_host, shell_dir = _repo_and_host_for_tool_use(tool_name, tool_input, shell_dir, root_projects)
+            if tool_name in _WRITE_TOOLS and tool_project:
+                last_write = (tool_project, tool_branch, tool_host)
 
             tool_use_entry = _with_call_ts({
                 'type': 'PostToolUse',
@@ -12243,6 +12246,10 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
         model = _get_session_model(session_id) or 'auto'
 
     turn_project, turn_host = _get_project_host(cwd)
+    turn_branch = _git_branch(cwd) if turn_project else None
+    if not turn_project and last_write:
+        # WEB-7793: cwd is not a repo, so tag the turn with the repo its last write hit.
+        turn_project, turn_branch, turn_host = last_write
     exchange = {
         'conversation_id': session_id or 'unknown',
         'model': model,
@@ -12252,7 +12259,7 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
         # Turn-level fallback: rows without a per-call project (the user
         # prompt row, or tool-less turns) inherit the session cwd's repo.
         'project': turn_project,
-        'git_branch': _git_branch(cwd) if turn_project else None,
+        'git_branch': turn_branch,
         'git_host': turn_host,
         'account_identity': build_account_identity({'cwd': cwd}, probe=True),
     }

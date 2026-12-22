@@ -391,3 +391,56 @@ class TestAugmentPayload:
         [tu] = _tool_uses(exchange)
         assert (tu["project"], tu["git_branch"], tu.get("git_host")) == ("acme/web", BRANCH, "github.com")
         assert (exchange["project"], exchange["git_branch"], exchange.get("git_host")) == ("acme/web", BRANCH, "github.com")
+
+
+# Raw (write, read) tool names each hook receives.
+TURN_TOOL_NAMES = {
+    "claude-code": ("Write", "Read"),
+    "augment": ("save-file", "view"),
+    "antigravity": ("write_to_file", "view_file"),
+}
+
+
+def _turn(tool, cwd, calls):
+    """The Stop exchange a hook builds for one turn of (tool_name, file_path) calls run from cwd."""
+    unbound = tool_module(HOOKS[tool])
+    posts = [{"event": {"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": name,
+                        "tool_input": {"file_path": path, "content": "x"}, "tool_response": {},
+                        "tool_use_id": "tu-%d" % n}} for n, (name, path) in enumerate(calls)]
+    if tool == "claude-code":
+        events = [{"event": {"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "edit"}}] + posts
+        return unbound.build_llm_exchange(events, stop_assistant_message="done", cwd=cwd)
+    stop = {"session_id": "s", "hook_event_name": "Stop", "cwd": cwd,
+            "conversation": {"userPrompt": "edit", "agentTextResponse": "done"}}
+    return unbound.build_llm_exchange(stop, posts)
+
+
+@pytest.mark.parametrize("tool", TURN_TOOL_NAMES)
+class TestTurnRepoFromWrites:
+    """WEB-7793: a turn run from a folder that is not a repo takes the repo its writes hit."""
+
+    @pytest.fixture
+    def other_repo(self, tmp_path):
+        r = tmp_path / "api"
+        r.mkdir()
+        _git(r, "init", "-q", "-b", "main")
+        _git(r, "remote", "add", "origin", "https://github.com/acme/api.git")
+        _git(r, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init")
+        return r
+
+    def test_a_write_tags_the_turn_with_the_written_repo(self, tool, repo, other_repo, tmp_path):
+        write, read = TURN_TOOL_NAMES[tool]
+        exchange = _turn(tool, str(tmp_path), [(write, str(repo / "src" / "a.py")),
+                                               (read, str(other_repo / "b.py"))])
+        assert (exchange["project"], exchange["git_branch"], exchange["git_host"]) == ("acme/web", BRANCH, "github.com")
+
+    def test_reads_only_leave_the_turn_untagged(self, tool, repo, other_repo, tmp_path):
+        _, read = TURN_TOOL_NAMES[tool]
+        exchange = _turn(tool, str(tmp_path), [(read, str(repo / "src" / "a.py")),
+                                               (read, str(other_repo / "b.py"))])
+        assert (exchange["project"], exchange["git_branch"], exchange["git_host"]) == (None, None, None)
+
+    def test_a_cwd_repo_still_tags_the_turn(self, tool, repo, other_repo):
+        write, _ = TURN_TOOL_NAMES[tool]
+        exchange = _turn(tool, str(repo), [(write, str(other_repo / "b.py"))])
+        assert (exchange["project"], exchange["git_branch"], exchange["git_host"]) == ("acme/web", BRANCH, "github.com")
