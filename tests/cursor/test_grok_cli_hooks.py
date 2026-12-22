@@ -353,3 +353,19 @@ def test_mdm_setup_survives_a_hooks_json_that_is_not_json(tmp_path, monkeypatch)
     monkeypatch.setattr(mdm, "download_file", fake_download)
     assert mdm.setup_hooks()[0] is True
     assert not grok.exists()
+
+
+def test_user_setup_swaps_the_file_atomically_and_keeps_its_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(user_setup.platform, "system", lambda: "Darwin")
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    hooks_json = tmp_path / "hooks.json"
+    hooks_json.write_text((REPO / "cursor" / "hooks.json").read_text())
+    path = tmp_path / "managed_config.toml"
+    path.write_text('model = "grok-4"\n')
+    os.chmod(path, 0o600)
+    real_replace, swapped = user_setup.os.replace, []
+    monkeypatch.setattr(user_setup.os, "replace", lambda a, b: swapped.append(b) or real_replace(a, b))
+    assert user_setup.write_grok_managed_hooks(hooks_json, tmp_path / "unbound.py")
+    assert swapped == [path]
+    assert oct(path.stat().st_mode & 0o777) == oct(0o600)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["hooks.json", "managed_config.toml"]

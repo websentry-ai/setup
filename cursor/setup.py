@@ -447,6 +447,20 @@ def _parses_as_toml(text: str) -> bool:
         return False
 
 
+def _replace_text(path: Path, text: str) -> None:
+    """Swap in new text through a temp file, so an interrupted run never leaves half a block."""
+    tmp = path.with_name("." + path.name + ".%d.tmp" % os.getpid())
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 def write_grok_managed_hooks(hooks_json: Path, script_path: Path) -> bool:
     """Mirror hooks.json's events and timeouts as Grok TOML entries, keeping anything else the file holds."""
     path = get_grok_managed_config()
@@ -471,7 +485,7 @@ def write_grok_managed_hooks(hooks_json: Path, script_path: Path) -> bool:
             raise ValueError("the file would not parse as TOML with our block added")
         if new != old:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(new, encoding="utf-8")
+            _replace_text(path, new)
         print("✅ Grok CLI hooks written")
         return True
     except Exception as e:
@@ -489,7 +503,7 @@ def remove_grok_managed_hooks() -> str:
         if rest == old:
             return "not_found"
         if rest.strip():
-            path.write_text(rest.rstrip() + "\n", encoding="utf-8")
+            _replace_text(path, rest.rstrip() + "\n")
         else:
             path.unlink()
         return "cleared"
