@@ -2202,3 +2202,9 @@ def test_a_deferred_grok_write_still_restarts_cursor_for_a_changed_hooks_json(en
     monkeypatch.setattr(cursor, "restart_cursor", lambda: restarts.append(1))
     setup_cmd.run(["--api-key", "admin-key"])
     assert restarts == [1]
+
+
+def test_clear_fails_when_the_grok_block_cannot_be_removed(env, monkeypatch):
+    """Its entries still run the managed script, so `clear` must not report a clean uninstall."""
+    monkeypatch.setattr(env["modules"]["cursor"], "remove_grok_managed_hooks", lambda *a, **k: False)
+    assert clear_cmd.run([]) == 1

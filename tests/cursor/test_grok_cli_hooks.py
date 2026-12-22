@@ -343,3 +343,13 @@ def test_a_path_with_an_emoji_renders_as_valid_toml():
     script = "/Users/😀/.cursor/hooks/unbound.py"
     parsed = _entries(mdm.render_grok_hooks_block(HOOKS, lambda ev: script))
     assert parsed["preToolUse"][0]["command"] == script
+
+
+def test_as_root_the_folder_and_file_end_up_owned_by_root(tmp_path, monkeypatch):
+    path = tmp_path / "grok" / "managed_config.toml"
+    owned = []
+    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mdm.os, "lchown", lambda p, uid, gid: owned.append((Path(p), uid, gid)))
+    for _ in range(2):  # written, then unchanged
+        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert owned == [(path.parent, 0, 0), (path, 0, 0)] * 2

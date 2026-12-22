@@ -1014,6 +1014,9 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
             _replace_text(path, new)
         elif os.name != "nt":
             os.chmod(path, GROK_CONFIG_MODE)
+        if os.name != "nt" and os.geteuid() == 0:  # a user who owned either could still edit our block
+            os.lchown(path.parent, 0, 0)
+            os.lchown(path, 0, 0)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
     except Exception as e:
