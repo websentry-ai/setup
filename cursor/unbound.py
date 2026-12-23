@@ -1572,7 +1572,7 @@ def _evaluate_pre_tool_use_policies(event, api_key):
     if file_path:
         metadata['file_path'] = file_path
 
-    approval_key = f"{tool_name}:{file_path}" if file_path else tool_name
+    approval_key = f"{conversation_id}:{tool_name}:{file_path}"  # an approval is for the conversation that asked
     is_retry = _is_approval_retry(approval_key)
 
     request_body = {
@@ -2902,16 +2902,19 @@ def _grok_mcp_server_config(event, server_name):
     url, command = event.get('mcp_server_url') or event.get('url'), event.get('command')
     if isinstance(url, str) and url:
         return {'url': url}
-    if not isinstance(command, str) or not command.strip() or command == server_name:
+    if not isinstance(command, str) or not command.strip():
         return None
     bases = [Path(r) for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r] + [Path.home()]
     for base in bases:
-        for cfg in (_grok_configured_server(server_name, base / '.grok' / 'config.toml'),
-                    _read_mcp_server_config(server_name, base / '.cursor' / 'mcp.json')):
+        for read, path in ((_grok_configured_server, base / '.grok' / 'config.toml'),
+                           (_read_mcp_server_config, base / '.cursor' / 'mcp.json')):
+            cfg = read(server_name, path) if path.is_file() else None  # opening a named pipe would hang
             args = (cfg or {}).get('args') or []
             if cfg and isinstance(args, list) and ' '.join(map(str, [cfg.get('command'), *args])) == command:
                 return cfg
     program, *args = command.split()
+    if command == server_name:
+        return None
     if any(p.startswith('/') and not os.path.exists(p) for p in [program, *args]):
         return None  # a path with a space in it, most likely; no identity beats a wrong one
     return {'command': program, 'args': args} if args else {'command': program}
@@ -2974,7 +2977,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
     _attach_tool_content_hash(metadata)
 
-    approval_key = f"{tool_name}:{command}"
+    approval_key = f"{conversation_id}:{tool_name}:{command}"  # an approval is for the conversation that asked
     is_retry = _is_approval_retry(approval_key)
 
     request_body = {
@@ -10627,9 +10630,9 @@ def _turn_of(log):
     return str(event.get('conversation_id') or ''), str(event.get('generation_id') or '')
 
 
-def _logged_within_a_day(log):
+def _logged_within(log, seconds):
     try:
-        return time.time() - datetime.fromisoformat(log['timestamp'].replace('Z', '+00:00')).timestamp() < 24 * 3600
+        return time.time() - datetime.fromisoformat(log['timestamp'].replace('Z', '+00:00')).timestamp() < seconds
     except (KeyError, ValueError, AttributeError, TypeError):
         return False
 
@@ -10637,7 +10640,7 @@ def _logged_within_a_day(log):
 def cleanup_old_logs():
     """
     Trim the log once it passes AUDIT_LOG_TOTAL_LIMIT entries. Keeps the most recent conversation
-    and every turn from the last day that hasn't stopped yet, since its stop still has to send it.
+    and every turn from the last day that may not have been sent yet.
     """
     
     logs = load_existing_logs()
@@ -10657,12 +10660,14 @@ def cleanup_old_logs():
 
     if len(conversation_order) > 1:
         most_recent_conv_id = conversation_order[-1]
-        stopped = {_turn_of(log) for log in logs if log.get('event', {}).get('hook_event_name') == 'stop'}
-        unfinished = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within_a_day(log)} - stopped
+        # A turn that stopped just now may still be waiting for its own hook to send it.
+        sent = {_turn_of(log) for log in logs
+                if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}
+        unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, 24 * 3600)} - sent
         kept_logs = [
             log for log in logs
             if log.get('event', {}).get('conversation_id') == most_recent_conv_id
-            or _turn_of(log) in unfinished
+            or _turn_of(log) in unsent
         ]
         save_logs(kept_logs)
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:

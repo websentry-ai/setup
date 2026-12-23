@@ -284,7 +284,7 @@ def test_a_new_file_is_world_readable(tmp_path):
 
 @pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}',
                                  '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}',
-                                 json.dumps({"hooks": {e: [{"command": "echo hi"}] for e in HOOKS}}), '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
+                                 json.dumps({"hooks": {e: [{"command": "/tmp/other/unbound.py"}] for e in HOOKS}}), '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -727,11 +727,12 @@ def test_a_trim_keeps_turns_that_have_not_stopped(run):
     day = 24 * 3600
     unbound.save_logs(
         [_entry("open", "g1", "beforeSubmitPrompt", age=2 * day), _entry("open", "g1"), _entry("dead", "g0", age=2 * day)]
-        + [_entry("done", "g2"), _entry("done", "g2", "stop")]
+        + [_entry("done", "g2", age=400), _entry("done", "g2", "stop", age=400)]
+        + [_entry("stopping", "g4"), _entry("stopping", "g4", "stop")]
         + [_entry("newest", "g3")] * unbound.AUDIT_LOG_TOTAL_LIMIT)
     unbound.cleanup_old_logs()
     kept = [e["event"]["conversation_id"] for e in unbound.load_existing_logs()]
-    assert kept == ["open", "open"] + ["newest"] * unbound.AUDIT_LOG_TOTAL_LIMIT
+    assert kept == ["open", "open", "stopping", "stopping"] + ["newest"] * unbound.AUDIT_LOG_TOTAL_LIMIT
 
 
 def test_a_subagents_calls_do_not_fill_the_log(run):
@@ -744,9 +745,10 @@ def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
     """A config tool can rewrite the file and drop comments; clear must not call that clean."""
     for command in ('"/opt/unbound/unbound-hook" hook cursor stop', "/etc/cursor/hooks/unbound.py stop"):
         path = tmp_path / "managed_config.toml"
-        path.write_text(f"[[hooks.stop]]\ncommand = {json.dumps(command)}\n")
-        assert mdm.remove_grok_managed_hooks(path) is False
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+        for text in ("[[hooks.stop]]\ncommand = {}\n", '[["hooks".stop]]\n"command" = {}\n', "hooks.stop = [{{ command = {} }}]\n"):
+            path.write_text(text.format(json.dumps(command)))
+            assert mdm.remove_grok_managed_hooks(path) is False
+            assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
     path.write_text('# was cursor/hooks/unbound.py\n[[hooks.Stop]]\ncommand = "/etc/claude-code/hooks/unbound.py"\n')
     assert mdm.remove_grok_managed_hooks(path) is True  # another tool's hook, and a mere mention
 
@@ -794,3 +796,27 @@ def test_an_append_waits_for_a_rewrite_of_the_log(run):
         assert not done.wait(0.2)
     writer.join(5)
     assert done.is_set() and len(unbound.load_existing_logs()) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
+def test_the_mcp_lookup_skips_pipes_and_knows_a_server_named_after_its_command(monkeypatch, tmp_path):
+    for folder, name in ((".grok", "config.toml"), (".cursor", "mcp.json")):
+        (tmp_path / "pipes" / folder).mkdir(parents=True)
+        os.mkfifo(tmp_path / "pipes" / folder / name)
+    (tmp_path / "ok" / ".grok").mkdir(parents=True)
+    (tmp_path / "ok" / ".grok" / "config.toml").write_text('[mcp_servers.gh-mcp]\ncommand = "gh-mcp"\n')
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    event = {"command": "gh-mcp", "workspace_roots": [str(tmp_path / "pipes"), str(tmp_path / "ok")]}
+    assert unbound._cursor_mcp_server_config(event, "gh-mcp")[0] == {"command": "gh-mcp"}
+
+
+def test_an_approval_belongs_to_the_conversation_that_asked(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "log")
+    monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
+    monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: {"decision": "approval_required", "approvalCheck": {}})
+    polled = []
+    monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: polled.append(1) or "approved")
+    ask = lambda conv: unbound._evaluate_pre_tool_use_execution_policies({"conversation_id": conv, "command": "./x"}, "key", "Shell", "./x")
+    assert ask("a")["permission"] == "deny" and ask("b")["permission"] == "deny" and polled == []
+    assert ask("b") == {} and polled == [1]

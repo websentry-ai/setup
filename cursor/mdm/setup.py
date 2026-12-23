@@ -930,7 +930,7 @@ def get_grok_managed_config() -> Optional[Path]:
 def _holds_our_grok_hooks(raw: bytes) -> bool:
     """True when our markers or commands are there. A tool that rewrites the file can drop the marker comments."""
     return GROK_HOOKS_BEGIN.encode() in raw or GROK_HOOKS_END.encode() in raw or bool(
-        re.search(rb"(?im)^\s*command\s*=.*(cursor/hooks/unbound\.py| hook cursor )", raw))
+        re.search(rb"(?im)^[^#\n]*command[\"']?\s*=.*(cursor/hooks/unbound\.py| hook cursor )", raw))
 
 
 def _strip_grok_hooks_block(text: str) -> str:
@@ -1122,6 +1122,15 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     if not download_file(HOOKS_URL, temp_hooks_json):
         return False, False
 
+    try:  # a bad download must not replace a working file
+        cursor_hooks = json.loads(temp_hooks_json.read_text(encoding="utf-8"))["hooks"]
+        if not all(cursor_hooks.get(e) for e in REQUIRED_HOOK_EVENTS) or not all(
+                entry["command"] == "./hooks/unbound.py" for entries in cursor_hooks.values() for entry in entries):
+            raise ValueError("it doesn't register our script for every event we need")
+    except Exception as e:
+        print(f"⚠️  Could not install hooks.json: {e}")
+        return False, False
+
     # Windows: rewrite bare `.py` commands to an explicit Python launcher call.
     if platform.system().lower() == "windows":
         rewrite_hook_commands_for_windows(temp_hooks_json, script_path)
@@ -1130,15 +1139,11 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     try:
         with open(temp_hooks_json, 'r', encoding='utf-8') as f:
             new_hooks_content = f.read()
-        cursor_hooks = json.loads(new_hooks_content)["hooks"]  # a bad download must not replace a working file
-        commands = [e["command"] for entries in cursor_hooks.values() for e in entries]
-        if not all(isinstance(c, str) and "unbound.py" in c for c in commands) or not all(map(cursor_hooks.get, REQUIRED_HOOK_EVENTS)):
-            raise ValueError("it is missing hooks we need")
         hooks_changed = compare_hooks_json(hooks_json, new_hooks_content)
         hooks_json.parent.mkdir(parents=True, exist_ok=True)
         temp_hooks_json.replace(hooks_json)
     except Exception as e:
-        print(f"⚠️  Could not install hooks.json: {e}")
+        debug_print(f"Failed to handle hooks.json: {e}")
         return False, False
     print("✅ hooks.json downloaded")
     # The rename above swaps in a new root-owned file, so no old owner or symlink survives here.
