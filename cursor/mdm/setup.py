@@ -948,12 +948,32 @@ def _parses_as_toml(text: str, rest: str = "") -> bool:
         import tomllib
     except ImportError:
         hooks = r"""\s*["']?hooks["']?\s*"""
+        if re.search(r"\\[uU]", rest):  # an escaped key could spell hooks
+            return False
         return not re.search(r"(?m)^(\s*\[" + hooks + r"[\].]|\s*\[\[" + hooks + r"\]\]|" + hooks + r"[.=])", rest)
     try:
         tomllib.loads(text)
         return True
     except tomllib.TOMLDecodeError:
         return False
+
+
+def _read_config(path: Path) -> Optional[bytes]:
+    """The file's bytes, or None when there is none. Opened without following a link or waiting on a FIFO."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("it is not a regular file")
+        return f.read()
+
+
+def _check_unchanged(path: Path, old: Optional[bytes]) -> None:
+    """Refuse to replace a file someone else changed since we read it."""
+    if _read_config(path) != old:
+        raise ValueError("it changed while we were editing it; the next run retries")
 
 
 def _replace_text(path: Path, text: str) -> None:
@@ -999,7 +1019,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("it or its folder is a link")
-        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        raw = _read_config(path)
+        old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
         if rest == old and GROK_HOOKS_BEGIN in old:
             raise ValueError("our block there has no end marker")
@@ -1011,6 +1032,7 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         if os.name != "nt":
             os.chmod(path.parent, GROK_DIR_MODE)
         if new != old:
+            _check_unchanged(path, raw)
             _replace_text(path, new)
         elif os.name != "nt":
             os.chmod(path, GROK_CONFIG_MODE)
@@ -1030,12 +1052,14 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     if path is None or not path.exists() or path.is_symlink():  # we never write through a link
         return True
     try:
-        old = path.read_text(encoding="utf-8")
-        rest = _strip_grok_hooks_block(old)
-        if rest == old and GROK_HOOKS_BEGIN in old:
-            raise ValueError("our block there has no end marker")
-        if rest == old:
+        raw = _read_config(path)
+        if raw is None or GROK_HOOKS_BEGIN.encode() not in raw:  # nothing of ours, whatever the encoding
             return True
+        old = raw.decode("utf-8")
+        rest = _strip_grok_hooks_block(old)
+        if rest == old:
+            raise ValueError("our block there has no end marker")
+        _check_unchanged(path, raw)
         if rest.strip():
             _replace_text(path, rest.rstrip() + "\n")
         else:

@@ -328,6 +328,7 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
     ('hooks = {}\n', False),
     ('"hooks" = {}\n', False),
     ('[[hooks]]\ncommand = "/opt/x"\n', False),
+    ('"\\u0068ooks" = {}\n', False),  # an escaped key that spells hooks
     ('models = [\n  ["a", "b"],\n]\nhooks = { preToolUse = [] }\n', False),
     ('[agent]\nhooks = true\n', False),  # can't tell tables apart without a parser, so refuse
 ])
@@ -384,3 +385,30 @@ def test_a_linked_grok_folder_is_refused(tmp_path):
     (tmp_path / "grok").symlink_to(real)
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, tmp_path / "grok" / "managed_config.toml") is False
     assert list(real.iterdir()) == []
+
+
+def test_clear_succeeds_on_a_non_utf8_file_without_our_block(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    path.write_bytes(b"# caf\xe9\nmodel = 1\n")
+    assert mdm.remove_grok_managed_hooks(path) is True
+    assert path.read_bytes() == b"# caf\xe9\nmodel = 1\n"
+
+
+def test_a_fifo_is_refused_without_blocking(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    os.mkfifo(path)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+
+
+def test_an_edit_made_while_we_work_is_never_overwritten(tmp_path, monkeypatch):
+    """An admin's change between our read and our write wins; the next run retries."""
+    path = tmp_path / "managed_config.toml"
+    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    real = mdm._strip_grok_hooks_block
+
+    def admin_edits_meanwhile(text):
+        path.write_text(text + 'model = "grok-4"\n')
+        return real(text)
+    monkeypatch.setattr(mdm, "_strip_grok_hooks_block", admin_edits_meanwhile)
+    assert mdm.remove_grok_managed_hooks(path) is False
+    assert 'model = "grok-4"' in path.read_text()

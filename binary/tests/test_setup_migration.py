@@ -2215,3 +2215,12 @@ def test_clear_ignores_cursor_failures_other_than_the_grok_block(env, monkeypatc
     monkeypatch.setattr(env["modules"]["cursor"], "clear_setup", lambda **k: False)
     clear_cmd.run([])
     assert "cursor" not in capsys.readouterr().err
+
+
+def test_clear_fails_while_cursor_hooks_json_is_still_registered(env, monkeypatch, capsys):
+    hooks_json = env["tmp"] / "enterprise-cursor" / "hooks.json"
+    hooks_json.parent.mkdir(parents=True, exist_ok=True)
+    hooks_json.write_text("{}")
+    monkeypatch.setattr(env["modules"]["cursor"], "clear_setup", lambda **k: None)
+    clear_cmd.run([])
+    assert "cursor" in capsys.readouterr().err
