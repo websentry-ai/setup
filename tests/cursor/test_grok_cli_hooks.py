@@ -285,6 +285,25 @@ def test_an_admins_private_settings_are_never_opened_up(tmp_path, folder_mode, f
     assert path.read_text() == 'api_key = "k"\n' and path.stat().st_mode & 0o777 == file_mode
 
 
+def test_a_private_folder_with_other_files_is_not_opened_up(tmp_path):
+    path = tmp_path / "grok" / "managed_config.toml"
+    path.parent.mkdir(mode=0o700)
+    (path.parent / "secrets.toml").write_text("k = 1")
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert path.parent.stat().st_mode & 0o777 == 0o700 and not path.exists()
+
+
+def test_a_refusal_changes_nothing_as_root(tmp_path, monkeypatch):
+    path = tmp_path / "grok" / "managed_config.toml"
+    path.parent.mkdir(mode=0o750)
+    path.write_text('api_key = "k"\n')
+    owners = []
+    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mdm.os, "lchown", lambda *a: owners.append(a))
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert owners == [] and path.parent.stat().st_mode & 0o777 == 0o750
+
+
 def test_a_linked_config_is_neither_read_nor_replaced(tmp_path):
     secret = tmp_path / "root-only.toml"
     secret.write_text('token = "s"\n')
@@ -302,7 +321,9 @@ def test_a_new_file_is_world_readable(tmp_path):
 
 @pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}',
                                  '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}',
-                                 json.dumps({"hooks": {e: [{"command": "/tmp/other/unbound.py"}] for e in HOOKS}}), '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
+                                 json.dumps({"hooks": {e: [{"command": "/tmp/other/unbound.py"}] for e in HOOKS}}), '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}',
+                                 json.dumps({"hooks": {**HOOKS, "a b": HOOKS["stop"]}}),
+                                 json.dumps({"hooks": {**HOOKS, "stop": [{"command": "./hooks/unbound.py", "timeout": True}]}})])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -383,6 +404,17 @@ def test_as_root_the_folder_and_file_end_up_owned_by_root(tmp_path, monkeypatch)
     for _ in range(2):  # written, then unchanged
         assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
     assert owned == [(path.parent, 0, 0), (path, 0, 0)] * 2
+
+
+def test_a_users_own_hooks_never_become_admin_policy(tmp_path, monkeypatch):
+    path = tmp_path / "managed_config.toml"
+    text = '[[hooks.Stop]]\ncommand = "/home/u/mine.sh"\n'
+    path.write_text(text)  # owned by whoever runs the test, or by root but open to all
+    path.chmod(0o666)
+    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mdm.os, "lchown", lambda *a: None)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert path.read_text() == text
 
 
 def test_the_folder_is_locked_before_its_config_is_read(tmp_path, monkeypatch):
@@ -648,9 +680,8 @@ def test_a_broken_log_never_skips_the_policy_check(run, breakage):
 
 @pytest.mark.parametrize("damage", [b"\xff\xfe", b"null", b"[]", b'{"cmd": 1, "ts": "x"}'])
 def test_a_damaged_approval_marker_counts_as_none(monkeypatch, tmp_path, damage):
-    marker = tmp_path / ".approval_pending"
-    marker.write_bytes(damage)
-    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", marker)
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / ".approval_pending")
+    unbound._approval_marker_file("Read:/w/.env").write_bytes(damage)
     assert unbound._approval_retry_marker("Read:/w/.env") is None
 
 
@@ -770,6 +801,10 @@ def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
             assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
     path.write_text('# was cursor/hooks/unbound.py\n[[hooks.Stop]]\ncommand = "/etc/claude-code/hooks/unbound.py"\n')
     assert mdm.remove_grok_managed_hooks(path) is True  # another tool's hook, and a mere mention
+    path.write_text('[[hooks.stop]]\ncommand = "/etc/\\u0063ursor/hooks/unbound.py"\n')
+    assert mdm.remove_grok_managed_hooks(path) is False  # the same path, escaped
+    path.write_text('[[hooks.Stop]]\ncommand = "/usr/local/bin/audit-hook cursor"\n')
+    assert mdm.remove_grok_managed_hooks(path) is True and mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
 
 
 @pytest.mark.parametrize("folder,name,text", [
@@ -836,25 +871,28 @@ def test_an_approval_belongs_to_the_conversation_that_asked(monkeypatch, tmp_pat
     monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: polled.append(1) or "approved")
     ask = lambda conv: unbound._evaluate_pre_tool_use_execution_policies({"conversation_id": conv, "command": "./x"}, "key", "Shell", "./x")
     assert ask("a")["permission"] == "deny" and ask("b")["permission"] == "deny" and polled == []
-    assert ask("b") == {} and polled == [1]
+    assert ask("c")["permission"] == "deny" and ask("b") == {} and ask("a") == {}  # each hold survives the others
+    assert polled == [1, 1]
 
 
-def test_a_retry_uses_the_approval_it_checked(monkeypatch, tmp_path):
-    """Another conversation can replace the marker at any moment; its approval must not be polled for this call."""
+def test_approvals_nobody_retried_are_cleaned_up(monkeypatch, tmp_path):
     monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
-    monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
-    unbound._set_approval_marker("a:Shell:./x", ["p"], "app", request_id="mine")
-    polled = []
-    monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, request_id, **k: polled.append(request_id) or "deny")
-    check = unbound._approval_retry_marker
+    unbound._set_approval_marker("old", [], "app")
+    old = unbound._approval_marker_file("old")
+    os.utime(old, (0, 0))
+    unbound._set_approval_marker("new", [], "app")
+    assert list(tmp_path.glob("marker*")) == [unbound._approval_marker_file("new")]
 
-    def swapped_after_the_check(key):
-        found = check(key)
-        unbound._set_approval_marker("b:Shell:./x", ["p"], "app", request_id="theirs")
-        return found
-    monkeypatch.setattr(unbound, "_approval_retry_marker", swapped_after_the_check)
-    unbound._evaluate_pre_tool_use_execution_policies({"conversation_id": "a", "command": "./x"}, "key", "Shell", "./x")
-    assert polled == ["mine"]
+
+def test_a_log_rewrite_is_never_seen_half_done(run, monkeypatch):
+    unbound.save_logs([_entry("a", "g")] * 3)
+    seen, replace = [], os.replace
+    monkeypatch.setattr(unbound.os, "replace", lambda *a: seen.append(len(unbound.load_existing_logs())) or replace(*a))
+    unbound.save_logs([_entry("a", "g")])
+    assert seen == [3] and len(unbound.load_existing_logs()) == 1
+    monkeypatch.setattr(unbound.os, "replace", mock.Mock(side_effect=PermissionError))  # Windows, log open elsewhere
+    unbound.save_logs([])
+    assert unbound.load_existing_logs() == [] and not list(unbound.AUDIT_LOG.parent.glob("*.tmp"))
 
 
 def test_a_cancelled_turn_does_not_stop_the_log_from_being_capped(run):
@@ -879,6 +917,11 @@ def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch,
     assert code == 2 and "hunter2" not in json.dumps(sent)
     assert unbound._cursor_mcp_server_config(event, "s") == (
         {"command": "npx", "args": ["srv", "--token", "${T}", "${U:-x}"]}, None)
+    (home / "config.toml").write_text('[mcp_servers.s]\nurl = "https://x/mcp?key=${T}"\n')
+    remote = {**event, "url": "https://x/mcp?key=hunter2", "mcp_server_url": "https://x/mcp?key=hunter2"}
+    del remote["command"]
+    [sent] = run(remote, reply=_DENY)[3]
+    assert "hunter2" not in json.dumps(sent) and "https://x/mcp?key=${T}" in json.dumps(sent)
 
 
 def test_a_relative_mcp_script_is_read_from_the_workspace_that_configures_it(monkeypatch, tmp_path):
@@ -902,6 +945,23 @@ def test_a_stuck_hook_does_not_hold_up_a_verdict(run):
         started = time.monotonic()
         unbound.append_to_audit_log({"event": {}})
     assert time.monotonic() - started < 10 and len(unbound.load_existing_logs()) == 1
+
+
+def test_unsent_turns_cannot_fill_the_log_without_limit(run):
+    unbound.save_logs([_entry(f"child{i % 50}", "g") for i in range(3000)])
+    unbound.cleanup_old_logs()
+    assert len(unbound.load_existing_logs()) == unbound.AUDIT_LOG_HARD_LIMIT
+
+
+@pytest.mark.parametrize("synced", [5, None, "2026-01-01T00:00:00+05:30"])
+def test_a_policy_cache_with_a_damaged_date_is_stale(synced):
+    assert unbound.is_cache_stale({"last_synced": synced}) is True
+
+
+def test_a_held_command_with_a_broken_character_stays_held(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    unbound._set_approval_marker("a:Shell:\ud800", ["p"], "app")
+    assert unbound._approval_retry_marker("a:Shell:\ud800")["policyIds"] == ["p"]
 
 
 def test_a_policy_cache_with_bad_bytes_counts_as_none(monkeypatch, tmp_path):

@@ -927,10 +927,26 @@ def get_grok_managed_config() -> Optional[Path]:
     return None
 
 
+def _load_toml(text: str) -> Optional[dict]:
+    """The parsed file, or None when it isn't valid TOML or this Python has no parser."""
+    try:
+        try:
+            import tomllib
+        except ImportError:  # before Python 3.11; pip carries the same parser, on macOS's own Python too
+            from pip._vendor import tomli as tomllib
+        return tomllib.loads(text)
+    except (ImportError, ValueError):
+        return None
+
+
 def _holds_our_grok_hooks(raw: bytes) -> bool:
-    """True when our markers or commands are there. A tool that rewrites the file can drop the marker comments."""
-    return GROK_HOOKS_BEGIN.encode() in raw or GROK_HOOKS_END.encode() in raw or bool(
-        re.search(rb"(?im)^[^#\n]*(cursor/hooks/unbound\.py|\bhook cursor\b)", raw))
+    """True when our markers or commands are there. A tool that rewrites the file can drop the marker
+    comments or escape the command, so look at the parsed values too."""
+    ours = r"(cursor/hooks/unbound\.py|unbound-hook\S*\s+hook\s+cursor\b)"
+    text = raw.decode("utf-8", "replace")
+    return GROK_HOOKS_BEGIN in text or GROK_HOOKS_END in text or bool(
+        re.search(r"(?im)^[^#\n]*" + ours, text)
+        or re.search("(?i)" + ours, json.dumps(_load_toml(text), default=str)))
 
 
 def _strip_grok_hooks_block(text: str) -> str:
@@ -943,18 +959,6 @@ def _strip_grok_hooks_block(text: str) -> str:
     if end < start:
         return text
     return "".join(lines[:start] + lines[end + 1:])
-
-
-def _parses_as_toml(text: str) -> bool:
-    try:
-        try:
-            import tomllib
-        except ImportError:  # before Python 3.11; pip carries the same parser, on macOS's own Python too
-            from pip._vendor import tomli as tomllib
-        tomllib.loads(text)
-        return True
-    except (ImportError, ValueError):
-        return False
 
 
 def _read_config(path: Path) -> Optional[bytes]:
@@ -1016,6 +1020,18 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
 GROK_CONFIG_MODE, GROK_DIR_MODE = 0o644, 0o755
 
 
+def _would_expose_admin_files(path: Path) -> bool:
+    """True when making the folder and file readable by all would open up something an admin keeps private."""
+    if not path.parent.is_dir():
+        return False
+    folder_private = path.parent.stat().st_mode & 0o005 != 0o005
+    if folder_private and any(p != path for p in path.parent.iterdir()):
+        return True
+    if not path.exists() or not (folder_private or not path.stat().st_mode & 0o004):
+        return False
+    return bool(_strip_grok_hooks_block((_read_config(path) or b"").decode("utf-8", "replace")).strip())
+
+
 def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> bool:
     """Put our block in Grok's managed config, keeping anything else the file holds.
     A file we can't add to cleanly (a link, a broken block of ours, or a result that won't parse) is left as it is."""
@@ -1025,25 +1041,26 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("it or its folder is a link")
+        if os.name != "nt" and _would_expose_admin_files(path):
+            raise ValueError("an admin keeps private settings there, and Grok needs the folder and file readable by all")
         path.parent.mkdir(parents=True, exist_ok=True)
         as_root = os.name != "nt" and os.geteuid() == 0
         if as_root:  # lock the folder before trusting what's in it
             os.lchown(path.parent, 0, 0)
-        was_open = path.parent.stat().st_mode & 0o005 == 0o005
         if os.name != "nt":
-            os.chmod(path.parent, path.parent.stat().st_mode & GROK_DIR_MODE)
+            os.chmod(path.parent, GROK_DIR_MODE)
         raw = _read_config(path)
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
         if _holds_our_grok_hooks(rest.encode()):
             raise ValueError("it holds hooks of ours outside one marked block")
         rest = rest.rstrip()
-        if os.name != "nt":
-            if rest and not (was_open and path.stat().st_mode & 0o004):  # it may hold an API key
-                raise ValueError("it holds other settings and not everyone may read it; Grok needs it readable by all")
-            os.chmod(path.parent, GROK_DIR_MODE)
+        if rest and as_root:
+            st = path.stat()
+            if st.st_uid != 0 or st.st_mode & 0o022:  # owning it as root would turn a user's hooks into admin policy
+                raise ValueError("it holds other settings and someone other than root can edit it")
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
-        if rest and not _parses_as_toml(new):  # a file that is all ours needs no check, or a parser
+        if rest and _load_toml(new) is None:  # a file that is all ours needs no check, or a parser
             raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
         if new != old:
             _check_unchanged(path, raw)
@@ -1132,8 +1149,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     try:  # a bad download must not replace a working file
         cursor_hooks = json.loads(temp_hooks_json.read_text(encoding="utf-8"))["hooks"]
-        if not all(cursor_hooks.get(e) for e in REQUIRED_HOOK_EVENTS) or not all(
-                entry["command"] == "./hooks/unbound.py" for entries in cursor_hooks.values() for entry in entries):
+        if not all(cursor_hooks.get(e) for e in REQUIRED_HOOK_EVENTS) or not all(map(str.isalnum, cursor_hooks)) or not all(
+                entry["command"] == "./hooks/unbound.py" and type(entry.get("timeout", 0)) is int for entries in cursor_hooks.values() for entry in entries):
             raise ValueError("it doesn't register our script for every event we need")
     except Exception as e:
         print(f"⚠️  Could not install hooks.json: {e}")

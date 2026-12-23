@@ -39,7 +39,7 @@ VENDORED = [
 # Union of stdlib imports across the vendored modules (mac/linux relevant;
 # winreg/ctypes guarded by platform checks at runtime and excluded on mac).
 HIDDEN = [
-    "base64", "collections", "ctypes", "datetime", "hashlib", "json", "ntpath",
+    "base64", "collections", "ctypes", "datetime", "fcntl", "hashlib", "json", "ntpath",
     "pathlib", "pickle", "platform", "plistlib", "pwd", "re", "shutil", "socket",
     "shlex", "sqlite3", "stat", "struct", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
     "urllib", "urllib.request", "urllib.error", "importlib.util",

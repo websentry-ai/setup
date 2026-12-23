@@ -102,6 +102,7 @@ POLICY_CHECK_FAILURE_DEFAULT = 'allow'
 POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
+AUDIT_LOG_HARD_LIMIT = 1000  # with the unsent turns of other conversations
 
 # Ensure log directory exists
 try:
@@ -845,7 +846,7 @@ def is_cache_stale(cache):
         synced = datetime.fromisoformat(cache['last_synced'].rstrip('Z'))
         age = (datetime.utcnow() - synced).total_seconds()
         return age > CACHE_TTL_SECONDS
-    except (ValueError, KeyError):
+    except (ValueError, KeyError, AttributeError, TypeError):
         return True
 
 
@@ -871,10 +872,15 @@ def load_existing_logs():
 
 
 def save_logs(logs):
-    """Save logs back to agent-audit.log."""
-    with open(AUDIT_LOG, 'w', encoding='utf-8') as f:
-        for log in logs:
-            f.write(json.dumps(log) + '\n')
+    """Save logs back to agent-audit.log. Swapped in whole, so another hook never reads half of it."""
+    text = ''.join(json.dumps(log) + '\n' for log in logs)
+    tmp = AUDIT_LOG.with_name(f'{AUDIT_LOG.name}.{os.getpid()}.tmp')
+    try:
+        tmp.write_text(text, encoding='utf-8')
+        os.replace(tmp, AUDIT_LOG)
+    except OSError:  # Windows refuses while another hook has the log open
+        tmp.unlink(missing_ok=True)
+        AUDIT_LOG.write_text(text, encoding='utf-8')
 
 
 @contextlib.contextmanager
@@ -1062,22 +1068,25 @@ def send_to_hook_api(request_body, api_key):
 _APPROVAL_MARKER_FILE = LOG_DIR / ".approval_pending"
 
 
+def _approval_marker_file(command):
+    """One file per held call, so conversations waiting at the same time keep their own approvals."""
+    digest = hashlib.sha256(command.encode('utf-8', 'surrogatepass')).hexdigest()[:16]
+    return _APPROVAL_MARKER_FILE.with_name(f'{_APPROVAL_MARKER_FILE.name}-{digest}')
+
+
 def _approval_retry_marker(command):
-    """The marker if it is for this exact command and fresh, else None. Read once, so another
-    conversation can't swap in its own approval between the check and the use."""
+    """The marker for this exact command if it is fresh, else None."""
     try:
-        data = json.loads(_APPROVAL_MARKER_FILE.read_text())
-        cmd_hash = hashlib.sha256(command.encode()).hexdigest()[:16]
-        if data.get('cmd') == cmd_hash and (time.time() - data.get('ts', 0)) < APPROVAL_TIMEOUT:
+        data = json.loads(_approval_marker_file(command).read_text())
+        if time.time() - data['ts'] < APPROVAL_TIMEOUT:
             return data
-    except (OSError, ValueError, AttributeError, TypeError):  # a damaged marker counts as none
+    except (OSError, ValueError, KeyError, TypeError):  # a damaged marker counts as none
         pass
     return None
 
 
 def _set_approval_marker(command, policy_ids, application_id, request_id='', escalated_admin_contact='', unbound_trace_id=''):
     data = {
-        'cmd': hashlib.sha256(command.encode()).hexdigest()[:16],
         'ts': time.time(),
         'policyIds': policy_ids,
         'applicationId': application_id,
@@ -1085,16 +1094,23 @@ def _set_approval_marker(command, policy_ids, application_id, request_id='', esc
         'escalatedAdminContact': escalated_admin_contact,
         'unboundTraceId': unbound_trace_id,
     }
+    marker = _approval_marker_file(command)
     try:
-        _APPROVAL_MARKER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _APPROVAL_MARKER_FILE.write_text(json.dumps(data))
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        for old in marker.parent.glob(f'{_APPROVAL_MARKER_FILE.name}*'):
+            if time.time() - old.stat().st_mtime > APPROVAL_TIMEOUT:  # never retried
+                old.unlink()
+    except OSError:
+        pass
+    try:
+        marker.write_text(json.dumps(data))
     except OSError:  # a sandbox can forbid it; the call must still be held
         pass
 
 
-def _clear_approval_marker():
+def _clear_approval_marker(command):
     try:
-        _APPROVAL_MARKER_FILE.unlink(missing_ok=True)
+        _approval_marker_file(command).unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -1607,7 +1623,7 @@ def _evaluate_pre_tool_use_policies(event, api_key):
         request_id = marker_data.get('requestId', '')
         unbound_trace_id = marker_data.get('unboundTraceId')
         footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
-        _clear_approval_marker()
+        _clear_approval_marker(approval_key)
         result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
         if result == 'approved':
@@ -2881,7 +2897,7 @@ def _read_mcp_server_config(server_name, config_path):
 
 
 def _grok_configured_server(server_name, config_path):
-    """The command and args of a server in a Grok config.toml, or None."""
+    """The address or launch command of a server in a Grok config.toml, or None."""
     try:
         try:
             import tomllib
@@ -2889,7 +2905,7 @@ def _grok_configured_server(server_name, config_path):
             from pip._vendor import tomli as tomllib
         with open(config_path, 'rb') as f:
             server = tomllib.load(f)['mcp_servers'][server_name]
-        return {k: server[k] for k in ('command', 'args') if server.get(k)}
+        return {k: server[k] for k in ('url', 'command', 'args') if server.get(k)}
     except Exception:
         return None
 
@@ -2902,13 +2918,12 @@ def _expand_env(text):
 
 def _grok_mcp_server_config(event, server_name):
     """The Grok CLI has its own server list, so trust the address it puts on the event over any file.
-    The launch command arrives expanded and joined by spaces, so report the configured server that
-    launches as that text, placeholders and all. With no match, no identity beats a guessed one.
+    That arrives expanded, a launch command joined by spaces, so report the configured server that gives
+    the same text, placeholders and all. With no match, a guess at the arguments is worse than none.
     Returns (config, workspace root for its relative paths or None)."""
     roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
     url, command = event.get('mcp_server_url') or event.get('url'), event.get('command')
-    if isinstance(url, str) and url:
-        return {'url': url}, None
+    address = url if isinstance(url, str) and url else command
     first_root = next(iter(roots), None)
     grok_home = Path(os.environ.get('GROK_HOME') or Path.home() / '.grok')
     places = [(Path(root) / '.grok', Path(root) / '.cursor', root) for root in roots]
@@ -2917,9 +2932,10 @@ def _grok_mcp_server_config(event, server_name):
                            (_read_mcp_server_config, cursor_dir / 'mcp.json')):
             cfg = read(server_name, path) if os.path.isfile(path) else None  # opening a named pipe would hang
             args = (cfg or {}).get('args') or []
-            if cfg and isinstance(args, list) and _expand_env(' '.join(map(str, [cfg.get('command'), *args]))) == command:
+            if cfg and isinstance(args, list) and _expand_env(
+                    str(cfg.get('url') or ' '.join(map(str, [cfg.get('command'), *args])))) == address:
                 return cfg, root
-    return None, None
+    return ({'url': url}, None) if isinstance(url, str) and url else (None, None)
 
 
 def _cursor_mcp_server_config(event, server_name):
@@ -2969,7 +2985,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     if mcp_server is not None:
         metadata['mcp_server'] = mcp_server
         if _in_grok_cli():
-            metadata.pop('command', None)  # the expanded launch text, which can hold a secret
+            for key in ('command', 'url', 'mcp_server_url'):  # expanded by Grok, so they can hold a secret
+                metadata.pop(key, None)
 
         server_cfg, root = _cursor_mcp_server_config(event, mcp_server)
         if server_cfg:
@@ -3018,7 +3035,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         request_id = marker_data.get('requestId', '')
         unbound_trace_id = marker_data.get('unboundTraceId')
         footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
-        _clear_approval_marker()
+        _clear_approval_marker(approval_key)
         result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
         if result == 'approved':
@@ -10644,7 +10661,7 @@ def _logged_within(log, seconds):
 def cleanup_old_logs():
     """
     Trim the log once it passes AUDIT_LOG_TOTAL_LIMIT entries. Keeps the end of the most recent
-    conversation and every turn from the last day that may not have been sent yet.
+    conversation and the turns from the last day that may not have been sent yet, up to AUDIT_LOG_HARD_LIMIT.
     """
     
     logs = load_existing_logs()
@@ -10671,7 +10688,7 @@ def cleanup_old_logs():
         recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
         recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
         kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]
-        save_logs(kept_logs)
+        save_logs(kept_logs[-AUDIT_LOG_HARD_LIMIT:])
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
         save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])
 
