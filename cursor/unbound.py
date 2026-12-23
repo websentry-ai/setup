@@ -103,7 +103,7 @@ POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
 AUDIT_LOG_HARD_LIMIT = 1000  # with the unsent turns of other conversations
-AUDIT_LOG_BYTE_LIMIT = 10 * 1024 * 1024  # past this those turns go too: every check reads the whole log
+AUDIT_LOG_BYTE_LIMIT = 10 * 1024 * 1024  # past this only the latest conversation's: every check reads the whole log
 
 # Ensure log directory exists
 try:
@@ -3041,7 +3041,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     )
 
     # Build metadata with the raw event, inject mcp fields if present
-    metadata = dict(event)
+    metadata, root = dict(event), None
     _attach_installed_skill_facts(metadata, event)
     if _in_grok_cli() and tool_name == 'Shell' and not metadata.get('cwd'):  # empty when the call names no folder
         metadata['cwd'] = next(iter(event.get('workspace_roots') or []), '')
@@ -3065,7 +3065,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     server = event.get('mcp_server_url') or event.get('url') or event.get('command')
     if mcp_server is not None and server in (None, mcp_server):  # Grok sends the name until it knows the address
         server = _mcp_address(metadata.get('mcp_server_config') or {})
-    approval_key = _approval_key(event, tool_name, mcp_server, server, metadata.get('cwd') or '', command)
+    approval_key = _approval_key(event, tool_name, mcp_server, server, str(metadata.get('cwd') or root or ''), command)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -10753,7 +10753,7 @@ def cleanup_old_logs():
                 if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}
         unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, 24 * 3600)} - sent
         if size > AUDIT_LOG_BYTE_LIMIT:
-            unsent = set()
+            unsent = {turn for turn in unsent if turn[0] == most_recent_conv_id}
         recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
         recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
         kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]

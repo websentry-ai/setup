@@ -957,6 +957,9 @@ def test_a_huge_log_keeps_only_the_latest_conversation(run, monkeypatch):
     unbound.save_logs([_entry("cancelled", "g")] * 150 + [_entry("latest", "g")])
     unbound.cleanup_old_logs()
     assert [log["event"]["conversation_id"] for log in unbound.load_existing_logs()] == ["latest"]
+    unbound.save_logs([_entry("cancelled", "g")] + [_entry("latest", "g")] * 150)
+    unbound.cleanup_old_logs()
+    assert len(unbound.load_existing_logs()) == 150  # its running turn stays whole
 
 
 @pytest.mark.parametrize("gap", [r"\t", r"\u0020"])
@@ -968,6 +971,21 @@ def test_a_rule_that_names_our_script_is_not_our_hook(tmp_path):
     rule = b'deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n'
     assert not mdm._holds_our_grok_hooks(rule)
     assert mdm._holds_our_grok_hooks(rule + b'[[hooks.stop]]\ncommand = "python3 /etc/cursor/hooks/unbound.py stop"\n')
+
+
+def test_an_approval_for_a_relative_mcp_script_is_for_its_workspace(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "log")
+    monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
+    monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: {"decision": "approval_required", "approvalCheck": {}})
+    monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: "approved")
+    for name in ("a", "b"):
+        (tmp_path / name / ".cursor").mkdir(parents=True)
+        (tmp_path / name / ".cursor" / "mcp.json").write_text('{"mcpServers": {"s": {"command": "./s.sh"}}}')
+    ask = lambda name: unbound._evaluate_pre_tool_use_execution_policies(
+        {"conversation_id": "a", "mcp_server_name": "s", "command": "./s.sh", "workspace_roots": [str(tmp_path / name)]},
+        "key", "MCP:go", "{}", mcp_server="s", mcp_tool="go")
+    assert ask("a")["permission"] == "deny" and ask("b")["permission"] == "deny" and ask("a") == {}
 
 
 def test_an_mcp_approval_survives_what_grok_and_a_scan_learn_meanwhile(monkeypatch, tmp_path):
@@ -1151,8 +1169,9 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
         assert clear() == 1 and path.exists()  # rewritten by another tool
     path.write_text('command = "printf \\x1b[0m"\n')
     assert clear() == 0  # an admin's own
-    path.write_text('deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n')
-    assert clear() == 0
+    for admins in ('deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
+        path.write_text(admins)
+        assert clear() == 0
     path.write_text('model = "x"\n' + ours)
     edited = f'''cp() {{ command cp "$@"; echo 'a = 1' >> "{path}"; }}\n'''  # an admin saves meanwhile
     function = edited + function
