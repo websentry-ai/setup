@@ -936,6 +936,8 @@ def _strip_grok_hooks_block(text: str) -> str:
         end = marks.index(GROK_HOOKS_END, start + 1)
     except ValueError:
         return text
+    if GROK_HOOKS_BEGIN in marks[start + 1:end]:  # a begin without its own end: don't guess which lines are ours
+        return text
     return "".join(lines[:start] + lines[end + 1:])
 
 
@@ -995,8 +997,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
     if path is None:
         return True
     try:
-        if path.is_symlink():
-            raise ValueError("it is a link")
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("it or its folder is a link")
         old = path.read_text(encoding="utf-8") if path.exists() else ""
         rest = _strip_grok_hooks_block(old)
         if rest == old and GROK_HOOKS_BEGIN in old:

@@ -364,3 +364,23 @@ def test_clear_leaves_a_linked_config_alone_and_succeeds(tmp_path):
     link.symlink_to(target)
     assert mdm.remove_grok_managed_hooks(link) is True
     assert link.is_symlink() and target.read_text() == 'model = "grok-4"\n'
+
+
+def test_two_begin_markers_before_one_end_leave_the_file_alone(tmp_path):
+    """Pairing the first begin with the later end would delete the admin's settings in between."""
+    path = tmp_path / "managed_config.toml"
+    text = (mdm.GROK_HOOKS_BEGIN + "\n[features]\nkept = true\n"
+            + mdm.render_grok_hooks_block({"stop": [{}]}, _quoted))
+    path.write_text(text)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert mdm.remove_grok_managed_hooks(path) is False
+    assert path.read_text() == text
+
+
+def test_a_linked_grok_folder_is_refused(tmp_path):
+    """lchown would fix the link, not the user-owned folder it points at."""
+    real = tmp_path / "user-dir"
+    real.mkdir()
+    (tmp_path / "grok").symlink_to(real)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, tmp_path / "grok" / "managed_config.toml") is False
+    assert list(real.iterdir()) == []
