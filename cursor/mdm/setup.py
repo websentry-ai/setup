@@ -942,15 +942,12 @@ def _strip_grok_hooks_block(text: str) -> str:
 
 
 def _parses_as_toml(text: str, rest: str = "") -> bool:
-    """False when it won't parse. Older Pythons have no tomllib, so there any hooks table or key
-    outside our block (rest), the one thing our [[hooks.x]] entries could clash with, counts as no."""
+    """False when it won't parse. Older Pythons have no tomllib, so there we can't vouch for anything
+    outside our block (rest) and only an otherwise empty file counts as safe."""
     try:
         import tomllib
     except ImportError:
-        hooks = r"""\s*["']?hooks["']?\s*"""
-        if re.search(r"\\[uU]", rest):  # an escaped key could spell hooks
-            return False
-        return not re.search(r"(?m)^(\s*\[" + hooks + r"[\].]|\s*\[\[" + hooks + r"\]\]|" + hooks + r"[.=])", rest)
+        return not rest.strip()
     try:
         tomllib.loads(text)
         return True
@@ -996,12 +993,15 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
     """Cursor's own entries as Grok admin-tier TOML, one per hooks.json entry, same events and timeouts.
     Commands are absolute: an admin-tier entry runs from its config file's folder."""
     lines = [GROK_HOOKS_BEGIN]
+    gate_timeout = next((e.get("timeout") for e in hooks.get("preToolUse", [])), None)
     for event, entries in hooks.items():
         for entry in entries:
             lines.append(f"[[hooks.{event}]]")
             lines.append(f"command = {json.dumps(command_for(event), ensure_ascii=False)}")
-            if isinstance(entry.get("timeout"), int):  # seconds in both; long enough to wait for an approval
-                lines.append(f"timeout = {entry['timeout']}")
+            # Seconds in both, long enough to wait for an approval. Grok gates reads in beforeReadFile.
+            timeout = entry.get("timeout") or (gate_timeout if event == "beforeReadFile" else None)
+            if isinstance(timeout, int):
+                lines.append(f"timeout = {timeout}")
     lines.append(GROK_HOOKS_END)
     return "\n".join(lines) + "\n"
 
@@ -1020,6 +1020,12 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("it or its folder is a link")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        as_root = os.name != "nt" and os.geteuid() == 0
+        if as_root:  # lock the folder before trusting what's in it
+            os.lchown(path.parent, 0, 0)
+        if os.name != "nt":
+            os.chmod(path.parent, GROK_DIR_MODE)
         raw = _read_config(path)
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
@@ -1029,9 +1035,6 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if not _parses_as_toml(new, rest):
             raise ValueError("the file would not parse as TOML with our block added")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            os.chmod(path.parent, GROK_DIR_MODE)
         if new != old:
             _check_unchanged(path, raw)
             _replace_text(path, new)
@@ -1041,8 +1044,7 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
                 os.fchmod(fd, GROK_CONFIG_MODE)
             finally:
                 os.close(fd)
-        if os.name != "nt" and os.geteuid() == 0:  # a user who owned either could still edit our block
-            os.lchown(path.parent, 0, 0)
+        if as_root:  # a user who owned it could still edit our block
             os.lchown(path, 0, 0)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
@@ -1056,7 +1058,7 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     path = path or get_grok_managed_config()
     if path is None or not path.exists():
         return True
-    if path.is_symlink():  # we never write through a link, but a copy of our block may sit behind one
+    if path.is_symlink() or path.parent.is_symlink():  # never written through, but our block may sit behind it
         try:
             fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             with os.fdopen(fd, "rb") as f:
@@ -1064,11 +1066,8 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
         except OSError:
             ours = False
         if ours:
-            print(f"Failed to clear Grok CLI hooks from {path}: it is a link to a file that holds our block")
+            print(f"Failed to clear Grok CLI hooks from {path}: it is behind a link and holds our block")
         return not ours
-    if path.parent.is_symlink():
-        print(f"Failed to clear Grok CLI hooks from {path}: its folder is a link")
-        return False
     try:
         raw = _read_config(path)
         if raw is None or GROK_HOOKS_BEGIN.encode() not in raw:  # nothing of ours, whatever the encoding

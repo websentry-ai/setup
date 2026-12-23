@@ -5,6 +5,7 @@ managed_config.toml. Setup mirrors hooks.json there; the hook keeps the 'cursor'
 'cursor', 'grok-build' or 'grok-cli' as client_brand.
 """
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -40,7 +41,9 @@ def test_block_mirrors_every_hooks_json_entry_with_its_timeout():
     parsed = _entries(mdm.render_grok_hooks_block(HOOKS, _quoted))
     assert set(parsed) == set(HOOKS)
     for event, entries in HOOKS.items():
-        assert [e.get("timeout") for e in parsed[event]] == [e.get("timeout") for e in entries]
+        # Grok gates reads in beforeReadFile, so that one waits as long as preToolUse does.
+        source = HOOKS["preToolUse"] if event == "beforeReadFile" else entries
+        assert [e.get("timeout") for e in parsed[event]] == [e.get("timeout") for e in source]
         # Cursor's own entry shape: command straight under the event, no inner `hooks` list.
         assert all(set(e) <= {"command", "timeout"} for e in parsed[event])
 
@@ -323,23 +326,22 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
 
 
 @pytest.mark.parametrize("admin,ok", [
-    ('model = "grok-4"\n', True),
-    ('[[hooks.PreToolUse]]\ncommand = "/opt/guard.sh"\n', True),
-    ('[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n', False),
-    ('[hooks.preToolUse]\ncommand = "/opt/guard.sh"\n', False),
-    ('hooks = {}\n', False),
-    ('"hooks" = {}\n', False),
-    ('[[hooks]]\ncommand = "/opt/x"\n', False),
-    ('"\\u0068ooks" = {}\n', False),  # an escaped key that spells hooks
-    ('models = [\n  ["a", "b"],\n]\nhooks = { preToolUse = [] }\n', False),
-    ('[agent]\nhooks = true\n', False),  # can't tell tables apart without a parser, so refuse
+    ("", True),
+    ('model = "grok-4"\n', False),
+    ("hooks = {}\n", False),
+    ('[[hooks.stop.hooks]]\ncommand = "/opt/x"\n', False),
+    ("not toml at all [\n", False),
 ])
-def test_without_tomllib_a_hooks_table_outside_our_block_is_refused(tmp_path, monkeypatch, admin, ok):
-    """Python before 3.11 can't parse TOML; the one clash our [[hooks.x]] entries can cause is still caught."""
+def test_without_tomllib_only_a_file_that_is_all_ours_is_written(tmp_path, monkeypatch, admin, ok):
+    """Python before 3.11 can't parse TOML, so it never rewrites a file with admin settings in it."""
     monkeypatch.setitem(__import__("sys").modules, "tomllib", None)
     path = tmp_path / "managed_config.toml"
     path.write_text(admin)
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is ok
+    if ok:
+        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is True  # our own block is no obstacle
+    else:
+        assert path.read_text() == admin
 
 
 def test_a_path_with_an_emoji_renders_as_valid_toml():
@@ -357,6 +359,17 @@ def test_as_root_the_folder_and_file_end_up_owned_by_root(tmp_path, monkeypatch)
     for _ in range(2):  # written, then unchanged
         assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
     assert owned == [(path.parent, 0, 0), (path, 0, 0)] * 2
+
+
+def test_the_folder_is_locked_before_its_config_is_read(tmp_path, monkeypatch):
+    """A user who can write to the folder could otherwise swap the file under us."""
+    path = tmp_path / "grok" / "managed_config.toml"
+    path.parent.mkdir()
+    path.parent.chmod(0o777)
+    seen, read = [], mdm._read_config
+    monkeypatch.setattr(mdm, "_read_config", lambda p: seen.append(p.parent.stat().st_mode & 0o777) or read(p))
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert seen[0] == 0o755
 
 
 def test_clear_leaves_a_linked_config_alone_and_succeeds(tmp_path):
@@ -462,5 +475,93 @@ def test_a_hard_linked_config_is_refused(tmp_path):
 def test_gating_hooks_outlast_an_approval_wait():
     """Grok kills a hook at its timeout (seconds) and lets the call through, so it must cover the whole approval poll."""
     parsed = _entries(mdm.render_grok_hooks_block(HOOKS, _quoted))
-    for event in ("preToolUse", "beforeShellExecution", "beforeMCPExecution"):
+    for event in ("preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile"):
         assert all(e["timeout"] > unbound.APPROVAL_TIMEOUT for e in parsed[event])
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_clear_behind_a_linked_folder_fails_only_when_our_block_is_there(tmp_path, ours):
+    real = tmp_path / "admin-dir"
+    real.mkdir()
+    text = mdm.render_grok_hooks_block(HOOKS, _quoted) if ours else 'model = "grok-4"\n'
+    (real / "managed_config.toml").write_text(text)
+    (tmp_path / "grok").symlink_to(real)
+    assert mdm.remove_grok_managed_hooks(tmp_path / "grok" / "managed_config.toml") is not ours
+    assert (real / "managed_config.toml").read_text() == text
+
+
+# --- the hook itself inside the Grok CLI ------------------------------------------
+
+@pytest.fixture
+def run(monkeypatch, tmp_path, capsys):
+    """Send one event through main(); returns (exit code, stdout, stderr, gateway requests)."""
+    monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "agent-audit.log")
+    monkeypatch.setattr(unbound, "get_api_key", lambda: "key")
+    monkeypatch.setattr(unbound, "load_policy_cache", lambda: {"tools_to_check": ["Read"]})
+    monkeypatch.setattr(unbound, "is_cache_stale", lambda cache: False)
+    monkeypatch.setattr(unbound, "_cache_policies_from_response", lambda r: None)
+    monkeypatch.setattr(unbound, "_repo_gate_evaluate", lambda *a, **k: None)
+    monkeypatch.setattr(unbound, "_with_deferred_skill_context", lambda e, r: r)
+    monkeypatch.setattr(unbound, "_is_approval_retry", lambda k: False)
+
+    def go(event, grok=True, reply=None):
+        sent = []
+        monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: sent.append(body) or (reply or {"decision": "allow"}))
+        if grok:
+            monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+        else:
+            monkeypatch.delenv("GROK_HOOK_EVENT", raising=False)
+        monkeypatch.setattr(unbound.sys, "argv", ["unbound.py"])
+        monkeypatch.setattr(unbound.sys, "stdin", io.StringIO(json.dumps(event)))
+        code = 0
+        try:
+            unbound.main()
+        except SystemExit as e:
+            code = e.code
+        out = capsys.readouterr()
+        return code, out.out, out.err, sent
+    return go
+
+
+_DENY = {"decision": "deny", "reason": "Secrets are\noff limits", "additionalContext": "Tell the user."}
+_READ = {"hook_event_name": "beforeReadFile", "conversation_id": "c", "generation_id": "", "file_path": "/w/.env",
+         "content": "TOKEN=hunter2", "attachments": []}
+
+
+def test_a_denied_read_is_withheld_with_its_reason_and_never_uploads_the_text(run):
+    code, out, err, sent = run(_READ, reply=_DENY)
+    assert code == 2 and json.loads(out)["permission"] == "deny"
+    assert err == "Secrets are off limits Tell the user.\n"  # Grok shows one stderr line
+    data = sent[0]["pre_tool_use_data"]
+    assert (data["tool_name"], data["metadata"]["file_path"]) == ("Read", "/w/.env")
+    assert "hunter2" not in json.dumps(sent)
+
+
+def test_an_allowed_read_is_still_logged(run):
+    code, out, _, _ = run(_READ)
+    assert (code, out) == (0, "{}\n")
+    assert [e["event"]["file_path"] for e in unbound.load_existing_logs()] == ["/w/.env"]
+
+
+def test_cursor_itself_does_not_check_a_read_twice(run):
+    """Cursor already gated it in preToolUse."""
+    code, _, err, sent = run(_READ, grok=False, reply=_DENY)
+    assert (code, err, sent) == (0, "", [])
+
+
+def test_tool_events_join_the_latest_prompt_of_their_conversation(run, monkeypatch):
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {})
+    prompt = {"hook_event_name": "beforeSubmitPrompt", "prompt": "hi"}
+    run({**prompt, "conversation_id": "c", "generation_id": "g1"})
+    run({**prompt, "conversation_id": "c", "generation_id": "g2"})
+    run({**prompt, "conversation_id": "other", "generation_id": "g3"})
+    run({"hook_event_name": "afterShellExecution", "conversation_id": "c", "generation_id": "", "command": "ls"})
+    grouped = unbound.group_events_by_generation(unbound.load_existing_logs())
+    assert [e["event"]["hook_event_name"] for e in grouped["c"]["g2"]] == ["beforeSubmitPrompt", "afterShellExecution"]
+
+
+def test_a_blocked_prompt_gives_grok_its_reason(run, monkeypatch):
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {"decision": "deny", "reason": "No secrets"})
+    event = {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c", "generation_id": "g", "prompt": "x"}
+    assert run(event)[::2] == (2, "No secrets\n")
+    assert run(event, grok=False)[::2] == (2, "")

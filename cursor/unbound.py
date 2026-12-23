@@ -869,9 +869,36 @@ def append_to_audit_log(event_data):
         f.write(json.dumps(event_data) + '\n')
 
 
-def handle_deny_and_exit():
+def handle_deny_and_exit(response):
     """Terminate with Cursor's block exit code."""
+    if _in_grok_cli():  # at exit 2 it ignores the JSON reply and shows the model one line of stderr
+        reason = ' '.join(str(response.get(k) or '') for k in ('user_message', 'agent_message'))
+        try:
+            print(' '.join(reason.split()), file=sys.stderr, flush=True)
+        except (BrokenPipeError, OSError):
+            pass
     sys.exit(2)
+
+
+def _in_grok_cli():
+    """The Grok CLI sets GROK_HOOK_EVENT on every hook it runs."""
+    return bool(os.environ.get('GROK_HOOK_EVENT'))
+
+
+def _latest_generation_id(conversation_id):
+    """The id of the conversation's newest logged prompt. The Grok CLI leaves it blank on tool events."""
+    for log in reversed(load_existing_logs()):
+        event = log.get('event', {})
+        if event.get('hook_event_name') == 'beforeSubmitPrompt' and event.get('conversation_id') == conversation_id:
+            return event.get('generation_id')
+    return None
+
+
+def _as_pre_read_event(event):
+    """A beforeReadFile event as the preToolUse Read that Cursor sends, without the file's text."""
+    pre = {k: v for k, v in event.items() if k not in ('content', 'attachments')}
+    pre.update(hook_event_name='preToolUse', tool_name='Read', tool_input={'file_path': event.get('file_path') or ''})
+    return pre
 
 
 def group_events_by_generation(logs):
@@ -920,9 +947,8 @@ _client_brand = 'cursor'
 def client_brand(event) -> str:
     """Which name of this one tool ran the hook. The app label stays 'cursor'; this only names it.
 
-    The Grok CLI sets GROK_HOOK_EVENT on every hook it runs. The editor is Grok Build from 3.32,
-    the same boundary discovery uses. Year-style versions (2026.x) are the CLI, not the editor."""
-    if os.environ.get('GROK_HOOK_EVENT'):
+    The editor is Grok Build from 3.32, the same boundary discovery uses. Year-style versions (2026.x) are the CLI, not the editor."""
+    if _in_grok_cli():
         return 'grok-cli'
     m = re.match(r'\s*(\d+)\.(\d+)', str(event.get('cursor_version') or ''))
     if m and (3, 32) <= (int(m.group(1)), int(m.group(2))) and int(m.group(1)) < 100:
@@ -10992,14 +11018,24 @@ def main():
             _dispatch_skills_sync(api_key)
             _emit("{}")
             return
-        generation_id = event.get('generation_id')
         conversation_id = event.get('conversation_id')
+        if _in_grok_cli() and conversation_id and not event.get('generation_id'):
+            event['generation_id'] = _latest_generation_id(conversation_id)
+        generation_id = event.get('generation_id')
+
+        # The Grok CLI has no preToolUse for reads; a deny here withholds the text instead.
+        if hook_event_name == 'beforeReadFile' and _in_grok_cli():
+            pre = _as_pre_read_event(event)
+            response = _with_deferred_skill_context(pre, process_pre_tool_use(pre, api_key))
+            if response.get('permission') == 'deny':
+                _emit(json.dumps(response))
+                handle_deny_and_exit(response)
 
         if hook_event_name == 'preToolUse':
             response = _with_deferred_skill_context(event, process_pre_tool_use(event, api_key))
             _emit(json.dumps(response))
             if response.get('permission') == 'deny':
-                handle_deny_and_exit()
+                handle_deny_and_exit(response)
             return
 
         # Handle beforeShellExecution / beforeMCPExecution - check policy before execution
@@ -11009,7 +11045,7 @@ def main():
             )
             _emit(json.dumps(response))
             if response.get('permission') == 'deny':
-                handle_deny_and_exit()
+                handle_deny_and_exit(response)
             return
 
         if hook_event_name == 'beforeMCPExecution':
@@ -11023,7 +11059,7 @@ def main():
             ))
             _emit(json.dumps(response))
             if response.get('permission') == 'deny':
-                handle_deny_and_exit()
+                handle_deny_and_exit(response)
             return
 
         # Handle beforeSubmitPrompt - check policy before processing
@@ -11042,7 +11078,7 @@ def main():
                     'user_message': response.get('reason', 'Prompt blocked by policy')
                 }
                 _emit(json.dumps(cursor_response))
-                sys.exit(2)
+                handle_deny_and_exit(cursor_response)
 
         # Create log entry with timestamp
         timestamp = datetime.now().astimezone().isoformat().replace('+00:00', 'Z')
