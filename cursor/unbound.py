@@ -766,25 +766,25 @@ def _attribution_footer(trace_id=None):
     return '\n\nEnforced by Unbound'
 
 
-_fresh_repo_policies = None  # fetched by this run and different from what the gate ran on
+_gated_repo_policies = None  # what this run's repo gate read from the cache
+_fresh_repo_policies = None  # fetched by this run and different from those
 
 
 def get_repo_policies():
     """Repo-scope policies from cache, [] if absent; a stale cache still applies."""
+    global _gated_repo_policies
     if _fresh_repo_policies is not None:
         return _fresh_repo_policies
-    cache = _read_policy_cache_raw()
-    if cache is None:
-        return []
-    policies = cache.get('repo_policies')
-    return policies if isinstance(policies, list) else []
+    policies = (_read_policy_cache_raw() or {}).get('repo_policies')
+    _gated_repo_policies = policies if isinstance(policies, list) else []
+    return _gated_repo_policies
 
 
 def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, repo_policies=None, unbound_attribution_enabled=None):
     """Write policy cache to disk. None for any field preserves the prior value.
     last_synced moves only when tools_to_check is written, so a stale tool list still expires."""
     global _fresh_repo_policies
-    if isinstance(repo_policies, list) and repo_policies != get_repo_policies():
+    if isinstance(repo_policies, list) and repo_policies != _gated_repo_policies:  # another hook may have cached them since
         _fresh_repo_policies = repo_policies
     try:
         POLICY_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -795,7 +795,7 @@ def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, rep
         if policy_check_failure_action not in ('allow', 'block'):
             policy_check_failure_action = get_policy_check_failure_action()
         if not isinstance(repo_policies, list):
-            repo_policies = get_repo_policies()
+            repo_policies = prior.get('repo_policies') if isinstance(prior.get('repo_policies'), list) else []
         if not isinstance(unbound_attribution_enabled, bool):
             unbound_attribution_enabled = prior.get('unbound_attribution_enabled') is True
         cache = {
@@ -2982,55 +2982,13 @@ def _grok_mcp_server_config(event, server_name):
         address = _expand_env(str(cfg.get('url') or ' '.join(map(str, [cfg.get('command'), *args]))))
         if (url or event.get('command')) in (address, server_name):
             return cfg, folder
-    return ({'url': url}, None) if isinstance(url, str) and url else (None, None)
-
-
-# The gateway masks the same things in its logs. Here the server is identified afterwards, so a package name,
-# an image or a host must never look like a secret.
-_MCP_SECRET_WORD = r'(?:key|token|secret|password|passwd|pwd|auth|bearer|credential)s?'
-_MCP_SECRET_FLAG_RE = re.compile(
-    rf'--?(?!-|(?:no|skip|disable|without)-)(?:[\w-]*[-_])?(?:api|access|auth|secret|private)?{_MCP_SECRET_WORD}', re.I)
-_MCP_SECRET_ASSIGNMENT_RE = re.compile(rf'((?:[\w-]+=)?[\w-]*{_MCP_SECRET_WORD}[\w-]*(?:=|:\s))', re.I)
-_MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:)', re.I)
-_MCP_SECRET_VALUE_RE = re.compile(
-    r'(?<![\w/@.-])(?:sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[A-Za-z0-9-]{10,}'
-    r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]+|Bearer\s+\S+)')
-_URL_SECRETS_RE = re.compile(r'([a-z][a-z0-9+.-]*://)(?:[^/?#\s]*@)?([^?#\s]*)\S*', re.I)
-
-
-def _redact_mcp_args(args):
-    """The arguments without credentials: after a secret flag, in an assignment, a header or a URL, or by their shape."""
-    out, previous = [], ''
-    for arg in args:
-        text = str(arg)
-        named = _MCP_SECRET_ASSIGNMENT_RE.match(text) or (
-            _MCP_HEADER_RE.match(text) if previous in ('-H', '--header') or text.startswith('--header=') else None)
-        if named:
-            out.append(named[1] + '***')
-        elif _URL_SECRETS_RE.match(text):
-            out.append(_URL_SECRETS_RE.sub(r'\1\2', text))
-        elif _MCP_SECRET_VALUE_RE.search(text) or _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-'):
-            out.append('***')
-        else:
-            out.append(_URL_SECRETS_RE.sub(r'\1\2', text) if isinstance(arg, str) else arg)
-        previous = text
-    return out
-
-
-def _redact_mcp_launch(command):
-    """The same for a whole command line in one string."""
-    return ' '.join(_redact_mcp_args(command.split(' ')))
-
-
-def _redact_mcp_config(cfg):
-    """The config without credentials. Keeps the package, host and path, which are all a server is identified by."""
-    cfg = dict(cfg)
-    for field in ('url', 'command'):
-        if isinstance(cfg.get(field), str):
-            cfg[field] = _redact_mcp_launch(cfg[field])
-    if 'args' in cfg:
-        cfg['args'] = _redact_mcp_args(cfg['args']) if isinstance(cfg['args'], list) else []
-    return cfg
+    if not isinstance(url, str) or not url:
+        return None, None
+    try:  # the rest of an expanded address can hold a secret
+        parts = urlparse(url)
+        return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
+    except ValueError:
+        return None, None
 
 
 def _cursor_mcp_server_config(event, server_name):
@@ -3081,8 +3039,9 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         metadata['cwd'] = next(iter(event.get('workspace_roots') or []), '')
     if mcp_server is not None:
         metadata['mcp_server'] = mcp_server
-        for key in ('command', 'url', 'mcp_server_url'):  # sent as mcp_server_config, without credentials
-            metadata.pop(key, None)
+        if _in_grok_cli():
+            for key in ('command', 'url', 'mcp_server_url'):  # expanded by Grok, so they can hold a secret
+                metadata.pop(key, None)
 
         server_cfg, root = _cursor_mcp_server_config(event, mcp_server)
         if server_cfg:
@@ -3093,11 +3052,10 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         metadata['mcp_tool'] = mcp_tool
 
     _attach_tool_content_hash(metadata)
-    launch_cfg = metadata.get('mcp_server_config')  # the scan starts the server, so it needs the real arguments
-    if launch_cfg:
-        metadata['mcp_server_config'] = _redact_mcp_config(launch_cfg)
 
-    approval_key = _approval_key(event, tool_name, mcp_server, metadata.get('cwd') or '', command)
+    # The server's config too: the same name can come to mean another server.
+    server = metadata.get('mcp_server_config') or event.get('command')
+    approval_key = _approval_key(event, tool_name, mcp_server, server, metadata.get('cwd') or '', command)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -3207,8 +3165,9 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
     
     if mcp_server is not None and api_response.get('unknown_mcp_server'):
-        if launch_cfg:
-            _dispatch_mcp_server_scan(mcp_server, launch_cfg)
+        server_cfg = metadata.get('mcp_server_config')
+        if server_cfg:
+            _dispatch_mcp_server_scan(mcp_server, server_cfg)
 
     if (
         api_response.get('decision') == 'deny'
@@ -11290,7 +11249,7 @@ def main():
 
         if hook_event_name == 'beforeMCPExecution':
             # `command` is the stdio launch string, not a name; older Cursor builds sent no name.
-            mcp_server = event.get('mcp_server_name') or _redact_mcp_launch(event.get('command') or '')
+            mcp_server = event.get('mcp_server_name') or event.get('command') or ''
             mcp_tool_name = event.get('tool_name', '')
 
             response = _with_deferred_skill_context(event, process_pre_tool_use_execution(

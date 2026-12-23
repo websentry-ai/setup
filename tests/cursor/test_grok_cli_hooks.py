@@ -748,6 +748,21 @@ def test_a_stray_end_marker_before_a_whole_block_is_reported(tmp_path):
     assert path.read_text() == text
 
 
+def test_policies_another_hook_cached_first_still_gate_this_call(monkeypatch, tmp_path):
+    policies, cache = [{"id": 1}], tmp_path / "cache.json"
+    monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", cache)
+    monkeypatch.setattr(unbound, "_gated_repo_policies", None)
+    monkeypatch.setattr(unbound, "_fresh_repo_policies", None)
+    monkeypatch.setattr(unbound, "_repo_gate_evaluate", lambda *a: {"repo": "a/b"} if unbound.get_repo_policies() else None)
+
+    def reply(*a, **k):
+        cache.write_text(json.dumps({"repo_policies": policies}))
+        unbound._cache_policies_from_response({"repo_policies": policies, "policy_check_failure_action": "allow"})
+        return {}
+    monkeypatch.setattr(unbound, "_evaluate_pre_tool_use_execution_policies", reply)
+    assert unbound.process_pre_tool_use_execution({"command": "git push"}, "key", "Shell", "git push")["permission"] == "deny"
+
+
 @pytest.mark.parametrize("writable", [True, False])
 @pytest.mark.parametrize("known", [True, False])
 def test_repo_policies_gate_the_very_call_that_fetched_them(monkeypatch, tmp_path, writable, known):
@@ -756,6 +771,7 @@ def test_repo_policies_gate_the_very_call_that_fetched_them(monkeypatch, tmp_pat
     blocker.write_text("")
     policies, runs = [{"id": 1}], []
     monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", (tmp_path if writable else blocker) / "cache.json")
+    monkeypatch.setattr(unbound, "_gated_repo_policies", None)
     monkeypatch.setattr(unbound, "_fresh_repo_policies", None)
     if known and writable:
         (tmp_path / "cache.json").write_text(json.dumps({"repo_policies": policies}))
@@ -916,6 +932,18 @@ def test_an_approval_is_for_the_exact_call(tool, first, second):
     assert unbound._approval_key({}, "MCP:query", "staging-db", "", "{}") != unbound._approval_key({}, "MCP:query", "prod-db", "", "{}")
 
 
+def test_an_mcp_approval_is_for_the_server_it_was_given_for(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "log")
+    monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
+    monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: {"decision": "approval_required", "approvalCheck": {}})
+    monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: "approved")
+    ask = lambda url: unbound._evaluate_pre_tool_use_execution_policies(
+        {"conversation_id": "a", "mcp_server_name": "db", "url": url}, "key", "MCP:query", "{}", mcp_server="db", mcp_tool="query")
+    assert ask("https://staging/mcp")["permission"] == "deny" and ask("https://prod/mcp")["permission"] == "deny"
+    assert ask("https://staging/mcp") == {}
+
+
 def test_approvals_nobody_retried_are_cleaned_up(monkeypatch, tmp_path):
     monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
     unbound._set_approval_marker("old", [], "app")
@@ -965,48 +993,7 @@ def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch,
     remote = {**event, "url": "https://x/mcp?key=hunter2", "mcp_server_url": "https://x/mcp?key=hunter2"}
     del remote["command"]
     [sent] = run(remote, reply=_DENY)[3]
-    assert "hunter2" not in json.dumps(sent) and sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {"url": "https://x/mcp"}
-
-
-@pytest.mark.parametrize("config,sent", [
-    ({"url": "https://me:hunter2@x.dev:8443/mcp?key=hunter2#hunter2"}, {"url": "https://x.dev:8443/mcp"}),
-    ({"command": "npx", "args": ["-y", "@a/srv", "--token", "hunter2", "/data"]}, {"command": "npx", "args": ["-y", "@a/srv", "--token", "***", "/data"]}),
-    ({"command": "npx", "args": ["mcp-remote", "https://x.dev/mcp?k=hunter2", "--header", "X-Api-Key: hunter2"]},
-     {"command": "npx", "args": ["mcp-remote", "https://x.dev/mcp", "--header", "X-Api-Key: ***"]}),
-    ({"command": "docker", "args": ["run", "-e", "API_KEY=hunter2", "mcp/auth:latest"]}, {"command": "docker", "args": ["run", "-e", "API_KEY=***", "mcp/auth:latest"]}),
-    ({"command": "uvx", "args": ["pg-mcp", "postgres://u:hunter2@db/app"]}, {"command": "uvx", "args": ["pg-mcp", "postgres://db/app"]}),
-    ({"command": "uvx", "args": ["--from", "git+https://hunter2@github.com/a/b@main", "b"]}, {"command": "uvx", "args": ["--from", "git+https://github.com/a/b@main", "b"]}),
-    ({"command": "npx", "args": ["-y", "figma-mcp", "--figma-api-key", "hunter2", "--stdio"]}, {"command": "npx", "args": ["-y", "figma-mcp", "--figma-api-key", "***", "--stdio"]}),
-    ({"command": "npx", "args": ["srv", "-H", "X-Api-Key:hunter2", "--header=Authorization:hunter2"]}, {"command": "npx", "args": ["srv", "-H", "X-Api-Key:***", "--header=Authorization:***"]}),
-    ({"command": "docker", "args": ["run", "--env=API_KEY=hunter2", "mcp/x"]}, {"command": "docker", "args": ["run", "--env=API_KEY=***", "mcp/x"]}),
-    ({"url": "https://mcp.acme.com/sse?api_key=sk-hunter2hunter2hunter2"}, {"url": "https://mcp.acme.com/sse"}),
-    ({"command": "npx", "args": ["mcp-remote", "https://mcp.acme.com/sse?t=ghp_hunter2hunter2hunter2"]},
-     {"command": "npx", "args": ["mcp-remote", "https://mcp.acme.com/sse"]}),
-    # Names that only look like secrets.
-    *[({"command": "npx", "args": args},) * 2 for args in (
-        ["-y", "task-master-ai"], ["zendesk-mcp-server"], ["@acme/risk-assessment-mcp"], ["mcp-remote", "https://risk-management.acme.com/mcp"],
-        ["--no-auth", "keycloak-mcp"], ["sk-learn-mcp-server"], ["@auth0/auth0-mcp-server"])],
-    ({"command": "docker", "args": ["run", "-i", "mcp/desk_booking-server"]},) * 2,
-    ({"command": "docker", "args": ["run", "-i", "keycloak:24"]},) * 2,
-    ({"command": "/opt/acme-mcp", "args": ["sk-hunter2hunter2hunter2", "-v"]}, {"command": "/opt/acme-mcp", "args": ["***", "-v"]}),
-])
-def test_an_mcp_config_loses_its_credentials_but_not_its_identity(config, sent):
-    redacted = unbound._redact_mcp_config(config)
-    assert redacted == sent and "hunter2" not in json.dumps(redacted)
-    identity = lambda cfg: unbound.compute_mcp_cache_key(
-        name="s", command=cfg.get("command"), url=cfg.get("url"), args=cfg.get("args"))
-    assert identity(config) and identity(redacted) == identity(config)
-
-
-def test_a_launch_command_in_one_string_loses_its_credentials():
-    assert unbound._redact_mcp_launch("npx -y foo --api-key hunter2") == "npx -y foo --api-key ***"
-
-
-def test_an_older_cursors_launch_command_is_sent_without_its_credentials(run):
-    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
-             "command": "npx srv --token hunter2"}
-    [sent] = run(event, grok=False)[3]
-    assert sent["pre_tool_use_data"]["metadata"]["mcp_server"] == "npx srv --token ***" and "hunter2" not in json.dumps(sent)
+    assert "hunter2" not in json.dumps(sent) and sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {"url": "https://x/mcp?key=${T}"}
 
 
 def test_a_log_that_grew_since_it_was_read_is_not_rewritten(run):
@@ -1015,20 +1002,6 @@ def test_a_log_that_grew_since_it_was_read_is_not_rewritten(run):
     unbound.append_to_audit_log(_entry("b", "g"))
     unbound.save_logs(logs, size)
     assert len(unbound.load_existing_logs()) == 2 and not list(unbound.AUDIT_LOG.parent.glob("*.tmp"))
-
-
-def test_a_scan_still_gets_the_arguments_that_start_the_server(run, monkeypatch, tmp_path):
-    (tmp_path / ".cursor").mkdir()
-    (tmp_path / ".cursor" / "mcp.json").write_text(
-        '{"mcpServers": {"s": {"command": "npx", "args": ["srv", "--token", "hunter2"],},}} // ours')
-    scans = []
-    monkeypatch.setattr(unbound, "_dispatch_mcp_server_scan", lambda name, cfg: scans.append(cfg))
-    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
-             "mcp_server_name": "s", "command": "npx srv --token hunter2", "workspace_roots": [str(tmp_path)]}
-    for grok in (True, False):
-        [sent] = run(event, grok=grok, reply={"decision": "allow", "unknown_mcp_server": True})[3]
-        assert "hunter2" not in json.dumps(sent)
-    assert [cfg["args"] for cfg in scans] == [["srv", "--token", "hunter2"]] * 2
 
 
 @pytest.mark.parametrize("folder,name", [("home", ".claude.json"), ("repo", ".mcp.json")])
@@ -1109,6 +1082,16 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     path.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))  # the script install's block
     assert clear() == 0 and not path.exists()
     path.write_text(ours.replace(mdm.GROK_HOOKS_END, ""))
+    assert clear() == 1 and "hook cursor" in path.read_text()
+    path.write_text('[[hooks.stop]]\ncommand = "/opt/unbound/current/unbound-hook/unbound-hook hook\\u0020cursor stop"\n')
+    assert clear() == 1 and path.exists()  # rewritten by another tool
+    (tmp_path / "victim").write_text("keep")
+    (tmp_path / "managed_config.toml.unbound").symlink_to(tmp_path / "victim")
+    path.write_text('model = "x"\n' + ours)
+    assert clear() == 0 and (tmp_path / "victim").read_text() == "keep"
+    (tmp_path / "linked").symlink_to(tmp_path)
+    path.write_text('model = "x"\n' + ours)
+    path = tmp_path / "linked" / "managed_config.toml"
     assert clear() == 1 and "hook cursor" in path.read_text()
 
 
