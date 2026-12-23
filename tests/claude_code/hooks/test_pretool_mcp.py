@@ -1720,6 +1720,9 @@ class TestGatewayTransport(unittest.TestCase):
                         patch.object(unbound.sys, "platform", "darwin"),
                         patch.object(unbound.os, "uname", return_value=release, create=True),
                         patch.object(unbound, "NSCURL_PATH", unbound.sys.executable),
+                        patch.object(unbound, "_nscurl_paused", return_value=False),
+                        patch.object(unbound, "_pause_nscurl"),
+                        patch.object(unbound, "_nscurl_failed", False),
                         patch.object(unbound, "UNBOUND_GATEWAY_URL", "https://gateway.example"),
                         patch.object(unbound.time, "sleep"),
                         patch.object(unbound, "_transfer_curlrc", return_value=None),
@@ -1755,7 +1758,7 @@ class TestGatewayTransport(unittest.TestCase):
         self.assertFalse(body_path.exists())
         argv, timeout = self.commands[0]
         self.assertEqual(argv, [
-            unbound.sys.executable, "-i", "--ignore-location", "-m", "20", "-M", "POST", "-T", str(body_path),
+            unbound.sys.executable, "-i", "--ignore-location", "--fast-connect-timeout", "-m", "20", "-M", "POST", "-T", str(body_path),
             "-H", "Authorization: Bearer key", "-H", "Content-Type: application/json",
             "https://gateway.example/v1/hooks/pretool"])
         self.assertEqual(timeout, 20)
@@ -1794,8 +1797,10 @@ class TestGatewayTransport(unittest.TestCase):
         self.assertEqual(self.calls, ["nscurl", "curl"])
 
     def test_an_accepted_event_with_an_empty_reply_is_not_sent_again(self):
-        self.assertEqual(self._pretool(_nscurl(b"")), {})
-        self.assertEqual(self.calls, ["nscurl"])
+        for body in (b"", b"<html>"):
+            self.calls.clear()
+            self.assertEqual(self._pretool(_nscurl(body)), {})
+            self.assertEqual(self.calls, ["nscurl"])
 
     def test_curl_only_machines_never_resend_an_accepted_event(self):
         for body in (b"", b"<html>"):

@@ -7,6 +7,7 @@ keeps the copies equal to it, the rest drive each hook's own calls."""
 import inspect
 import json
 import os
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 from unittest import mock
 
@@ -24,7 +25,7 @@ def nscurl_reply(body=DENY, status=b"200 OK"):
 
 
 @pytest.fixture(params=TOOLS)
-def hook(request, monkeypatch):
+def hook(request, monkeypatch, tmp_path):
     """The hook on an eligible Mac, its client processes faked from `replies` in order."""
     module = tool_module(request.param)
     for name in module.PROXY_ENV_NAMES + module.CERT_ENV_NAMES + ("XDG_CONFIG_HOME",):
@@ -41,10 +42,15 @@ def hook(request, monkeypatch):
         else:
             body = kwargs["input"]
         calls.append((client, argv, body))
-        code, out = replies.pop(0)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        code, out = reply
         return module.subprocess.CompletedProcess(argv, code, out, b"")
 
     monkeypatch.setattr(module, "NSCURL_PATH", module.sys.executable)
+    monkeypatch.setattr(module, "NSCURL_PAUSE_PATH", str(tmp_path / "state" / "nscurl-paused"))
+    monkeypatch.setattr(module, "_nscurl_failed", False)
     monkeypatch.setattr(module, "UNBOUND_GATEWAY_URL", URL)
     monkeypatch.setattr(module, "_transfer_curlrc", lambda env: None)
     monkeypatch.setattr(module, "log_error", mock.Mock())
@@ -60,7 +66,8 @@ def hook(request, monkeypatch):
 
 @pytest.mark.parametrize("tool", TOOLS[1:])
 @pytest.mark.parametrize("name", ["_system_proxy_configured", "_nscurl_usable", "_post_with_curl",
-                                  "_post_with_nscurl", "_post_json"])
+                                  "_post_with_nscurl", "_post_json",
+                                  "_nscurl_paused", "_pause_nscurl"])
 def test_every_hook_carries_the_same_transport(tool, name):
     source = inspect.getsource(getattr(tool_module(tool), name))
     if tool == "copilot/hooks":  # its cloud sandbox stays on `curl -q`
@@ -83,6 +90,33 @@ def test_a_failed_or_cut_off_nscurl_reply_goes_to_curl(hook, first):
     hook.replies[:] = [first, (0, DENY)]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl", "curl"]
+
+
+@pytest.mark.parametrize("failure", [
+    TimeoutExpired("nscurl", 20), PermissionError("blocked"), RuntimeError("unexpected"), (0, b""),
+    nscurl_reply(b"", b"403 Forbidden")])
+def test_a_mac_where_nscurl_fails_pays_for_it_once(hook, failure):
+    hook.replies[:] = [failure, (0, DENY), (0, DENY)]
+    for _ in range(2):
+        assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert hook.clients() == ["nscurl", "curl", "curl"]
+
+
+def test_a_gateway_outage_does_not_pause_nscurl(hook):
+    hook.replies[:] = [(0, b""), (7, b""), (7, b""), nscurl_reply()]
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == {}
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert hook.clients() == ["nscurl", "curl", "curl", "nscurl"]
+
+
+def test_nscurl_is_tried_again_after_a_day_and_an_unwritable_home_is_harmless(hook):
+    hook.module._pause_nscurl()
+    old = hook.module.time.time() - 25 * 3600
+    os.utime(hook.module.NSCURL_PAUSE_PATH, (old, old))
+    assert hook.module._nscurl_usable(URL)
+    hook.module.NSCURL_PAUSE_PATH = "/dev/null/x/nscurl-paused"
+    hook.replies[:] = [(0, b""), (0, DENY)]
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
 
 
 def test_an_accepted_check_is_never_sent_again(hook):

@@ -1014,6 +1014,9 @@ def redact_secrets(text, key=None):
 NSCURL_PATH = '/usr/bin/nscurl'
 PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
 CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
+NSCURL_PAUSE_PATH = os.path.expanduser('~/.unbound/nscurl-paused')
+NSCURL_PAUSE_SECONDS = 24 * 3600
+_nscurl_failed = False
 
 
 def _curl_base():
@@ -4448,14 +4451,36 @@ def _system_proxy_configured() -> bool:
         result.stdout))
 
 
+def _nscurl_paused() -> bool:
+    try:
+        return abs(time.time() - os.stat(NSCURL_PAUSE_PATH).st_mtime) < NSCURL_PAUSE_SECONDS
+    except OSError:
+        return False
+
+
+def _pause_nscurl() -> None:
+    """curl worked where nscurl did not, so this Mac stays on curl for a day instead of paying for it every call."""
+    global _nscurl_failed
+    _nscurl_failed = False
+    try:
+        os.makedirs(os.path.dirname(NSCURL_PAUSE_PATH), exist_ok=True)
+        with open(NSCURL_PAUSE_PATH, 'w'):
+            pass
+    except OSError:
+        pass
+
+
 def _nscurl_usable(url: str) -> bool:
     # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
-    return (not RUNNING_CLOUD and sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
-            and url.startswith('https://') and os.access(NSCURL_PATH, os.X_OK)
-            and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
-            and _transfer_curlrc({}) is None
-            and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
-            and not _system_proxy_configured())
+    try:
+        return (not RUNNING_CLOUD and sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
+                and url.startswith('https://') and not _nscurl_paused() and os.access(NSCURL_PATH, os.X_OK)
+                and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
+                and _transfer_curlrc({}) is None
+                and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
+                and not _system_proxy_configured())
+    except Exception:
+        return False
 
 
 def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subprocess.CompletedProcess:
@@ -4478,7 +4503,7 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Opti
             body_file.write(body)
         # Redirects stay with curl, which drops the token when the host changes.
         result = subprocess.run(
-            [NSCURL_PATH, "-i", "--ignore-location", "-m", str(timeout), "-M", "POST", "-T", body_path,
+            [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(timeout), "-M", "POST", "-T", body_path,
              "-H", f"Authorization: Bearer {api_key}",
              "-H", "Content-Type: application/json", url],
             capture_output=True,
@@ -4494,7 +4519,7 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Opti
         return None
     if status.group(1).startswith(b'2'):
         reply_body = b''.join(payload)
-        if reply_body.strip():
+        if reply_body.lstrip()[:1] in (b'{', b'['):
             try:
                 json.loads(reply_body.decode('utf-8'))
             except ValueError:
@@ -4505,18 +4530,28 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Opti
 
 
 def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int) -> subprocess.CompletedProcess:
-    """nscurl for the first attempt where usable, curl for every retry."""
+    """nscurl for the first attempt where usable, curl for every retry and whenever nscurl fails."""
+    global _nscurl_failed
     if attempt == 0 and _nscurl_usable(url):
         started = time.monotonic()
+        _nscurl_failed = True
         try:
             result = _post_with_nscurl(url, api_key, body, timeout)
-        except OSError:
+        except subprocess.TimeoutExpired:
+            raise
+        except Exception:
             result = None
         if result is not None:
+            _nscurl_failed = result.returncode != 0
             return result
         # curl still gets this attempt, within the same time limit.
         timeout -= time.monotonic() - started
-    return _post_with_curl(url, api_key, body, timeout)
+        if timeout < 1:
+            raise subprocess.TimeoutExpired(NSCURL_PATH, timeout)
+    result = _post_with_curl(url, api_key, body, timeout)
+    if _nscurl_failed and result.returncode == 0:
+        _pause_nscurl()
+    return result
 
 
 def send_to_hook_api(request_body, api_key):
