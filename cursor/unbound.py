@@ -2986,9 +2986,11 @@ def _grok_mcp_server_config(event, server_name):
         return None, None
     try:  # the rest of an expanded address can hold a secret
         parts = urlparse(url)
-        return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
     except ValueError:
         return None, None
+    if not parts.scheme or not parts.netloc:  # still the server's name
+        return None, None
+    return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
 
 
 def _cursor_mcp_server_config(event, server_name):
@@ -3053,8 +3055,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
     _attach_tool_content_hash(metadata)
 
-    # The server's config too: the same name can come to mean another server.
-    server = metadata.get('mcp_server_config') or event.get('command')
+    # The server's full address too: the same name can come to mean another server.
+    server = [metadata.get('mcp_server_config'), event.get('command'), event.get('mcp_server_url') or event.get('url')]
     approval_key = _approval_key(event, tool_name, mcp_server, server, metadata.get('cwd') or '', command)
     marker_data = _approval_retry_marker(approval_key)
 
@@ -10469,7 +10471,7 @@ def build_llm_exchange(events, api_key=None):
             # Attribute the call to the repo it worked in: the event's own
             # cwd when present, else absolute paths inside tool_input.
             candidates = []
-            if isinstance(event.get('cwd'), str):
+            if event.get('cwd') and isinstance(event['cwd'], str):
                 candidates.append(event['cwd'])
             tool_input = event.get('tool_input')
             if isinstance(tool_input, dict):

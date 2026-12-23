@@ -90,9 +90,9 @@ clear_with_binary() {
 }
 
 # Grok keeps running our entries after the binary they call is gone, so take them out without it.
-# Fails when they are still there. Same markers as cursor/mdm/setup.py.
+# Fails when they are still there, or an escaped command could be ours. Same markers as cursor/mdm/setup.py.
 remove_grok_block() {
-  local f="$1" rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^[^#]*(cursor/hooks/unbound\.py|unbound.*hook.*cursor)'
+  local f="$1" rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^[^#]*(cursor/hooks/unbound\.py|unbound.*hook.*cursor|command.*\\[uUx])'
   { [[ -f "$f" ]] && grep -qiE "$ours" "$f"; } || return 0
   [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1
   rest="$(awk '/^# >>> unbound cursor hooks/{s=1;b++} !s{print} /^# <<< unbound cursor hooks/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' "$f")" || return 1
@@ -123,7 +123,7 @@ if is_clear_token "${8:-}"; then
   fi
   # Also after a successful clear: an older binary doesn't know about this block.
   if ! remove_grok_block "$GROK_CONFIG"; then
-    echo "Unbound's hooks are still in $GROK_CONFIG; keeping the runtime they call" >&2
+    echo "Unbound's hooks may still be in $GROK_CONFIG; keeping the runtime they call" >&2
     exit 1
   fi
   launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true

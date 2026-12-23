@@ -932,6 +932,12 @@ def test_an_approval_is_for_the_exact_call(tool, first, second):
     assert unbound._approval_key({}, "MCP:query", "staging-db", "", "{}") != unbound._approval_key({}, "MCP:query", "prod-db", "", "{}")
 
 
+def test_a_server_known_only_by_name_gets_no_made_up_address(monkeypatch):
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    monkeypatch.setattr(unbound, "_grok_mcp_config_files", lambda roots: [])
+    assert unbound._cursor_mcp_server_config({"mcp_server_url": "linear"}, "linear") == (None, None)
+
+
 def test_an_mcp_approval_is_for_the_server_it_was_given_for(monkeypatch, tmp_path):
     monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
     monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "log")
@@ -940,8 +946,10 @@ def test_an_mcp_approval_is_for_the_server_it_was_given_for(monkeypatch, tmp_pat
     monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: "approved")
     ask = lambda url: unbound._evaluate_pre_tool_use_execution_policies(
         {"conversation_id": "a", "mcp_server_name": "db", "url": url}, "key", "MCP:query", "{}", mcp_server="db", mcp_tool="query")
-    assert ask("https://staging/mcp")["permission"] == "deny" and ask("https://prod/mcp")["permission"] == "deny"
-    assert ask("https://staging/mcp") == {}
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    monkeypatch.setattr(unbound, "_grok_mcp_config_files", lambda roots: [])
+    urls = ["https://staging/mcp", "https://prod/mcp", "https://prod/mcp?tenant=2"]
+    assert [ask(url)["permission"] for url in urls] == ["deny"] * 3 and ask(urls[0]) == {}
 
 
 def test_approvals_nobody_retried_are_cleaned_up(monkeypatch, tmp_path):
@@ -1083,8 +1091,9 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     assert clear() == 0 and not path.exists()
     path.write_text(ours.replace(mdm.GROK_HOOKS_END, ""))
     assert clear() == 1 and "hook cursor" in path.read_text()
-    path.write_text('[[hooks.stop]]\ncommand = "/opt/unbound/current/unbound-hook/unbound-hook hook\\u0020cursor stop"\n')
-    assert clear() == 1 and path.exists()  # rewritten by another tool
+    for command in (r"/opt/unbound/current/unbound-hook/unbound-hook hook\u0020cursor stop", r"/opt/\u0075nbound/\u0075nbound-hook hook cursor stop"):
+        path.write_text(f'[[hooks.stop]]\ncommand = "{command}"\n')
+        assert clear() == 1 and path.exists()  # rewritten by another tool
     (tmp_path / "victim").write_text("keep")
     (tmp_path / "managed_config.toml.unbound").symlink_to(tmp_path / "victim")
     path.write_text('model = "x"\n' + ours)
@@ -1162,6 +1171,7 @@ def test_a_blank_working_directory_means_the_workspace(monkeypatch):
     seen = []
     monkeypatch.setattr(unbound, "_repo_for_paths", lambda paths, roots: seen.append(list(paths)) or (None, None, None))
     events = [{"event": {"hook_event_name": "beforeSubmitPrompt", "prompt": "x", "workspace_roots": ["/w"]}},
-              {"event": {"hook_event_name": "afterShellExecution", "command": "git push", "cwd": "", "workspace_roots": ["/w"]}}]
+              {"event": {"hook_event_name": "afterShellExecution", "command": "git push", "cwd": "", "workspace_roots": ["/w"]}},
+              {"event": {"hook_event_name": "postToolUse", "tool_name": "Delete", "tool_input": {"path": "a.txt"}, "cwd": "", "workspace_roots": ["/w"]}}]
     unbound.build_llm_exchange(events)
-    assert ["/w"] in seen and not any("" in paths for paths in seen)
+    assert seen.count(["/w"]) >= 2 and not any("" in paths for paths in seen)
