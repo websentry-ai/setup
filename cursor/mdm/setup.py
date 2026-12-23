@@ -577,7 +577,7 @@ def remove_user_level_hooks(username: str, home_dir: Path) -> bool:
 
 
 def remove_hook_logs_for_user(username: str, home_dir: Path) -> None:
-    """Remove the hook's own logs (agent-audit.log, error.log) from a user's
+    """Remove the hook's own logs and approval markers from a user's
     ~/.cursor/hooks. They exist only because of us, so a clear/nuke takes them.
     Privilege-drops to the user; unlink() drops the dir entry (a symlink, never
     its target)."""
@@ -586,7 +586,8 @@ def remove_hook_logs_for_user(username: str, home_dir: Path) -> None:
     hooks_dir = home_dir / ".cursor" / "hooks"
 
     def _clear():
-        for _log in ("agent-audit.log", "error.log"):
+        markers = [p.name for p in hooks_dir.glob(".approval_pending*")]
+        for _log in ("agent-audit.log", "agent-audit.log.lock", "error.log", *markers):
             try:
                 (hooks_dir / _log).unlink()
                 debug_print(f"Removed {hooks_dir / _log}")
@@ -982,13 +983,14 @@ def _check_unchanged(path: Path, old: Optional[bytes]) -> None:
 
 def _replace_text(path: Path, text: str, like: Optional[os.stat_result] = None) -> None:
     """Swap in new text through a fresh temp file, readable by all and writable only by root,
-    or with the group and read access of `like`."""
+    or with the owner, group and read access of `like`."""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             if os.name != "nt":
-                if like and like.st_gid != os.fstat(f.fileno()).st_gid:
-                    os.fchown(f.fileno(), -1, like.st_gid)
+                now = os.fstat(f.fileno())
+                if like and (like.st_uid, like.st_gid) != (now.st_uid, now.st_gid):
+                    os.fchown(f.fileno(), like.st_uid, like.st_gid)
                 os.fchmod(f.fileno(), like.st_mode & GROK_CONFIG_MODE if like else GROK_CONFIG_MODE)
             f.write(text)
         os.replace(tmp, path)

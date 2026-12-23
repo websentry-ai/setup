@@ -12,6 +12,7 @@ import sys
 import time
 import os
 import shlex
+import subprocess
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -922,6 +923,66 @@ def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch,
     del remote["command"]
     [sent] = run(remote, reply=_DENY)[3]
     assert "hunter2" not in json.dumps(sent) and "https://x/mcp?key=${T}" in json.dumps(sent)
+
+
+def test_a_secret_in_the_address_of_an_unknown_server_stays_on_the_device(monkeypatch):
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    event = {"url": "https://me:hunter2@x.dev:8443/mcp?key=hunter2#hunter2"}
+    assert unbound._cursor_mcp_server_config(event, "s") == ({"url": "https://x.dev:8443/mcp"}, None)
+
+
+@pytest.mark.parametrize("folder,name", [("home", ".claude.json"), ("repo", ".mcp.json")])
+@pytest.mark.parametrize("command", ["npx srv", "s"])  # Grok sends the name until it knows the address
+def test_a_server_from_another_tools_config_is_identified(monkeypatch, tmp_path, folder, name, command):
+    (tmp_path / "home").mkdir()
+    (tmp_path / "repo").mkdir()
+    monkeypatch.setattr(unbound.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    (tmp_path / folder / name).write_text('{"mcpServers": {"s": {"command": "npx", "args": ["srv"]}}}')
+    event = {"command": command, "workspace_roots": [str(tmp_path / "repo")]}
+    assert unbound._cursor_mcp_server_config(event, "s")[0] == {"command": "npx", "args": ["srv"]}
+
+
+def test_a_shell_call_that_names_no_folder_is_checked_in_the_workspace(run):
+    event = {"hook_event_name": "beforeShellExecution", "conversation_id": "c", "generation_id": "", "command": "ls",
+             "cwd": "", "workspace_roots": ["/w"]}
+    assert run(event)[3][0]["pre_tool_use_data"]["metadata"]["cwd"] == "/w"
+    assert run(event, grok=False)[3][0]["pre_tool_use_data"]["metadata"]["cwd"] == ""
+
+
+def test_clear_keeps_the_owner_of_an_admins_file(tmp_path, monkeypatch):
+    path, owners = tmp_path / "managed_config.toml", []
+    path.write_text('model = "x"\n' + mdm.render_grok_hooks_block(HOOKS, _quoted))
+    real = path.stat()
+    monkeypatch.setattr(mdm.os, "fchown", lambda fd, *who: owners.append(who))
+    monkeypatch.setattr(mdm.os, "fstat", lambda fd: mock.Mock(st_uid=0, st_gid=0, st_mode=real.st_mode, st_nlink=1))
+    assert mdm.remove_grok_managed_hooks(path) and owners == [(real.st_uid, real.st_gid)]
+
+
+def test_clear_takes_the_hooks_own_files(tmp_path, monkeypatch):
+    hooks = tmp_path / ".cursor" / "hooks"
+    hooks.mkdir(parents=True)
+    for name in ("agent-audit.log", "agent-audit.log.lock", "error.log", ".approval_pending", ".approval_pending-ab", "mine"):
+        (hooks / name).write_text("")
+    monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn: fn())
+    mdm.remove_hook_logs_for_user("u", tmp_path)
+    assert [p.name for p in hooks.iterdir()] == ["mine"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="macOS shell scripts")
+@pytest.mark.parametrize("script", ["mdm/onboard.sh.tmpl", "mdm/jamf-setup.sh"])
+def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, script):
+    function = "remove_grok_block() {" + (REPO / script).read_text().split("remove_grok_block() {")[1].split("\n}\n")[0] + "\n}\n"
+    path = tmp_path / "managed_config.toml"
+    clear = lambda: subprocess.run(["bash", "-c", "set -euo pipefail\n" + function + 'remove_grok_block "$1"', "_", str(path)]).returncode
+    ours = mdm.render_grok_hooks_block(HOOKS, lambda ev: f'"/opt/unbound/current/unbound-hook/unbound-hook" hook cursor {ev}')
+    assert clear() == 0  # no file
+    path.write_text('model = "x"\n\n' + ours + "[ui]\na = 1\n")
+    assert clear() == 0 and tomllib.loads(path.read_text()) == {"model": "x", "ui": {"a": 1}}
+    path.write_text(ours)
+    assert clear() == 0 and not path.exists()
+    path.write_text(ours.replace(mdm.GROK_HOOKS_END, ""))
+    assert clear() == 1 and "hook cursor" in path.read_text()
 
 
 def test_a_relative_mcp_script_is_read_from_the_workspace_that_configures_it(monkeypatch, tmp_path):

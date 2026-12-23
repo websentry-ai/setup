@@ -2917,25 +2917,37 @@ def _expand_env(text):
 
 
 def _grok_mcp_server_config(event, server_name):
-    """The Grok CLI has its own server list, so trust the address it puts on the event over any file.
-    That arrives expanded, a launch command joined by spaces, so report the configured server that gives
-    the same text, placeholders and all. With no match, a guess at the arguments is worse than none.
+    """The configured server whose address, expanded and joined by spaces, is the one Grok put on the event,
+    placeholders and all. Before Grok knows the address it sends the server's name, so then the name decides.
+    Files are in Grok's own order. With no match, a guess at the arguments is worse than none.
     Returns (config, workspace root for its relative paths or None)."""
     roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
-    url, command = event.get('mcp_server_url') or event.get('url'), event.get('command')
-    address = url if isinstance(url, str) and url else command
-    first_root = next(iter(roots), None)
-    grok_home = Path(os.environ.get('GROK_HOME') or Path.home() / '.grok')
-    places = [(Path(root) / '.grok', Path(root) / '.cursor', root) for root in roots]
-    for grok_dir, cursor_dir, root in places + [(grok_home, Path.home() / '.cursor', first_root)]:
-        for read, path in ((_grok_configured_server, grok_dir / 'config.toml'),
-                           (_read_mcp_server_config, cursor_dir / 'mcp.json')):
-            cfg = read(server_name, path) if os.path.isfile(path) else None  # opening a named pipe would hang
-            args = (cfg or {}).get('args') or []
-            if cfg and isinstance(args, list) and _expand_env(
-                    str(cfg.get('url') or ' '.join(map(str, [cfg.get('command'), *args])))) == address:
-                return cfg, root
-    return ({'url': url}, None) if isinstance(url, str) and url else (None, None)
+    url = event.get('mcp_server_url') or event.get('url')
+    url = url if isinstance(url, str) else None
+    home, first_root = Path.home(), next(iter(roots), None)
+    grok_home = Path(os.environ.get('GROK_HOME') or home / '.grok')
+    places = (
+        [(_grok_configured_server, Path(r) / '.grok' / 'config.toml', r) for r in roots]
+        + [(_grok_configured_server, grok_home / 'config.toml', first_root),
+           (_read_mcp_server_config, home / '.claude.json', first_root)]
+        + [(_read_mcp_server_config, Path(r) / '.cursor' / 'mcp.json', r) for r in roots]
+        + [(_read_mcp_server_config, home / '.cursor' / 'mcp.json', first_root)]
+        + [(_read_mcp_server_config, Path(r) / '.mcp.json', r) for r in roots])
+    for read, path, root in places:
+        cfg = read(server_name, path) if os.path.isfile(path) else None  # opening a named pipe would hang
+        args = (cfg or {}).get('args') or []
+        if not cfg or not isinstance(args, list):
+            continue
+        address = _expand_env(str(cfg.get('url') or ' '.join(map(str, [cfg.get('command'), *args]))))
+        if (url or event.get('command')) in (address, server_name):
+            return cfg, root
+    if not url:
+        return None, None
+    try:  # the rest of an expanded address can hold a secret
+        parts = urlparse(url)
+        return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
+    except ValueError:
+        return None, None
 
 
 def _cursor_mcp_server_config(event, server_name):
@@ -2982,6 +2994,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     # Build metadata with the raw event, inject mcp fields if present
     metadata = dict(event)
     _attach_installed_skill_facts(metadata, event)
+    if _in_grok_cli() and tool_name == 'Shell' and not metadata.get('cwd'):  # empty when the call names no folder
+        metadata['cwd'] = next(iter(event.get('workspace_roots') or []), '')
     if mcp_server is not None:
         metadata['mcp_server'] = mcp_server
         if _in_grok_cli():
