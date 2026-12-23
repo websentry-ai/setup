@@ -687,7 +687,8 @@ class TestCloudPreToolBudget(unittest.TestCase):
                              side_effect=unbound.subprocess.TimeoutExpired('curl', 1)) as run, \
                 patch.object(unbound.time, 'sleep'):
             unbound.send_to_hook_api({'a': 1}, 'key')
-        return [call.kwargs['timeout'] for call in run.call_args_list]
+        # A Mac first looks up its proxy settings, which is not a gateway attempt.
+        return [call.kwargs['timeout'] for call in run.call_args_list if not call.args[0][0].endswith('scutil')]
 
     # GitHub kills a hook at timeoutSec, which DEFAULTS TO 30 even though the config asks
     # for 60. Assert against the default: the config's value may simply not be honoured,
