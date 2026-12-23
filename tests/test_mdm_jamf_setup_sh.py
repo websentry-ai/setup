@@ -30,6 +30,8 @@ def _script(prefix: Path) -> str:
     text = (REPO / "mdm/jamf-setup.sh").read_text()
     assert text.count('PREFIX="/opt/unbound"\n') == 1
     text = text.replace('PREFIX="/opt/unbound"\n', f'PREFIX="{prefix}"\n')
+    assert text.count("/etc/grok/managed_config.toml") == 1
+    text = text.replace("/etc/grok/managed_config.toml", f"{prefix}-grok.toml")
     assert text.count("[[ $EUID -eq 0 ]]") == 1
     return text.replace("[[ $EUID -eq 0 ]]", "[[ 0 -eq 0 ]]")
 

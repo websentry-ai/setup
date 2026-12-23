@@ -123,6 +123,8 @@ def _render(prefix: Path, download_root: Path) -> str:
 
     assert text.count('PREFIX="/opt/unbound"\n') == 1
     text = text.replace('PREFIX="/opt/unbound"\n', f'PREFIX="{prefix}"\n')
+    assert text.count("/etc/grok/managed_config.toml") == 1
+    text = text.replace("/etc/grok/managed_config.toml", f"{prefix}-grok.toml")
     assert text.count("mktemp -d /tmp/unbound-onboard.XXXXXX") == 1
     text = text.replace("mktemp -d /tmp/unbound-onboard.XXXXXX",
                         f'mktemp -d "{download_root}/unbound-onboard.XXXXXX"')

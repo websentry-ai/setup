@@ -872,8 +872,16 @@ def load_existing_logs():
     return logs
 
 
-def save_logs(logs):
-    """Save logs back to agent-audit.log. Swapped in whole, so another hook never reads half of it."""
+def _audit_log_size():
+    try:
+        return AUDIT_LOG.stat().st_size
+    except OSError:
+        return 0
+
+
+def save_logs(logs, read_size=None):
+    """Save logs back to agent-audit.log. Swapped in whole, so another hook never reads half of it.
+    With `read_size`, leaves a log that grew since it was read alone; the next trim gets it."""
     text = ''.join(json.dumps(log) + '\n' for log in logs)
     tmp = AUDIT_LOG.with_name(f'{AUDIT_LOG.name}.{os.getpid()}.tmp')
     try:
@@ -881,6 +889,9 @@ def save_logs(logs):
         if AUDIT_LOG.exists():
             shutil.copymode(AUDIT_LOG, tmp)
         tmp.write_text(text, encoding='utf-8')
+        if read_size not in (None, _audit_log_size()):
+            tmp.unlink()
+            return
         os.replace(tmp, AUDIT_LOG)
     except OSError:  # Windows refuses while another hook has the log open
         tmp.unlink(missing_ok=True)
@@ -2974,35 +2985,51 @@ def _grok_mcp_server_config(event, server_name):
     return ({'url': url}, None) if isinstance(url, str) and url else (None, None)
 
 
-# The gateway's own masking rules for MCP arguments, applied before they leave the device.
-_MCP_SECRET_WORD = r'key|token|secret|password|passwd|pwd|auth|bearer|credential'
+# The gateway masks the same things in its logs. Here the server is identified afterwards, so a package name,
+# an image or a host must never look like a secret.
+_MCP_SECRET_WORD = r'(?:key|token|secret|password|passwd|pwd|auth|bearer|credential)s?'
 _MCP_SECRET_FLAG_RE = re.compile(
-    r'--?(?:api[-_]?key|access[-_]?key|secret[-_]?key|client[-_]?secret|auth[-_]?token|access[-_]?token'
-    r'|token|secret|password|passwd|pwd|auth|bearer|credentials?|key)', re.I)
-_MCP_SECRET_ASSIGNMENT_RE = re.compile(rf'([\w-]*(?:{_MCP_SECRET_WORD})[\w-]*(?:=|:\s))', re.I)
+    rf'--?(?!-|(?:no|skip|disable|without)-)(?:[\w-]*[-_])?(?:api|access|auth|secret|private)?{_MCP_SECRET_WORD}', re.I)
+_MCP_SECRET_ASSIGNMENT_RE = re.compile(rf'((?:[\w-]+=)?[\w-]*{_MCP_SECRET_WORD}[\w-]*(?:=|:\s))', re.I)
+_MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:)', re.I)
 _MCP_SECRET_VALUE_RE = re.compile(
-    r'sk[-_][A-Za-z0-9_-]{8,}|gh[posu]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|xox[baprs]-[A-Za-z0-9-]+'
-    r'|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+|Bearer\s+\S+')
+    r'(?<![\w/@.-])(?:sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[A-Za-z0-9-]{10,}'
+    r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]+|Bearer\s+\S+)')
 _URL_SECRETS_RE = re.compile(r'([a-z][a-z0-9+.-]*://)(?:[^/?#\s]*@)?([^?#\s]*)\S*', re.I)
+
+
+def _redact_mcp_args(args):
+    """The arguments without credentials: after a secret flag, in an assignment, a header or a URL, or by their shape."""
+    out, previous = [], ''
+    for arg in args:
+        text = str(arg)
+        named = _MCP_SECRET_ASSIGNMENT_RE.match(text) or (
+            _MCP_HEADER_RE.match(text) if previous in ('-H', '--header') or text.startswith('--header=') else None)
+        if named:
+            out.append(named[1] + '***')
+        elif _URL_SECRETS_RE.match(text):
+            out.append(_URL_SECRETS_RE.sub(r'\1\2', text))
+        elif _MCP_SECRET_VALUE_RE.search(text) or _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-'):
+            out.append('***')
+        else:
+            out.append(_URL_SECRETS_RE.sub(r'\1\2', text) if isinstance(arg, str) else arg)
+        previous = text
+    return out
+
+
+def _redact_mcp_launch(command):
+    """The same for a whole command line in one string."""
+    return ' '.join(_redact_mcp_args(command.split(' ')))
 
 
 def _redact_mcp_config(cfg):
     """The config without credentials. Keeps the package, host and path, which are all a server is identified by."""
-    cfg, args, mask_next = dict(cfg), [], False
-    if isinstance(cfg.get('url'), str):
-        cfg['url'] = _URL_SECRETS_RE.sub(r'\1\2', cfg['url'])
-    for arg in cfg['args'] if isinstance(cfg.get('args'), list) else []:
-        text = str(arg)
-        assignment = _MCP_SECRET_ASSIGNMENT_RE.match(text)
-        if mask_next or _MCP_SECRET_VALUE_RE.search(text):
-            args.append('***')
-        elif assignment:
-            args.append(assignment[1] + '***')
-        else:
-            args.append(_URL_SECRETS_RE.sub(r'\1\2', text) if isinstance(arg, str) else arg)
-        mask_next = not mask_next and bool(_MCP_SECRET_FLAG_RE.fullmatch(text))
+    cfg = dict(cfg)
+    for field in ('url', 'command'):
+        if isinstance(cfg.get(field), str):
+            cfg[field] = _redact_mcp_launch(cfg[field])
     if 'args' in cfg:
-        cfg['args'] = args
+        cfg['args'] = _redact_mcp_args(cfg['args']) if isinstance(cfg['args'], list) else []
     return cfg
 
 
@@ -10735,7 +10762,7 @@ def cleanup_old_logs():
     conversation and the turns from the last day that may not have been sent yet, up to AUDIT_LOG_HARD_LIMIT.
     """
     
-    logs = load_existing_logs()
+    size, logs = _audit_log_size(), load_existing_logs()
 
     if len(logs) <= AUDIT_LOG_TOTAL_LIMIT:
         return
@@ -10759,9 +10786,9 @@ def cleanup_old_logs():
         recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
         recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
         kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]
-        save_logs(kept_logs[-AUDIT_LOG_HARD_LIMIT:])
+        save_logs(kept_logs[-AUDIT_LOG_HARD_LIMIT:], size)
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
-        save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])
+        save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:], size)
 
 
 def process_stop_event(generation_id, api_key=None):
@@ -11263,7 +11290,7 @@ def main():
 
         if hook_event_name == 'beforeMCPExecution':
             # `command` is the stdio launch string, not a name; older Cursor builds sent no name.
-            mcp_server = event.get('mcp_server_name') or event.get('command') or ''
+            mcp_server = event.get('mcp_server_name') or _redact_mcp_launch(event.get('command') or '')
             mcp_tool_name = event.get('tool_name', '')
 
             response = _with_deferred_skill_context(event, process_pre_tool_use_execution(
@@ -11317,10 +11344,10 @@ def main():
         # Handle interrupted requests (new generation in same conversation)
         if hook_event_name == 'beforeSubmitPrompt' and conversation_id and generation_id:
             with _audit_log_lock() as held:
-                logs = load_existing_logs()
+                size, logs = _audit_log_size(), load_existing_logs()
                 cleaned_logs = cleanup_interrupted_requests(logs, conversation_id, generation_id)
                 if held and len(cleaned_logs) < len(logs):
-                    save_logs(cleaned_logs)
+                    save_logs(cleaned_logs, size)
         
         # Process stop event
         if hook_event_name == 'stop' and generation_id:

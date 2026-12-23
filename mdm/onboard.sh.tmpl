@@ -18,6 +18,7 @@ ARTIFACT_URL="@ARTIFACT_URL@"
 EXPECTED_TEAM_ID="@TEAM_ID@"   # empty = skip signature assert (unsigned dev builds only)
 
 PREFIX="/opt/unbound"
+GROK_CONFIG="/etc/grok/managed_config.toml"
 PKG_ID="ai.getunbound.runtime"
 DAEMON_LABEL="ai.getunbound.discovery"
 MIN_MACOS_MAJOR=13
@@ -260,8 +261,8 @@ if [[ $CLEAR -eq 1 ]]; then
     echo "binary unavailable or failed; using bash fallback teardown"
   fi
   # Also after a successful clear: an older binary doesn't know about this block.
-  if ! remove_grok_block /etc/grok/managed_config.toml; then
-    echo "Unbound's hooks are still in /etc/grok/managed_config.toml; keeping the runtime they call" >&2
+  if ! remove_grok_block "$GROK_CONFIG"; then
+    echo "Unbound's hooks are still in $GROK_CONFIG; keeping the runtime they call" >&2
     exit 1
   fi
   # Always sweep system-level pieces, even after a successful binary clear.

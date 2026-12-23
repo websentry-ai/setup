@@ -6,6 +6,7 @@
 set -euo pipefail
 
 PREFIX="/opt/unbound"
+GROK_CONFIG="/etc/grok/managed_config.toml"
 PKG_ID="ai.getunbound.runtime"
 DAEMON_LABEL="ai.getunbound.discovery"
 HOOK="$PREFIX/current/unbound-hook/unbound-hook"
@@ -120,8 +121,8 @@ if is_clear_token "${8:-}"; then
     echo "binary unavailable or failed; removing runtime files only"
   fi
   # Also after a successful clear: an older binary doesn't know about this block.
-  if ! remove_grok_block /etc/grok/managed_config.toml; then
-    echo "Unbound's hooks are still in /etc/grok/managed_config.toml; keeping the runtime they call" >&2
+  if ! remove_grok_block "$GROK_CONFIG"; then
+    echo "Unbound's hooks are still in $GROK_CONFIG; keeping the runtime they call" >&2
     exit 1
   fi
   launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true

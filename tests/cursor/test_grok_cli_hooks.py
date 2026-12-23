@@ -976,7 +976,19 @@ def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch,
     ({"command": "docker", "args": ["run", "-e", "API_KEY=hunter2", "mcp/auth:latest"]}, {"command": "docker", "args": ["run", "-e", "API_KEY=***", "mcp/auth:latest"]}),
     ({"command": "uvx", "args": ["pg-mcp", "postgres://u:hunter2@db/app"]}, {"command": "uvx", "args": ["pg-mcp", "postgres://db/app"]}),
     ({"command": "uvx", "args": ["--from", "git+https://hunter2@github.com/a/b@main", "b"]}, {"command": "uvx", "args": ["--from", "git+https://github.com/a/b@main", "b"]}),
-    ({"command": "/opt/acme-mcp", "args": ["sk-hunter2hunter2", "-v"]}, {"command": "/opt/acme-mcp", "args": ["***", "-v"]}),
+    ({"command": "npx", "args": ["-y", "figma-mcp", "--figma-api-key", "hunter2", "--stdio"]}, {"command": "npx", "args": ["-y", "figma-mcp", "--figma-api-key", "***", "--stdio"]}),
+    ({"command": "npx", "args": ["srv", "-H", "X-Api-Key:hunter2", "--header=Authorization:hunter2"]}, {"command": "npx", "args": ["srv", "-H", "X-Api-Key:***", "--header=Authorization:***"]}),
+    ({"command": "docker", "args": ["run", "--env=API_KEY=hunter2", "mcp/x"]}, {"command": "docker", "args": ["run", "--env=API_KEY=***", "mcp/x"]}),
+    ({"url": "https://mcp.acme.com/sse?api_key=sk-hunter2hunter2hunter2"}, {"url": "https://mcp.acme.com/sse"}),
+    ({"command": "npx", "args": ["mcp-remote", "https://mcp.acme.com/sse?t=ghp_hunter2hunter2hunter2"]},
+     {"command": "npx", "args": ["mcp-remote", "https://mcp.acme.com/sse"]}),
+    # Names that only look like secrets.
+    *[({"command": "npx", "args": args},) * 2 for args in (
+        ["-y", "task-master-ai"], ["zendesk-mcp-server"], ["@acme/risk-assessment-mcp"], ["mcp-remote", "https://risk-management.acme.com/mcp"],
+        ["--no-auth", "keycloak-mcp"], ["sk-learn-mcp-server"], ["@auth0/auth0-mcp-server"])],
+    ({"command": "docker", "args": ["run", "-i", "mcp/desk_booking-server"]},) * 2,
+    ({"command": "docker", "args": ["run", "-i", "keycloak:24"]},) * 2,
+    ({"command": "/opt/acme-mcp", "args": ["sk-hunter2hunter2hunter2", "-v"]}, {"command": "/opt/acme-mcp", "args": ["***", "-v"]}),
 ])
 def test_an_mcp_config_loses_its_credentials_but_not_its_identity(config, sent):
     redacted = unbound._redact_mcp_config(config)
@@ -984,6 +996,25 @@ def test_an_mcp_config_loses_its_credentials_but_not_its_identity(config, sent):
     identity = lambda cfg: unbound.compute_mcp_cache_key(
         name="s", command=cfg.get("command"), url=cfg.get("url"), args=cfg.get("args"))
     assert identity(config) and identity(redacted) == identity(config)
+
+
+def test_a_launch_command_in_one_string_loses_its_credentials():
+    assert unbound._redact_mcp_launch("npx -y foo --api-key hunter2") == "npx -y foo --api-key ***"
+
+
+def test_an_older_cursors_launch_command_is_sent_without_its_credentials(run):
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "command": "npx srv --token hunter2"}
+    [sent] = run(event, grok=False)[3]
+    assert sent["pre_tool_use_data"]["metadata"]["mcp_server"] == "npx srv --token ***" and "hunter2" not in json.dumps(sent)
+
+
+def test_a_log_that_grew_since_it_was_read_is_not_rewritten(run):
+    unbound.save_logs([_entry("a", "g")])
+    size, logs = unbound._audit_log_size(), unbound.load_existing_logs()
+    unbound.append_to_audit_log(_entry("b", "g"))
+    unbound.save_logs(logs, size)
+    assert len(unbound.load_existing_logs()) == 2 and not list(unbound.AUDIT_LOG.parent.glob("*.tmp"))
 
 
 def test_a_scan_still_gets_the_arguments_that_start_the_server(run, monkeypatch, tmp_path):
