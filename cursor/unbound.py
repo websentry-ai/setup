@@ -101,6 +101,7 @@ POLICY_CHECK_FAILURE_DEFAULT = 'allow'
 POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
+GROK_KEPT_PROMPTS = 20
 
 # Ensure log directory exists
 try:
@@ -842,10 +843,10 @@ def is_cache_stale(cache):
 
 
 def load_existing_logs():
-    """Load existing logs from agent-audit.log into memory."""
+    """Load existing logs from agent-audit.log into memory. An unreadable log never stops a policy check."""
     logs = []
-    if AUDIT_LOG.exists():
-        with open(AUDIT_LOG, 'r', encoding='utf-8') as f:
+    try:
+        with open(AUDIT_LOG, 'r', encoding='utf-8', errors='replace') as f:
             for line in f:
                 line = line.strip()
                 if line:
@@ -853,6 +854,8 @@ def load_existing_logs():
                         logs.append(json.loads(line))
                     except json.JSONDecodeError: 
                         continue
+    except OSError:
+        pass
     return logs
 
 
@@ -10546,6 +10549,13 @@ def cleanup_old_logs():
             log for log in logs
             if log.get('event', {}).get('conversation_id') == most_recent_conv_id
         ]
+        if _in_grok_cli():  # other open sessions still need their prompt to place their tool events
+            prompts = {
+                log['event']['conversation_id']: log for log in logs
+                if log.get('event', {}).get('hook_event_name') == 'beforeSubmitPrompt'
+                and log['event'].get('conversation_id') not in (None, most_recent_conv_id)
+            }
+            kept_logs = list(prompts.values())[-GROK_KEPT_PROMPTS:] + kept_logs
         save_logs(kept_logs)
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
         save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])

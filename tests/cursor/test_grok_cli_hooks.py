@@ -291,8 +291,11 @@ def test_mdm_setup_defers_on_a_hooks_json_that_is_not_json(tmp_path, monkeypatch
         dest.write_text("<html>sign in</html>" if url == mdm.HOOKS_URL else "")
         return True
     monkeypatch.setattr(mdm, "download_file", fake_download)
+    enterprise.mkdir()
+    (enterprise / "hooks.json").write_text('{"hooks": {}}')
     assert mdm.setup_hooks()[0] is False
     assert not grok.exists()
+    assert (enterprise / "hooks.json").read_text() == '{"hooks": {}}'  # the working one stays
 
 
 def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
@@ -327,13 +330,14 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
 
 @pytest.mark.parametrize("admin,ok", [
     ("", True),
-    ('model = "grok-4"\n', False),
+    ('model = "grok-4"\n', True),
     ("hooks = {}\n", False),
+    ('[hooks.preToolUse]\ncommand = "/opt/guard.sh"\n', False),
     ('[[hooks.stop.hooks]]\ncommand = "/opt/x"\n', False),
-    ("not toml at all [\n", False),
+    ('"\\u0068ooks" = {}\n', False),  # an escaped key that spells hooks
 ])
-def test_without_tomllib_only_a_file_that_is_all_ours_is_written(tmp_path, monkeypatch, admin, ok):
-    """Python before 3.11 can't parse TOML, so it never rewrites a file with admin settings in it."""
+def test_without_tomllib_a_file_that_mentions_hooks_is_left_alone(tmp_path, monkeypatch, admin, ok):
+    """Python before 3.11 can't parse TOML, so anything our [[hooks.x]] entries could clash with is refused."""
     monkeypatch.setitem(__import__("sys").modules, "tomllib", None)
     path = tmp_path / "managed_config.toml"
     path.write_text(admin)
@@ -469,6 +473,7 @@ def test_a_hard_linked_config_is_refused(tmp_path):
     path = tmp_path / "managed_config.toml"
     os.link(secret, path)
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert mdm.remove_grok_managed_hooks(path) is True  # nothing of ours to clear
     assert secret.read_text() == 'token = "s"\n'
 
 
@@ -565,3 +570,26 @@ def test_a_blocked_prompt_gives_grok_its_reason(run, monkeypatch):
     event = {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c", "generation_id": "g", "prompt": "x"}
     assert run(event)[::2] == (2, "No secrets\n")
     assert run(event, grok=False)[::2] == (2, "")
+
+
+@pytest.mark.parametrize("grok", [True, False])
+def test_another_sessions_log_trim_keeps_this_sessions_turn(run, monkeypatch, grok):
+    """Grok places blank-id tool events by their prompt, so a trim must not drop it."""
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {})
+    for conv, gen in (("a", "g1"), ("b", "g2")):
+        run({"hook_event_name": "beforeSubmitPrompt", "prompt": "hi", "conversation_id": conv, "generation_id": gen}, grok=grok)
+    for _ in range(unbound.AUDIT_LOG_TOTAL_LIMIT):
+        unbound.append_to_audit_log({"event": {"hook_event_name": "afterShellExecution", "conversation_id": "b", "generation_id": "g2"}})
+    unbound.cleanup_old_logs()
+    assert unbound._latest_generation_id("a") == ("g1" if grok else None)  # Cursor's trim is unchanged
+    assert unbound._latest_generation_id("b") == "g2"
+
+
+@pytest.mark.parametrize("breakage", ["bad bytes", "unreadable"])
+def test_a_broken_log_never_skips_the_policy_check(run, breakage):
+    if breakage == "bad bytes":
+        unbound.AUDIT_LOG.write_bytes(b"\xff\xfe\n")
+    else:
+        unbound.AUDIT_LOG.mkdir()  # opening it raises OSError, whoever runs the test
+    code, out, _, _ = run(_READ, reply=_DENY)
+    assert code == 2 and json.loads(out)["permission"] == "deny"

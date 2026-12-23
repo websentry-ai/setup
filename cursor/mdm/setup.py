@@ -942,12 +942,12 @@ def _strip_grok_hooks_block(text: str) -> str:
 
 
 def _parses_as_toml(text: str, rest: str = "") -> bool:
-    """False when it won't parse. Older Pythons have no tomllib, so there we can't vouch for anything
-    outside our block (rest) and only an otherwise empty file counts as safe."""
+    """False when it won't parse. Older Pythons have no tomllib, so there any mention of hooks
+    outside our block (rest), the only thing our entries could clash with, counts as no."""
     try:
         import tomllib
     except ImportError:
-        return not rest.strip()
+        return not re.search(r"hooks|\\u", rest, re.IGNORECASE)  # an escaped key could spell hooks
     try:
         tomllib.loads(text)
         return True
@@ -1058,7 +1058,8 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     path = path or get_grok_managed_config()
     if path is None or not path.exists():
         return True
-    if path.is_symlink() or path.parent.is_symlink():  # never written through, but our block may sit behind it
+    # Never written through a link, but our block may sit behind one.
+    if path.is_symlink() or path.parent.is_symlink() or path.stat().st_nlink != 1:
         try:
             fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             with os.fdopen(fd, "rb") as f:
@@ -1121,11 +1122,12 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     try:
         with open(temp_hooks_json, 'r', encoding='utf-8') as f:
             new_hooks_content = f.read()
+        cursor_hooks = json.loads(new_hooks_content)["hooks"]  # a bad download must not replace a working file
         hooks_changed = compare_hooks_json(hooks_json, new_hooks_content)
         hooks_json.parent.mkdir(parents=True, exist_ok=True)
         temp_hooks_json.replace(hooks_json)
     except Exception as e:
-        debug_print(f"Failed to handle hooks.json: {e}")
+        print(f"⚠️  Could not install hooks.json: {e}")
         return False, False
     print("✅ hooks.json downloaded")
     # The rename above swaps in a new root-owned file, so no old owner or symlink survives here.
@@ -1149,11 +1151,6 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         print(f"⚠️  Could not make script executable: {e}")
 
     # Same hook for the Grok CLI; like hooks.json, a failed write defers setup so a re-run retries.
-    try:
-        cursor_hooks = json.loads(new_hooks_content)["hooks"]
-    except Exception as e:
-        print(f"⚠️  Could not write the Grok CLI hooks: hooks.json did not parse ({e})")
-        return False, hooks_changed
     # The event as an argument (the script ignores it) keeps each command distinct: Grok skips an entry whose
     # command another hook already runs.
     if not write_grok_managed_hooks(cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {shlex.quote(event)}"):
