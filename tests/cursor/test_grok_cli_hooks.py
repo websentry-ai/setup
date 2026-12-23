@@ -964,6 +964,29 @@ def test_clear_sees_our_command_however_its_space_is_written(gap):
     assert mdm._holds_our_grok_hooks(f'[[hooks.stop]]\ncommand = "/opt/unbound/unbound-hook hook{gap}cursor stop"\n'.encode())
 
 
+def test_a_rule_that_names_our_script_is_not_our_hook(tmp_path):
+    rule = b'deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n'
+    assert not mdm._holds_our_grok_hooks(rule)
+    assert mdm._holds_our_grok_hooks(rule + b'[[hooks.stop]]\ncommand = "python3 /etc/cursor/hooks/unbound.py stop"\n')
+
+
+def test_an_mcp_approval_survives_what_grok_and_a_scan_learn_meanwhile(monkeypatch, tmp_path):
+    """Grok names the server until it knows its address, and a scan can add the tool's hash."""
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "log")
+    monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
+    monkeypatch.setattr(unbound, "_read_mcp_server_config", lambda *a: {"command": "npx", "args": ["srv"]})
+    monkeypatch.setattr(unbound, "_grok_mcp_config_files", lambda roots: [(unbound._read_mcp_server_config, __file__, None)])
+    monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: {"decision": "approval_required", "approvalCheck": {}})
+    monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: "approved")
+    ask = lambda command: unbound._evaluate_pre_tool_use_execution_policies(
+        {"conversation_id": "a", "mcp_server_name": "s", "command": command}, "key", "MCP:go", "{}", mcp_server="s", mcp_tool="go")
+    assert ask("s")["permission"] == "deny"
+    monkeypatch.setattr(unbound, "_lookup_tool_content_hash", lambda *a: "0" * 64)
+    assert ask("npx srv") == {}
+
+
 def test_a_server_known_only_by_name_gets_no_made_up_address(monkeypatch):
     monkeypatch.setenv("GROK_HOOK_EVENT", "x")
     monkeypatch.setattr(unbound, "_grok_mcp_config_files", lambda roots: [])
@@ -1128,6 +1151,13 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
         assert clear() == 1 and path.exists()  # rewritten by another tool
     path.write_text('command = "printf \\x1b[0m"\n')
     assert clear() == 0  # an admin's own
+    path.write_text('deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n')
+    assert clear() == 0
+    path.write_text('model = "x"\n' + ours)
+    edited = f'''cp() {{ command cp "$@"; echo 'a = 1' >> "{path}"; }}\n'''  # an admin saves meanwhile
+    function = edited + function
+    assert clear() == 1 and "a = 1" in path.read_text()
+    function = function.removeprefix(edited)
     (tmp_path / "victim").write_text("keep")
     (tmp_path / "managed_config.toml.unbound").symlink_to(tmp_path / "victim")
     path.write_text('model = "x"\n' + ours)

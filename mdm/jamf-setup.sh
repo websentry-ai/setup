@@ -92,15 +92,18 @@ clear_with_binary() {
 # Grok keeps running our entries after the binary they call is gone, so take them out without it.
 # Fails when they are still there, or could be, escaped. Same markers as cursor/mdm/setup.py.
 remove_grok_block() {
-  local f="$1" rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^[^#]*(cursor/hooks/unbound\.py|unbound.*hook.*cursor|\\[uUx].*hook.*cursor)'
+  local f="$1" before rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^[^#]*(command.*cursor/hooks/unbound\.py|(unbound|\\[uUx]).*hook.*cursor)'
   { [[ -f "$f" ]] && grep -qiE "$ours" "$f"; } || return 0
   [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1
-  rest="$(awk '/^# >>> unbound cursor hooks/{s=1;b++} !s{print} /^# <<< unbound cursor hooks/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' "$f")" || return 1
-  if [[ "$rest" == *[![:space:]]* ]]; then  # through a copy, so a failed write leaves the admin's file whole
-    tmp="$(mktemp "$f.XXXXXX")" || return 1
-    { cp -p "$f" "$tmp" && printf '%s\n' "$rest" > "$tmp" && mv -f "$tmp" "$f"; } || { rm -f "$tmp"; return 1; }
+  before="$(cat "$f")" || return 1
+  rest="$(awk '/^# >>> unbound cursor hooks/{s=1;b++} !s{print} /^# <<< unbound cursor hooks/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' <<<"$before")" || return 1
+  # Through a copy, so a failed write leaves the admin's file whole, and not over an edit made meanwhile.
+  tmp="$(mktemp "$f.XXXXXX")" || return 1
+  { cp -p "$f" "$tmp" && printf '%s\n' "$rest" > "$tmp" && [[ "$(cat "$f")" == "$before" ]]; } || { rm -f "$tmp"; return 1; }
+  if [[ "$rest" == *[![:space:]]* ]]; then
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
   else
-    rm -f "$f" || return 1
+    rm -f "$tmp" "$f" || return 1
   fi
   ! grep -qisE "$ours" "$f"
 }
@@ -121,13 +124,13 @@ if is_clear_token "${8:-}"; then
   else
     echo "binary unavailable or failed; removing runtime files only"
   fi
+  launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true
+  rm -f "/Library/LaunchDaemons/${DAEMON_LABEL}.plist" /etc/newsyslog.d/ai.getunbound.conf
   # Also after a successful clear: an older binary doesn't know about this block.
   if ! remove_grok_block "$GROK_CONFIG"; then
     echo "Unbound's hooks may still be in $GROK_CONFIG; keeping the runtime they call" >&2
     exit 1
   fi
-  launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true
-  rm -f "/Library/LaunchDaemons/${DAEMON_LABEL}.plist" /etc/newsyslog.d/ai.getunbound.conf
   rm -rf "$PREFIX"
   pkgutil --forget "$PKG_ID" >/dev/null 2>&1 || true
   echo "UNBOUND_CLEAR_OK"

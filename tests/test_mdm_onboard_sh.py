@@ -394,3 +394,12 @@ def test_jamf_parameter_5_holding_anything_else_is_the_baseline(sandbox, old_val
 
 def test_the_old_include_cowork_flag_is_accepted_and_dropped(sandbox):
     assert _setup_argv(sandbox, "--include-cowork", "--api-key", "K") == BASELINE_ARGV
+
+
+def test_a_clear_that_keeps_the_runtime_still_stops_the_daemon(tmp_path):
+    sandbox = Sandbox(tmp_path)
+    _write_exec(sandbox.bin / "launchctl", '#!/bin/bash\necho "$1" >> "$SANDBOX/launchctl.log"\n')
+    Path(f"{sandbox.prefix}-grok.toml").write_text("# >>> unbound cursor hooks\n")  # its end is missing
+    result = sandbox.run("--clear")
+    assert result.returncode == 1 and sandbox.prefix.exists()
+    assert "bootout" in (tmp_path / "launchctl.log").read_text()

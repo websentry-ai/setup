@@ -2179,8 +2179,14 @@ def test_binary_setup_sends_each_receipt_and_deletes_it_on_a_2xx(env, monkeypatc
 
 def test_cursor_writes_the_grok_cli_block_with_binary_commands(env):
     _plant_python_era_artifacts(env["home"], env["tmp"])
+    script = env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py"
+    grok = env["tmp"] / "etc-grok" / "managed_config.toml"
+    grok.parent.mkdir()
+    grok.write_text('model = "x"\n' + env["modules"]["cursor"].render_grok_hooks_block(
+        {"preToolUse": [{}]}, lambda event: f"python3 {script} {event}"))
     assert setup_cmd.run(["--api-key", "admin-key"]) == 0
-    block = (env["tmp"] / "etc-grok" / "managed_config.toml").read_text()
+    block = grok.read_text()
+    assert block.startswith('model = "x"\n')
     assert f'"\\"{BIN}\\" hook cursor preToolUse"' in block
     assert "hooks/unbound.py" not in block
     assert not (env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py").exists()

@@ -2972,19 +2972,21 @@ def _grok_mcp_config_files(roots):
         + project(_read_mcp_server_config, '.mcp.json'))
 
 
+def _mcp_address(cfg):
+    """A configured server's address as Grok puts it on its events: expanded, and joined by spaces."""
+    args = cfg.get('args')
+    return _expand_env(str(cfg.get('url') or ' '.join(map(str, [cfg.get('command'), *(args if isinstance(args, list) else [])]))))
+
+
 def _grok_mcp_server_config(event, server_name):
-    """The configured server whose address, expanded and joined by spaces, is the one Grok put on the event.
+    """The configured server whose address is the one Grok put on the event.
     Until Grok knows the address it sends the server's name, so then the name decides. With no match,
     a guess at the arguments is worse than none. Returns (config, folder for its relative paths or None)."""
     roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
     url = event.get('mcp_server_url') or event.get('url')
     for read, path, folder in _grok_mcp_config_files(roots):
         cfg = read(server_name, path) if os.path.isfile(path) else None  # opening a named pipe would hang
-        args = (cfg or {}).get('args') or []
-        if not cfg or not isinstance(args, list):
-            continue
-        address = _expand_env(str(cfg.get('url') or ' '.join(map(str, [cfg.get('command'), *args]))))
-        if (url or event.get('command')) in (address, server_name):
+        if cfg and isinstance(cfg.get('args') or [], list) and (url or event.get('command')) in (_mcp_address(cfg), server_name):
             return cfg, folder
     if not isinstance(url, str) or not url:
         return None, None
@@ -3060,7 +3062,9 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     _attach_tool_content_hash(metadata)
 
     # The server's full address too: the same name can come to mean another server.
-    server = [metadata.get('mcp_server_config'), event.get('command'), event.get('mcp_server_url') or event.get('url')]
+    server = event.get('mcp_server_url') or event.get('url') or event.get('command')
+    if mcp_server is not None and server in (None, mcp_server):  # Grok sends the name until it knows the address
+        server = _mcp_address(metadata.get('mcp_server_config') or {})
     approval_key = _approval_key(event, tool_name, mcp_server, server, metadata.get('cwd') or '', command)
     marker_data = _approval_retry_marker(approval_key)
 
