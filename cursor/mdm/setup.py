@@ -981,9 +981,9 @@ def _replace_text(path: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if os.name != "nt":
+                os.fchmod(f.fileno(), GROK_CONFIG_MODE)
             f.write(text)
-        if os.name != "nt":
-            os.chmod(tmp, GROK_CONFIG_MODE)
         os.replace(tmp, path)
     except BaseException:
         if os.path.lexists(tmp):
@@ -999,8 +999,8 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
         for entry in entries:
             lines.append(f"[[hooks.{event}]]")
             lines.append(f"command = {json.dumps(command_for(event), ensure_ascii=False)}")
-            if isinstance(entry.get("timeout"), int):
-                lines.append(f"timeout = {entry['timeout']}")
+            if isinstance(entry.get("timeout"), int):  # hooks.json holds milliseconds; Grok reads seconds
+                lines.append(f"timeout = {-(-entry['timeout'] // 1000)}")
     lines.append(GROK_HOOKS_END)
     return "\n".join(lines) + "\n"
 
@@ -1034,8 +1034,12 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         if new != old:
             _check_unchanged(path, raw)
             _replace_text(path, new)
-        elif os.name != "nt":
-            os.chmod(path, GROK_CONFIG_MODE)
+        elif os.name != "nt":  # through a no-follow descriptor, so a link swapped in meanwhile isn't chmodded
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                os.fchmod(fd, GROK_CONFIG_MODE)
+            finally:
+                os.close(fd)
         if os.name != "nt" and os.geteuid() == 0:  # a user who owned either could still edit our block
             os.lchown(path.parent, 0, 0)
             os.lchown(path, 0, 0)
@@ -1051,6 +1055,9 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     path = path or get_grok_managed_config()
     if path is None or not path.exists() or path.is_symlink():  # we never write through a link
         return True
+    if path.parent.is_symlink():
+        print(f"Failed to clear Grok CLI hooks from {path}: its folder is a link")
+        return False
     try:
         raw = _read_config(path)
         if raw is None or GROK_HOOKS_BEGIN.encode() not in raw:  # nothing of ours, whatever the encoding
@@ -1137,7 +1144,9 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     except Exception as e:
         print(f"⚠️  Could not write the Grok CLI hooks: hooks.json did not parse ({e})")
         return False, hooks_changed
-    if not write_grok_managed_hooks(cursor_hooks, lambda _event: shlex.quote(str(script_path))):
+    # The event as an argument (the script ignores it) keeps each command distinct: Grok skips an entry whose
+    # command another hook already runs.
+    if not write_grok_managed_hooks(cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {event}"):
         if hooks_changed:  # Cursor's hooks are in place; a later run sees hooks.json unchanged and wouldn't restart
             restart_cursor()
         return False, hooks_changed

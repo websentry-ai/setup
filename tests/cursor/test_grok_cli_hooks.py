@@ -40,7 +40,9 @@ def test_block_mirrors_every_hooks_json_entry_with_its_timeout():
     parsed = _entries(mdm.render_grok_hooks_block(HOOKS, _quoted))
     assert set(parsed) == set(HOOKS)
     for event, entries in HOOKS.items():
-        assert [e.get("timeout") for e in parsed[event]] == [e.get("timeout") for e in entries]
+        # hooks.json holds milliseconds, Grok reads seconds: 15000 must become 15, not about four hours.
+        assert [e.get("timeout") for e in parsed[event]] == [
+            e["timeout"] // 1000 if "timeout" in e else None for e in entries]
         # Cursor's own entry shape: command straight under the event, no inner `hooks` list.
         assert all(set(e) <= {"command", "timeout"} for e in parsed[event])
 
@@ -56,7 +58,7 @@ def test_commands_are_absolute_and_shell_quoted():
 def test_binary_commands_render_as_valid_toml():
     cmd = '"/usr/local/bin/unbound-hook" hook cursor preToolUse'
     parsed = _entries(mdm.render_grok_hooks_block({"preToolUse": [{"timeout": 15000}]}, lambda ev: cmd))
-    assert parsed == {"preToolUse": [{"command": cmd, "timeout": 15000}]}
+    assert parsed == {"preToolUse": [{"command": cmd, "timeout": 15}]}
 
 
 # --- write / remove ---------------------------------------------------------
@@ -143,7 +145,9 @@ def test_mdm_setup_hooks_writes_grok_entries_for_the_enterprise_script(tmp_path,
     assert ok
     parsed = _entries(grok.read_text())
     script = enterprise / "hooks" / "unbound.py"
-    assert {e["command"] for entries in parsed.values() for e in entries} == {shlex.quote(str(script))}
+    # One distinct command per event, or Grok would skip entries that share a command within a step.
+    for event, entries in parsed.items():
+        assert [shlex.split(e["command"]) for e in entries] == [[str(script), event]] * len(entries)
     assert set(parsed) == set(HOOKS)
 
 
