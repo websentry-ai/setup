@@ -855,8 +855,10 @@ def load_existing_logs():
                         continue
                     if isinstance(entry, dict) and isinstance(entry.get('event', {}), dict):
                         logs.append(entry)
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as e:
+        log_error(f"Could not read the audit log: {e}")
     return logs
 
 
@@ -872,8 +874,8 @@ def append_to_audit_log(event_data):
     try:
         with open(AUDIT_LOG, 'a', encoding='utf-8') as f:
             f.write(json.dumps(event_data) + '\n')
-    except OSError:
-        pass
+    except OSError as e:
+        log_error(f"Could not write the audit log: {e}")
 
 
 def handle_deny_and_exit(response):

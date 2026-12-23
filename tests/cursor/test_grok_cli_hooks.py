@@ -278,7 +278,7 @@ def test_a_new_file_is_world_readable(tmp_path):
     assert oct(path.stat().st_mode & 0o777) == oct(0o644)
 
 
-@pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
+@pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -630,3 +630,23 @@ def test_a_damaged_approval_marker_counts_as_none(monkeypatch, tmp_path, damage)
     marker.write_bytes(damage)
     monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", marker)
     assert unbound._is_approval_retry("Read:/w/.env") is False
+
+
+def test_a_block_missing_its_begin_marker_is_left_alone_and_reported(tmp_path):
+    """Its entries still run our script, so clear must not call that clean."""
+    path = tmp_path / "managed_config.toml"
+    text = mdm.render_grok_hooks_block(HOOKS, _quoted).replace(mdm.GROK_HOOKS_BEGIN + "\n", "")
+    path.write_text(text)
+    assert mdm.remove_grok_managed_hooks(path) is False
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert path.read_text() == text
+
+
+def test_a_log_that_cannot_be_used_is_reported(run, monkeypatch):
+    errors = []
+    monkeypatch.setattr(unbound, "log_error", lambda m, *a: errors.append(m))
+    assert unbound.load_existing_logs() == [] and errors == []  # no log yet is normal
+    unbound.AUDIT_LOG.mkdir()
+    unbound.append_to_audit_log({})
+    unbound.load_existing_logs()
+    assert len(errors) == 2

@@ -1029,8 +1029,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         raw = _read_config(path)
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
-        if rest == old and GROK_HOOKS_BEGIN in old:
-            raise ValueError("our block there has no end marker")
+        if rest == old and (GROK_HOOKS_BEGIN in old or GROK_HOOKS_END in old):
+            raise ValueError("our block there is missing a marker")
         rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if not _parses_as_toml(new, rest):
@@ -1071,12 +1071,13 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
         return not ours
     try:
         raw = _read_config(path)
-        if raw is None or GROK_HOOKS_BEGIN.encode() not in raw:  # nothing of ours, whatever the encoding
+        # Nothing of ours, whatever the encoding.
+        if raw is None or (GROK_HOOKS_BEGIN.encode() not in raw and GROK_HOOKS_END.encode() not in raw):
             return True
         old = raw.decode("utf-8")
         rest = _strip_grok_hooks_block(old)
         if rest == old:
-            raise ValueError("our block there has no end marker")
+            raise ValueError("our block there is missing a marker")
         _check_unchanged(path, raw)
         if rest.strip():
             _replace_text(path, rest.rstrip() + "\n")
@@ -1123,7 +1124,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         with open(temp_hooks_json, 'r', encoding='utf-8') as f:
             new_hooks_content = f.read()
         cursor_hooks = json.loads(new_hooks_content)["hooks"]  # a bad download must not replace a working file
-        if not cursor_hooks or not all(e["command"] for entries in cursor_hooks.values() for e in entries):
+        if not any(cursor_hooks.values()) or not all(e["command"] for entries in cursor_hooks.values() for e in entries):
             raise ValueError("it registers no hooks")
         hooks_changed = compare_hooks_json(hooks_json, new_hooks_content)
         hooks_json.parent.mkdir(parents=True, exist_ok=True)
