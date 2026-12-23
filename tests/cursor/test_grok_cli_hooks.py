@@ -572,17 +572,37 @@ def test_a_blocked_prompt_gives_grok_its_reason(run, monkeypatch):
     assert run(event, grok=False)[::2] == (2, "")
 
 
-@pytest.mark.parametrize("grok", [True, False])
-def test_another_sessions_log_trim_keeps_this_sessions_turn(run, monkeypatch, grok):
-    """Grok places blank-id tool events by their prompt, so a trim must not drop it."""
-    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {})
-    for conv, gen in (("a", "g1"), ("b", "g2")):
-        run({"hook_event_name": "beforeSubmitPrompt", "prompt": "hi", "conversation_id": conv, "generation_id": gen}, grok=grok)
-    for _ in range(unbound.AUDIT_LOG_TOTAL_LIMIT):
-        unbound.append_to_audit_log({"event": {"hook_event_name": "afterShellExecution", "conversation_id": "b", "generation_id": "g2"}})
-    unbound.cleanup_old_logs()
-    assert unbound._latest_generation_id("a") == ("g1" if grok else None)  # Cursor's trim is unchanged
-    assert unbound._latest_generation_id("b") == "g2"
+def _log(conv, gen, name="afterShellExecution"):
+    unbound.append_to_audit_log({"event": {"hook_event_name": name, "conversation_id": conv, "generation_id": gen, "prompt": "hi"}})
+
+
+def test_a_trim_keeps_every_open_sessions_latest_prompt_and_stays_capped(run):
+    """Grok places blank-id tool events by their prompt, whichever client or session does the trim."""
+    _log("a", "old", "beforeSubmitPrompt")
+    for i in range(unbound.KEPT_PROMPTS + 5):
+        _log(f"short{i}", "g", "beforeSubmitPrompt")
+    _log("a", "new", "beforeSubmitPrompt")
+    _log("b", "g2", "beforeSubmitPrompt")
+    for _ in range(3):
+        for _ in range(unbound.AUDIT_LOG_TOTAL_LIMIT):
+            _log("b", "g2")
+        unbound.cleanup_old_logs()
+        assert len(unbound.load_existing_logs()) <= unbound.AUDIT_LOG_TOTAL_LIMIT + unbound.KEPT_PROMPTS
+        assert (unbound._latest_generation_id("a"), unbound._latest_generation_id("b")) == ("new", "g2")
+
+
+def test_a_subagent_without_a_prompt_still_has_a_turn_key(run, monkeypatch):
+    """Without one, a skill policy that denies once per turn would deny every retry."""
+    seen = []
+    monkeypatch.setattr(unbound, "process_pre_tool_use_execution", lambda e, *a, **k: seen.append(unbound._skill_policy_turn_key(e)) or {})
+    run({"hook_event_name": "beforeShellExecution", "conversation_id": "child", "generation_id": "", "command": "ls"})
+    assert seen == ["child:child"]
+
+
+def test_the_text_of_a_read_never_reaches_the_log_through_post_tool_use(run):
+    """Grok runs postToolUse with the text even after we denied the read."""
+    run({"hook_event_name": "postToolUse", "conversation_id": "c", "tool_name": "Read", "tool_output": "TOKEN=hunter2"})
+    assert "hunter2" not in unbound.AUDIT_LOG.read_text()
 
 
 @pytest.mark.parametrize("breakage", ["bad bytes", "unreadable"])

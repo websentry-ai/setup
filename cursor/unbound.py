@@ -101,7 +101,7 @@ POLICY_CHECK_FAILURE_DEFAULT = 'allow'
 POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
-GROK_KEPT_PROMPTS = 20
+KEPT_PROMPTS = 20
 
 # Ensure log directory exists
 try:
@@ -10524,8 +10524,8 @@ def cleanup_interrupted_requests(logs, current_conversation_id, current_generati
 
 def cleanup_old_logs():
     """
-    Manage log file size by removing old generation_ids when log count exceeds 50.
-    Keeps only the most recent generation_id's entries to ensure current request is safe.
+    Trim the log once it passes AUDIT_LOG_TOTAL_LIMIT entries, to the newest conversation's last
+    entries plus the latest prompt of each other recent one.
     """
     
     logs = load_existing_logs()
@@ -10543,22 +10543,19 @@ def cleanup_old_logs():
             conversation_order.append(conv_id)
             seen_conversations.add(conv_id)
 
+    recent = logs
     if len(conversation_order) > 1:
-        most_recent_conv_id = conversation_order[-1]
-        kept_logs = [
-            log for log in logs
-            if log.get('event', {}).get('conversation_id') == most_recent_conv_id
-        ]
-        if _in_grok_cli():  # other open sessions still need their prompt to place their tool events
-            prompts = {
-                log['event']['conversation_id']: log for log in logs
-                if log.get('event', {}).get('hook_event_name') == 'beforeSubmitPrompt'
-                and log['event'].get('conversation_id') not in (None, most_recent_conv_id)
-            }
-            kept_logs = list(prompts.values())[-GROK_KEPT_PROMPTS:] + kept_logs
-        save_logs(kept_logs)
-    elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
-        save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])
+        recent = [log for log in logs if log.get('event', {}).get('conversation_id') == conversation_order[-1]]
+    recent = recent[-AUDIT_LOG_TOTAL_LIMIT:]
+
+    # Open sessions still need their latest prompt: the Grok CLI's tool events are placed by it.
+    prompts = {}
+    for log in logs:
+        event = log.get('event', {})
+        if event.get('hook_event_name') == 'beforeSubmitPrompt':
+            prompts.pop(event.get('conversation_id'), None)  # re-insert, so the order is by latest prompt
+            prompts[event.get('conversation_id')] = log
+    save_logs([log for log in list(prompts.values())[-KEPT_PROMPTS:] if log not in recent] + recent)
 
 
 def process_stop_event(generation_id, api_key=None):
@@ -11030,7 +11027,8 @@ def main():
             return
         conversation_id = event.get('conversation_id')
         if _in_grok_cli() and conversation_id and not event.get('generation_id'):
-            event['generation_id'] = _latest_generation_id(conversation_id)
+            # A subagent has no prompt; its own id still lets once-per-turn checks work.
+            event['generation_id'] = _latest_generation_id(conversation_id) or conversation_id
         generation_id = event.get('generation_id')
 
         # The Grok CLI has no preToolUse for reads; a deny here withholds the text instead.
@@ -11089,6 +11087,9 @@ def main():
                 }
                 _emit(json.dumps(cursor_response))
                 handle_deny_and_exit(cursor_response)
+
+        if hook_event_name == 'postToolUse' and event.get('tool_name') == 'Read' and _in_grok_cli():
+            event.pop('tool_output', None)  # Grok still sends the text of a read we denied
 
         # Create log entry with timestamp
         timestamp = datetime.now().astimezone().isoformat().replace('+00:00', 'Z')
