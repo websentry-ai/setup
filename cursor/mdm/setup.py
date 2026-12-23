@@ -1063,7 +1063,8 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
         try:
             fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             with os.fdopen(fd, "rb") as f:
-                ours = stat.S_ISREG(os.fstat(f.fileno()).st_mode) and GROK_HOOKS_BEGIN.encode() in f.read()
+                text = f.read() if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
+            ours = GROK_HOOKS_BEGIN.encode() in text or GROK_HOOKS_END.encode() in text
         except OSError:
             ours = False
         if ours:
@@ -1124,7 +1125,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         with open(temp_hooks_json, 'r', encoding='utf-8') as f:
             new_hooks_content = f.read()
         cursor_hooks = json.loads(new_hooks_content)["hooks"]  # a bad download must not replace a working file
-        if not any(cursor_hooks.values()) or not all(e["command"] for entries in cursor_hooks.values() for e in entries):
+        commands = [e["command"] for entries in cursor_hooks.values() for e in entries]
+        if not commands or not all(isinstance(c, str) and c.strip() for c in commands):
             raise ValueError("it registers no hooks")
         hooks_changed = compare_hooks_json(hooks_json, new_hooks_content)
         hooks_json.parent.mkdir(parents=True, exist_ok=True)

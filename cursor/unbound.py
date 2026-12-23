@@ -3820,6 +3820,7 @@ def _repo_gate_report(gate, block_policies, context):
                 'decision': 'BLOCK',
                 # Same value as the label above: the incidents page reads this one.
                 'agent': app_label,
+                'client_brand': _client_brand,
                 'tool_name': context.get('tool_name'),
                 # Repeats conversation_id above: the analytics row digests this one.
                 'session_id': context.get('session_id'),

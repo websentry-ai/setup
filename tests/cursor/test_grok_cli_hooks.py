@@ -278,7 +278,7 @@ def test_a_new_file_is_world_readable(tmp_path):
     assert oct(path.stat().st_mode & 0o777) == oct(0o644)
 
 
-@pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
+@pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -502,6 +502,8 @@ def test_clear_behind_a_linked_folder_fails_only_when_our_block_is_there(tmp_pat
 def run(monkeypatch, tmp_path, capsys):
     """Send one event through main(); returns (exit code, stdout, stderr, gateway requests)."""
     monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "agent-audit.log")
+    monkeypatch.setattr(unbound, "ERROR_LOG", tmp_path / "error.log")
+    monkeypatch.setattr(unbound, "report_error_to_gateway", lambda *a, **k: None)
     monkeypatch.setattr(unbound, "SKILL_POLICY_STATE_ROOT", tmp_path / "state")
     monkeypatch.setattr(unbound, "get_api_key", lambda: "key")
     monkeypatch.setattr(unbound, "load_policy_cache", lambda: {"tools_to_check": ["Read"]})
@@ -639,7 +641,20 @@ def test_a_block_missing_its_begin_marker_is_left_alone_and_reported(tmp_path):
     path.write_text(text)
     assert mdm.remove_grok_managed_hooks(path) is False
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    link = tmp_path / "link.toml"
+    link.symlink_to(path)
+    assert mdm.remove_grok_managed_hooks(link) is False
     assert path.read_text() == text
+
+
+def test_a_repository_block_carries_the_brand(monkeypatch):
+    posted = []
+    monkeypatch.setattr(unbound, "_client_brand", "grok-cli")
+    monkeypatch.setattr(unbound, "_cached_api_key", "key")
+    monkeypatch.setattr(unbound, "_repo_gate_incident_ordinal", lambda: 1)
+    monkeypatch.setattr(unbound, "_repo_gate_post", lambda body, key: posted.append(json.loads(body)))
+    unbound._repo_gate_report({"decision": "deny", "repo": "a/b"}, [{"id": 1}], {"app_label": "cursor"})
+    assert [(p["repo_gate"]["client_brand"], p["unbound_app_label"]) for p in posted] == [("grok-cli", "cursor")]
 
 
 def test_a_log_that_cannot_be_used_is_reported(run, monkeypatch):
