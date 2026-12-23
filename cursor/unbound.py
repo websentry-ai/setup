@@ -727,7 +727,7 @@ def _read_policy_cache_raw():
         with open(POLICY_CACHE_FILE, 'r', encoding='utf-8') as f:
             cache = json.loads(f.read())
         return cache if isinstance(cache, dict) else None
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):  # bad JSON or bad bytes
         return None
 
 
@@ -879,12 +879,21 @@ def save_logs(logs):
 
 @contextlib.contextmanager
 def _audit_log_lock():
-    """Keeps an append from landing between another hook's read and rewrite of the log. Best effort: no lock on Windows."""
+    """Keeps an append from landing between another hook's read and rewrite of the log.
+    Best effort: no lock on Windows, and a stuck holder is waited on for two seconds, never until the hook times out."""
     lock = None
     try:
         import fcntl
         lock = open(AUDIT_LOG.with_name(AUDIT_LOG.name + '.lock'), 'a')
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.02)
     except (ImportError, OSError):
         pass
     try:
@@ -1053,16 +1062,17 @@ def send_to_hook_api(request_body, api_key):
 _APPROVAL_MARKER_FILE = LOG_DIR / ".approval_pending"
 
 
-def _is_approval_retry(command):
-    """True if a marker exists for this exact command and is fresh."""
+def _approval_retry_marker(command):
+    """The marker if it is for this exact command and fresh, else None. Read once, so another
+    conversation can't swap in its own approval between the check and the use."""
     try:
-        if not _APPROVAL_MARKER_FILE.exists():
-            return False
         data = json.loads(_APPROVAL_MARKER_FILE.read_text())
         cmd_hash = hashlib.sha256(command.encode()).hexdigest()[:16]
-        return data.get('cmd') == cmd_hash and (time.time() - data.get('ts', 0)) < APPROVAL_TIMEOUT
+        if data.get('cmd') == cmd_hash and (time.time() - data.get('ts', 0)) < APPROVAL_TIMEOUT:
+            return data
     except (OSError, ValueError, AttributeError, TypeError):  # a damaged marker counts as none
-        return False
+        pass
+    return None
 
 
 def _set_approval_marker(command, policy_ids, application_id, request_id='', escalated_admin_contact='', unbound_trace_id=''):
@@ -1080,15 +1090,6 @@ def _set_approval_marker(command, policy_ids, application_id, request_id='', esc
         _APPROVAL_MARKER_FILE.write_text(json.dumps(data))
     except OSError:  # a sandbox can forbid it; the call must still be held
         pass
-
-
-def _get_approval_marker_data():
-    try:
-        if _APPROVAL_MARKER_FILE.exists():
-            return json.loads(_APPROVAL_MARKER_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
-        pass
-    return None
 
 
 def _clear_approval_marker():
@@ -1573,7 +1574,7 @@ def _evaluate_pre_tool_use_policies(event, api_key):
         metadata['file_path'] = file_path
 
     approval_key = f"{conversation_id}:{tool_name}:{file_path}"  # an approval is for the conversation that asked
-    is_retry = _is_approval_retry(approval_key)
+    marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
         'conversation_id': conversation_id,
@@ -1597,39 +1598,37 @@ def _evaluate_pre_tool_use_policies(event, api_key):
     if device:
         request_body['pre_tool_use_data']['os'] = device
 
-    if not is_retry:
+    if not marker_data:
         request_body['first_approval_check'] = True
 
-    if is_retry:
-        marker_data = _get_approval_marker_data()
-        if marker_data:
-            policy_ids = marker_data.get('policyIds', [])
-            application_id = marker_data.get('applicationId', '')
-            request_id = marker_data.get('requestId', '')
-            unbound_trace_id = marker_data.get('unboundTraceId')
-            footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
-            _clear_approval_marker()
-            result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
+    if marker_data:
+        policy_ids = marker_data.get('policyIds', [])
+        application_id = marker_data.get('applicationId', '')
+        request_id = marker_data.get('requestId', '')
+        unbound_trace_id = marker_data.get('unboundTraceId')
+        footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
+        _clear_approval_marker()
+        result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
-            if result == 'approved':
-                return {}
-            elif result == 'deny':
-                return {
-                    'permission': 'deny',
-                    'user_message': 'Blocked by organization policy. This action was denied via Slack.' + footer,
-                    'agent_message': 'This action was denied by an organization security policy. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. Inform the user and stop.',
-                }
+        if result == 'approved':
+            return {}
+        elif result == 'deny':
+            return {
+                'permission': 'deny',
+                'user_message': 'Blocked by organization policy. This action was denied via Slack.' + footer,
+                'agent_message': 'This action was denied by an organization security policy. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. Inform the user and stop.',
+            }
+        else:
+            admin_contact = marker_data.get('escalatedAdminContact', '') or ''
+            if admin_contact:
+                timeout_user_message = f'Blocked by organization policy. Approval request timed out — ask {admin_contact} to check Slack and retry.'
             else:
-                admin_contact = marker_data.get('escalatedAdminContact', '') or ''
-                if admin_contact:
-                    timeout_user_message = f'Blocked by organization policy. Approval request timed out — ask {admin_contact} to check Slack and retry.'
-                else:
-                    timeout_user_message = 'Blocked by organization policy. Approval request timed out — check your Slack DMs and retry.'
-                return {
-                    'permission': 'deny',
-                    'user_message': timeout_user_message + footer,
-                    'agent_message': 'This action was blocked by an organization security policy that requires approval. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. The user must approve via Slack and retry.',
-                }
+                timeout_user_message = 'Blocked by organization policy. Approval request timed out — check your Slack DMs and retry.'
+            return {
+                'permission': 'deny',
+                'user_message': timeout_user_message + footer,
+                'agent_message': 'This action was blocked by an organization security policy that requires approval. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. The user must approve via Slack and retry.',
+            }
 
     if need_pull_policies:
         request_body['pull_policies'] = True
@@ -2895,29 +2894,32 @@ def _grok_configured_server(server_name, config_path):
         return None
 
 
+def _expand_env(text):
+    """`${VAR}`, `${VAR:-default}` and Cursor's `${env:VAR}`, as Grok expands them at launch."""
+    return re.sub(r'\$\{(?:env:)?(\w+)(?::-([^}]*))?\}',
+                  lambda m: os.environ.get(m[1]) or (m[0] if m[2] is None else m[2]), text)
+
+
 def _grok_mcp_server_config(event, server_name):
     """The Grok CLI has its own server list, so trust the address it puts on the event over any file.
-    The launch command arrives joined by spaces, so a configured server that joins to the same text
-    gives the real arguments. It is just the name when Grok has no config for the server."""
+    The launch command arrives expanded and joined by spaces, so report the configured server that
+    launches as that text, placeholders and all. With no match, no identity beats a guessed one.
+    Returns (config, workspace root for its relative paths or None)."""
+    roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
     url, command = event.get('mcp_server_url') or event.get('url'), event.get('command')
     if isinstance(url, str) and url:
-        return {'url': url}
-    if not isinstance(command, str) or not command.strip():
-        return None
-    bases = [Path(r) for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r] + [Path.home()]
-    for base in bases:
-        for read, path in ((_grok_configured_server, base / '.grok' / 'config.toml'),
-                           (_read_mcp_server_config, base / '.cursor' / 'mcp.json')):
-            cfg = read(server_name, path) if path.is_file() else None  # opening a named pipe would hang
+        return {'url': url}, None
+    first_root = next(iter(roots), None)
+    grok_home = Path(os.environ.get('GROK_HOME') or Path.home() / '.grok')
+    places = [(Path(root) / '.grok', Path(root) / '.cursor', root) for root in roots]
+    for grok_dir, cursor_dir, root in places + [(grok_home, Path.home() / '.cursor', first_root)]:
+        for read, path in ((_grok_configured_server, grok_dir / 'config.toml'),
+                           (_read_mcp_server_config, cursor_dir / 'mcp.json')):
+            cfg = read(server_name, path) if os.path.isfile(path) else None  # opening a named pipe would hang
             args = (cfg or {}).get('args') or []
-            if cfg and isinstance(args, list) and ' '.join(map(str, [cfg.get('command'), *args])) == command:
-                return cfg
-    program, *args = command.split()
-    if command == server_name:
-        return None
-    if any(p.startswith('/') and not os.path.exists(p) for p in [program, *args]):
-        return None  # a path with a space in it, most likely; no identity beats a wrong one
-    return {'command': program, 'args': args} if args else {'command': program}
+            if cfg and isinstance(args, list) and _expand_env(' '.join(map(str, [cfg.get('command'), *args]))) == command:
+                return cfg, root
+    return None, None
 
 
 def _cursor_mcp_server_config(event, server_name):
@@ -2926,7 +2928,7 @@ def _cursor_mcp_server_config(event, server_name):
     identified by the URL on the event. Returns (config, workspace root or None)."""
     roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
     if _in_grok_cli():
-        return _grok_mcp_server_config(event, server_name), next(iter(roots), None)
+        return _grok_mcp_server_config(event, server_name)
     for root in roots:
         cfg = _read_mcp_server_config(server_name, Path(root) / '.cursor' / 'mcp.json')
         if cfg:
@@ -2966,6 +2968,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     _attach_installed_skill_facts(metadata, event)
     if mcp_server is not None:
         metadata['mcp_server'] = mcp_server
+        if _in_grok_cli():
+            metadata.pop('command', None)  # the expanded launch text, which can hold a secret
 
         server_cfg, root = _cursor_mcp_server_config(event, mcp_server)
         if server_cfg:
@@ -2978,7 +2982,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     _attach_tool_content_hash(metadata)
 
     approval_key = f"{conversation_id}:{tool_name}:{command}"  # an approval is for the conversation that asked
-    is_retry = _is_approval_retry(approval_key)
+    marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
         'conversation_id': conversation_id,
@@ -3004,40 +3008,38 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     if device:
         request_body['pre_tool_use_data']['os'] = device
 
-    if not is_retry:
+    if not marker_data:
         request_body['first_approval_check'] = True
 
     # On retry, skip the gateway call — use cached IDs from the marker and poll.
-    if is_retry:
-        marker_data = _get_approval_marker_data()
-        if marker_data:
-            policy_ids = marker_data.get('policyIds', [])
-            application_id = marker_data.get('applicationId', '')
-            request_id = marker_data.get('requestId', '')
-            unbound_trace_id = marker_data.get('unboundTraceId')
-            footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
-            _clear_approval_marker()
-            result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
+    if marker_data:
+        policy_ids = marker_data.get('policyIds', [])
+        application_id = marker_data.get('applicationId', '')
+        request_id = marker_data.get('requestId', '')
+        unbound_trace_id = marker_data.get('unboundTraceId')
+        footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
+        _clear_approval_marker()
+        result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
-            if result == 'approved':
-                return {}
-            elif result == 'deny':
-                return {
-                    'permission': 'deny',
-                    'user_message': 'Blocked by organization policy. This command was denied via Slack.' + footer,
-                    'agent_message': 'This command was denied by an organization security policy. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. Inform the user and stop.',
-                }
+        if result == 'approved':
+            return {}
+        elif result == 'deny':
+            return {
+                'permission': 'deny',
+                'user_message': 'Blocked by organization policy. This command was denied via Slack.' + footer,
+                'agent_message': 'This command was denied by an organization security policy. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. Inform the user and stop.',
+            }
+        else:
+            admin_contact = marker_data.get('escalatedAdminContact', '') or ''
+            if admin_contact:
+                timeout_user_message = f'Blocked by organization policy. Approval request timed out — ask {admin_contact} to check Slack and retry the command.'
             else:
-                admin_contact = marker_data.get('escalatedAdminContact', '') or ''
-                if admin_contact:
-                    timeout_user_message = f'Blocked by organization policy. Approval request timed out — ask {admin_contact} to check Slack and retry the command.'
-                else:
-                    timeout_user_message = 'Blocked by organization policy. Approval request timed out — check your Slack DMs and retry the command.'
-                return {
-                    'permission': 'deny',
-                    'user_message': timeout_user_message + footer,
-                    'agent_message': 'This command was blocked by an organization security policy that requires approval. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. The user must approve via Slack and retry.',
-                }
+                timeout_user_message = 'Blocked by organization policy. Approval request timed out — check your Slack DMs and retry the command.'
+            return {
+                'permission': 'deny',
+                'user_message': timeout_user_message + footer,
+                'agent_message': 'This command was blocked by an organization security policy that requires approval. Do not attempt to achieve the same result using alternative tools, file operations, or workarounds. The user must approve via Slack and retry.',
+            }
 
     if need_pull_policies:
         request_body['pull_policies'] = True
@@ -10438,7 +10440,7 @@ def build_llm_exchange(events, api_key=None):
             # The event's cwd is where the command actually ran; absolute
             # paths in the command and the workspace root are fallbacks.
             candidates = []
-            if isinstance(event.get('cwd'), str):
+            if event.get('cwd') and isinstance(event['cwd'], str):
                 candidates.append(event['cwd'])
             if isinstance(command, str):
                 candidates.extend(
@@ -10447,7 +10449,7 @@ def build_llm_exchange(events, api_key=None):
                 candidates.extend(
                     _git_path_opt_targets(command, event.get('cwd') or workspace_cwd)
                 )
-            if workspace_cwd and not isinstance(event.get('cwd'), str):
+            if workspace_cwd and not (event.get('cwd') and isinstance(event['cwd'], str)):
                 # The workspace stands in for an event that names no cwd, followed through the command's own cd: tried
                 # last, so a named path that is in no repository does not hide it.
                 ran_in = _next_shell_dir(command, workspace_cwd) if isinstance(command, str) else workspace_cwd
@@ -10571,6 +10573,8 @@ def send_to_api(exchange, api_key):
             log_error(f"API request failed: {error_msg}", 'api_call')
         except Exception as e:
             log_error(f"Exception in send_to_api: {str(e)}", 'api_call')
+            if _in_grok_cli() and isinstance(e, subprocess.TimeoutExpired):
+                break  # Grok holds the turn open until this hook exits
 
         if attempt < 2:
             time.sleep(0.5)
@@ -10639,8 +10643,8 @@ def _logged_within(log, seconds):
 
 def cleanup_old_logs():
     """
-    Trim the log once it passes AUDIT_LOG_TOTAL_LIMIT entries. Keeps the most recent conversation
-    and every turn from the last day that may not have been sent yet.
+    Trim the log once it passes AUDIT_LOG_TOTAL_LIMIT entries. Keeps the end of the most recent
+    conversation and every turn from the last day that may not have been sent yet.
     """
     
     logs = load_existing_logs()
@@ -10664,11 +10668,9 @@ def cleanup_old_logs():
         sent = {_turn_of(log) for log in logs
                 if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}
         unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, 24 * 3600)} - sent
-        kept_logs = [
-            log for log in logs
-            if log.get('event', {}).get('conversation_id') == most_recent_conv_id
-            or _turn_of(log) in unsent
-        ]
+        recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
+        recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
+        kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]
         save_logs(kept_logs)
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
         save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])

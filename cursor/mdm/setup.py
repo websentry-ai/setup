@@ -930,7 +930,7 @@ def get_grok_managed_config() -> Optional[Path]:
 def _holds_our_grok_hooks(raw: bytes) -> bool:
     """True when our markers or commands are there. A tool that rewrites the file can drop the marker comments."""
     return GROK_HOOKS_BEGIN.encode() in raw or GROK_HOOKS_END.encode() in raw or bool(
-        re.search(rb"(?im)^[^#\n]*command[\"']?\s*=.*(cursor/hooks/unbound\.py| hook cursor )", raw))
+        re.search(rb"(?im)^[^#\n]*(cursor/hooks/unbound\.py|\bhook cursor\b)", raw))
 
 
 def _strip_grok_hooks_block(text: str) -> str:
@@ -976,13 +976,16 @@ def _check_unchanged(path: Path, old: Optional[bytes]) -> None:
         raise ValueError("it changed while we were editing it; the next run retries")
 
 
-def _replace_text(path: Path, text: str) -> None:
-    """Swap in new text through a fresh temp file, readable by all and writable only by root."""
+def _replace_text(path: Path, text: str, like: Optional[os.stat_result] = None) -> None:
+    """Swap in new text through a fresh temp file, readable by all and writable only by root,
+    or with the group and read access of `like`."""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             if os.name != "nt":
-                os.fchmod(f.fileno(), GROK_CONFIG_MODE)
+                if like and like.st_gid != os.fstat(f.fileno()).st_gid:
+                    os.fchown(f.fileno(), -1, like.st_gid)
+                os.fchmod(f.fileno(), like.st_mode & GROK_CONFIG_MODE if like else GROK_CONFIG_MODE)
             f.write(text)
         os.replace(tmp, path)
     except BaseException:
@@ -1008,8 +1011,8 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
     return "\n".join(lines) + "\n"
 
 
-# Grok reads its admin config as each user, so like the enterprise hooks.json it is always
-# readable by all and writable only by root, whatever mode it was left with.
+# Grok reads its admin config as each user, so like the enterprise hooks.json it is readable by all
+# and writable only by root. An admin's own settings are never opened up to get there.
 GROK_CONFIG_MODE, GROK_DIR_MODE = 0o644, 0o755
 
 
@@ -1026,14 +1029,19 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         as_root = os.name != "nt" and os.geteuid() == 0
         if as_root:  # lock the folder before trusting what's in it
             os.lchown(path.parent, 0, 0)
+        was_open = path.parent.stat().st_mode & 0o005 == 0o005
         if os.name != "nt":
-            os.chmod(path.parent, GROK_DIR_MODE)
+            os.chmod(path.parent, path.parent.stat().st_mode & GROK_DIR_MODE)
         raw = _read_config(path)
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
         if _holds_our_grok_hooks(rest.encode()):
             raise ValueError("it holds hooks of ours outside one marked block")
         rest = rest.rstrip()
+        if os.name != "nt":
+            if rest and not (was_open and path.stat().st_mode & 0o004):  # it may hold an API key
+                raise ValueError("it holds other settings and not everyone may read it; Grok needs it readable by all")
+            os.chmod(path.parent, GROK_DIR_MODE)
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if rest and not _parses_as_toml(new):  # a file that is all ours needs no check, or a parser
             raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
@@ -1083,7 +1091,7 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
             raise ValueError("it holds hooks of ours outside one marked block")
         _check_unchanged(path, raw)
         if rest.strip():
-            _replace_text(path, rest.rstrip() + "\n")
+            _replace_text(path, rest.rstrip() + "\n", like=path.stat())
         else:
             path.unlink()
         print(f"Cleared Grok CLI hooks from {path}")
