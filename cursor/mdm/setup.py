@@ -940,15 +940,13 @@ def _strip_grok_hooks_block(text: str) -> str:
 
 
 def _parses_as_toml(text: str, rest: str = "") -> bool:
-    """False when it won't parse. Older Pythons have no tomllib, so there a hooks table or key
-    outside our block (rest), the one thing our [[hooks.x]] entries would clash with, counts as no."""
+    """False when it won't parse. Older Pythons have no tomllib, so there any hooks table or key
+    outside our block (rest), the one thing our [[hooks.x]] entries could clash with, counts as no."""
     try:
         import tomllib
     except ImportError:
-        top = re.split(r"(?m)^\s*\[", rest, maxsplit=1)[0]  # keys before the first table are top-level
         hooks = r"""\s*["']?hooks["']?\s*"""
-        table = r"(?m)^\s*(\[" + hooks + r"[\].]|\[\[" + hooks + r"\]\])"
-        return not (re.search(table, rest) or re.search(r"(?m)^" + hooks + r"[.=]", top))
+        return not re.search(r"(?m)^(\s*\[" + hooks + r"[\].]|\s*\[\[" + hooks + r"\]\]|" + hooks + r"[.=])", rest)
     try:
         tomllib.loads(text)
         return True
@@ -1027,11 +1025,9 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
 def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     """Take our block out of Grok's managed config; delete the file if nothing else is left."""
     path = path or get_grok_managed_config()
-    if path is None or not path.exists():
+    if path is None or not path.exists() or path.is_symlink():  # we never write through a link
         return True
     try:
-        if path.is_symlink():
-            raise ValueError("it is a link")
         old = path.read_text(encoding="utf-8")
         rest = _strip_grok_hooks_block(old)
         if rest == old and GROK_HOOKS_BEGIN in old:

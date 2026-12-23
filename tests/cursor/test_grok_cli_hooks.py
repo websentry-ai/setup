@@ -328,7 +328,8 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
     ('hooks = {}\n', False),
     ('"hooks" = {}\n', False),
     ('[[hooks]]\ncommand = "/opt/x"\n', False),
-    ('[agent]\nhooks = true\n', True),  # a key in another table is not Grok's hooks table
+    ('models = [\n  ["a", "b"],\n]\nhooks = { preToolUse = [] }\n', False),
+    ('[agent]\nhooks = true\n', False),  # can't tell tables apart without a parser, so refuse
 ])
 def test_without_tomllib_a_hooks_table_outside_our_block_is_refused(tmp_path, monkeypatch, admin, ok):
     """Python before 3.11 can't parse TOML; the one clash our [[hooks.x]] entries can cause is still caught."""
@@ -353,3 +354,13 @@ def test_as_root_the_folder_and_file_end_up_owned_by_root(tmp_path, monkeypatch)
     for _ in range(2):  # written, then unchanged
         assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
     assert owned == [(path.parent, 0, 0), (path, 0, 0)] * 2
+
+
+def test_clear_leaves_a_linked_config_alone_and_succeeds(tmp_path):
+    """Setup never writes through a link, so a linked file holds nothing of ours to remove."""
+    target = tmp_path / "admin.toml"
+    target.write_text('model = "grok-4"\n')
+    link = tmp_path / "managed_config.toml"
+    link.symlink_to(target)
+    assert mdm.remove_grok_managed_hooks(link) is True
+    assert link.is_symlink() and target.read_text() == 'model = "grok-4"\n'
