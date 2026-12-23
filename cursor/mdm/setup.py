@@ -1123,6 +1123,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         with open(temp_hooks_json, 'r', encoding='utf-8') as f:
             new_hooks_content = f.read()
         cursor_hooks = json.loads(new_hooks_content)["hooks"]  # a bad download must not replace a working file
+        if not cursor_hooks or not all(e["command"] for entries in cursor_hooks.values() for e in entries):
+            raise ValueError("it registers no hooks")
         hooks_changed = compare_hooks_json(hooks_json, new_hooks_content)
         hooks_json.parent.mkdir(parents=True, exist_ok=True)
         temp_hooks_json.replace(hooks_json)

@@ -1032,7 +1032,7 @@ def _is_approval_retry(command):
         data = json.loads(_APPROVAL_MARKER_FILE.read_text())
         cmd_hash = hashlib.sha256(command.encode()).hexdigest()[:16]
         return data.get('cmd') == cmd_hash and (time.time() - data.get('ts', 0)) < APPROVAL_TIMEOUT
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, AttributeError, TypeError):  # a damaged marker counts as none
         return False
 
 
@@ -11092,7 +11092,7 @@ def main():
             response = process_user_prompt_submit(event, api_key)
 
             # If denied, log the event, transform response for Cursor format and exit
-            if response.get('decision') == 'deny':
+            if response.get('decision') in ('deny', 'block'):
                 append_to_audit_log({
                     'timestamp': datetime.now().astimezone().isoformat().replace('+00:00', 'Z'),
                     'event': event

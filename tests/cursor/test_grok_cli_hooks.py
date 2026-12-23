@@ -278,7 +278,8 @@ def test_a_new_file_is_world_readable(tmp_path):
     assert oct(path.stat().st_mode & 0o777) == oct(0o644)
 
 
-def test_mdm_setup_defers_on_a_hooks_json_that_is_not_json(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
+def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
     grok = tmp_path / "etc-grok" / "managed_config.toml"
@@ -288,14 +289,14 @@ def test_mdm_setup_defers_on_a_hooks_json_that_is_not_json(tmp_path, monkeypatch
 
     def fake_download(url, dest, gateway_url=None):
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("<html>sign in</html>" if url == mdm.HOOKS_URL else "")
+        dest.write_text(bad if url == mdm.HOOKS_URL else "")
         return True
     monkeypatch.setattr(mdm, "download_file", fake_download)
     enterprise.mkdir()
-    (enterprise / "hooks.json").write_text('{"hooks": {}}')
+    (enterprise / "hooks.json").write_text("the working one")
     assert mdm.setup_hooks()[0] is False
     assert not grok.exists()
-    assert (enterprise / "hooks.json").read_text() == '{"hooks": {}}'  # the working one stays
+    assert (enterprise / "hooks.json").read_text() == "the working one"
 
 
 def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
@@ -566,8 +567,9 @@ def test_tool_events_join_the_latest_prompt_of_their_conversation(run, monkeypat
     assert [e["event"]["hook_event_name"] for e in grouped["c"]["g2"]] == ["beforeSubmitPrompt", "afterShellExecution"]
 
 
-def test_a_blocked_prompt_gives_grok_its_reason(run, monkeypatch):
-    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {"decision": "deny", "reason": "No secrets"})
+@pytest.mark.parametrize("verdict", ["deny", "block"])
+def test_a_blocked_prompt_gives_grok_its_reason(run, monkeypatch, verdict):
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {"decision": verdict, "reason": "No secrets"})
     event = {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c", "generation_id": "g", "prompt": "x"}
     assert run(event)[::2] == (2, "No secrets\n")
     assert run(event, grok=False)[::2] == (2, "")
@@ -620,3 +622,11 @@ def test_a_broken_log_never_skips_the_policy_check(run, breakage):
         unbound.AUDIT_LOG.mkdir()  # opening it raises OSError, whoever runs the test
     code, out, _, _ = run(_READ, reply=_DENY)
     assert code == 2 and json.loads(out)["permission"] == "deny"
+
+
+@pytest.mark.parametrize("damage", [b"\xff\xfe", b"null", b"[]", b'{"cmd": 1, "ts": "x"}'])
+def test_a_damaged_approval_marker_counts_as_none(monkeypatch, tmp_path, damage):
+    marker = tmp_path / ".approval_pending"
+    marker.write_bytes(damage)
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", marker)
+    assert unbound._is_approval_retry("Read:/w/.env") is False
