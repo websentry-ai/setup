@@ -1022,16 +1022,17 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
 GROK_CONFIG_MODE, GROK_DIR_MODE = 0o644, 0o755
 
 
-def _would_expose_admin_files(path: Path) -> bool:
-    """True when making the folder and file readable by all would open up something an admin keeps private."""
+def _refuse_admin_files(path: Path, as_root: bool) -> None:
+    """Raise when adding our block would open up private settings, or make a user's own hooks admin policy."""
     if not path.parent.is_dir():
-        return False
+        return
     folder_private = path.parent.stat().st_mode & 0o005 != 0o005
-    if folder_private and any(p != path for p in path.parent.iterdir()):
-        return True
-    if not path.exists() or not (folder_private or not path.stat().st_mode & 0o004):
-        return False
-    return bool(_strip_grok_hooks_block((_read_config(path) or b"").decode("utf-8", "replace")).strip())
+    settings = _strip_grok_hooks_block((_read_config(path) or b"").decode("utf-8", "replace")).strip()
+    mode, owner = (path.stat().st_mode, path.stat().st_uid) if settings else (GROK_CONFIG_MODE, 0)
+    if folder_private and (settings or any(p != path for p in path.parent.iterdir())) or not mode & 0o004:
+        raise ValueError("an admin keeps private settings there, and Grok needs the folder and file readable by all")
+    if as_root and (owner != 0 or mode & 0o022):
+        raise ValueError("it holds other settings and someone other than root can edit it")
 
 
 def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> bool:
@@ -1043,24 +1044,20 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("it or its folder is a link")
-        if os.name != "nt" and _would_expose_admin_files(path):
-            raise ValueError("an admin keeps private settings there, and Grok needs the folder and file readable by all")
-        path.parent.mkdir(parents=True, exist_ok=True)
         as_root = os.name != "nt" and os.geteuid() == 0
-        if as_root:  # lock the folder before trusting what's in it
+        _refuse_admin_files(path, as_root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if as_root:
             os.lchown(path.parent, 0, 0)
         if os.name != "nt":
             os.chmod(path.parent, GROK_DIR_MODE)
+        _refuse_admin_files(path, as_root)  # again, now that nobody else can swap the file
         raw = _read_config(path)
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
         if _holds_our_grok_hooks(rest.encode()):
             raise ValueError("it holds hooks of ours outside one marked block")
         rest = rest.rstrip()
-        if rest and as_root:
-            st = path.stat()
-            if st.st_uid != 0 or st.st_mode & 0o022:  # owning it as root would turn a user's hooks into admin policy
-                raise ValueError("it holds other settings and someone other than root can edit it")
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if rest and _load_toml(new) is None:  # a file that is all ours needs no check, or a parser
             raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")

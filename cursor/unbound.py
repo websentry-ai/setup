@@ -766,13 +766,13 @@ def _attribution_footer(trace_id=None):
     return '\n\nEnforced by Unbound'
 
 
-_unsaved_repo_policies = None  # this run's fresh policies, when the cache can't be written
+_fresh_repo_policies = None  # fetched by this run and different from what the gate ran on
 
 
 def get_repo_policies():
     """Repo-scope policies from cache, [] if absent; a stale cache still applies."""
-    if _unsaved_repo_policies is not None:
-        return _unsaved_repo_policies
+    if _fresh_repo_policies is not None:
+        return _fresh_repo_policies
     cache = _read_policy_cache_raw()
     if cache is None:
         return []
@@ -783,6 +783,9 @@ def get_repo_policies():
 def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, repo_policies=None, unbound_attribution_enabled=None):
     """Write policy cache to disk. None for any field preserves the prior value.
     last_synced moves only when tools_to_check is written, so a stale tool list still expires."""
+    global _fresh_repo_policies
+    if isinstance(repo_policies, list) and repo_policies != get_repo_policies():
+        _fresh_repo_policies = repo_policies
     try:
         POLICY_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         prior = _read_policy_cache_raw() or {}
@@ -807,9 +810,7 @@ def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, rep
         with open(POLICY_CACHE_FILE, 'w', encoding='utf-8') as f:
             f.write(json.dumps(cache))
     except (OSError, TypeError):
-        global _unsaved_repo_policies
-        if isinstance(repo_policies, list):
-            _unsaved_repo_policies = repo_policies
+        pass
 
 
 def _gateway_unreachable_response():
@@ -876,6 +877,9 @@ def save_logs(logs):
     text = ''.join(json.dumps(log) + '\n' for log in logs)
     tmp = AUDIT_LOG.with_name(f'{AUDIT_LOG.name}.{os.getpid()}.tmp')
     try:
+        tmp.touch(mode=0o600)
+        if AUDIT_LOG.exists():
+            shutil.copymode(AUDIT_LOG, tmp)
         tmp.write_text(text, encoding='utf-8')
         os.replace(tmp, AUDIT_LOG)
     except OSError:  # Windows refuses while another hook has the log open
@@ -885,9 +889,9 @@ def save_logs(logs):
 
 @contextlib.contextmanager
 def _audit_log_lock():
-    """Keeps an append from landing between another hook's read and rewrite of the log.
-    Best effort: no lock on Windows, and a stuck holder is waited on for two seconds, never until the hook times out."""
-    lock = None
+    """Keeps an append from landing between another hook's read and rewrite of the log. Yields False when another
+    hook still holds it after two seconds: then append anyway, but don't rewrite. Windows has no lock."""
+    lock, held = None, True
     try:
         import fcntl
         lock = open(AUDIT_LOG.with_name(AUDIT_LOG.name + '.lock'), 'a')
@@ -898,12 +902,13 @@ def _audit_log_lock():
                 break
             except BlockingIOError:
                 if time.monotonic() > deadline:
+                    held = False
                     break
                 time.sleep(0.02)
     except (ImportError, OSError):
         pass
     try:
-        yield
+        yield held
     finally:
         if lock:
             lock.close()
@@ -1066,6 +1071,13 @@ def send_to_hook_api(request_body, api_key):
 
 
 _APPROVAL_MARKER_FILE = LOG_DIR / ".approval_pending"
+
+
+def _approval_key(event, tool_name, *operation):
+    """The exact call an approval is for, in the conversation that asked. Like the gateway, ignores the model's own notes."""
+    operation = [{k: v for k, v in part.items() if k not in ('description', 'explanation')} if isinstance(part, dict) else part
+                 for part in operation]
+    return json.dumps([event.get('conversation_id'), tool_name, *operation], sort_keys=True, default=str)
 
 
 def _approval_marker_file(command):
@@ -1550,12 +1562,12 @@ def process_pre_tool_use(event, api_key):
     gate = _repo_gate_evaluate(event, event.get('tool_name', ''))
     if gate:
         return _repo_gate_deny_response(gate['repo'], gate.get('trace_id'))
-    return _gate_on_unsaved_policies(_evaluate_pre_tool_use_policies(event, api_key), event, event.get('tool_name', ''))
+    return _gate_on_fresh_policies(_evaluate_pre_tool_use_policies(event, api_key), event, event.get('tool_name', ''))
 
 
-def _gate_on_unsaved_policies(response, event, tool_name, command=''):
-    """Re-run the repo gate when this call's policies couldn't be saved for the next one, as in a sandbox."""
-    if _unsaved_repo_policies is None or response.get('permission') == 'deny':
+def _gate_on_fresh_policies(response, event, tool_name, command=''):
+    """Re-run the repo gate when this call fetched policies the first run didn't have."""
+    if _fresh_repo_policies is None or response.get('permission') == 'deny':
         return response
     gate = _repo_gate_evaluate(event, tool_name, command)
     return _repo_gate_deny_response(gate['repo'], gate.get('trace_id')) if gate else response
@@ -1589,7 +1601,7 @@ def _evaluate_pre_tool_use_policies(event, api_key):
     if file_path:
         metadata['file_path'] = file_path
 
-    approval_key = f"{conversation_id}:{tool_name}:{file_path}"  # an approval is for the conversation that asked
+    approval_key = _approval_key(event, tool_name, tool_input)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -2875,7 +2887,11 @@ def _read_mcp_server_config(server_name, config_path):
         if not config_path.exists():
             return None
         with open(config_path, 'r', encoding='utf-8') as f:
-            config = json.loads(f.read())
+            text = f.read()
+        try:
+            config = json.loads(text)
+        except ValueError:
+            config = _shell_settings(config_path)  # comments or trailing commas
         servers = config.get('mcpServers', {})
         if not isinstance(servers, dict):
             return None
@@ -2916,39 +2932,78 @@ def _expand_env(text):
                   lambda m: os.environ.get(m[1]) or (m[0] if m[2] is None else m[2]), text)
 
 
+def _grok_mcp_config_files(roots):
+    """(reader, path, folder relative scripts resolve in) for every file Grok loads servers from, highest priority first."""
+    home, first_root = Path.home(), next(iter(roots), None)
+    grok_home, etc = Path(os.environ.get('GROK_HOME') or home / '.grok'), Path('/etc/grok')
+    folders = []  # each root, then up to the top of its repository
+    for root in roots:
+        top = _find_git_root(root)
+        chain = [root, *map(str, Path(root).parents)]
+        folders += chain[:chain.index(top) + 1] if top in chain else [root]
+
+    def grok(*paths):
+        return [(_grok_configured_server, p, first_root) for p in paths]
+
+    def project(reader, *name):
+        return [(reader, Path(folder, *name), folder) for folder in folders]
+    return (
+        grok(etc / 'requirements.toml', grok_home / 'requirements.toml')
+        + project(_grok_configured_server, '.grok', 'config.toml')
+        + grok(grok_home / 'config.toml', grok_home / 'managed_config.toml', etc / 'managed_config.toml')
+        + [(_read_mcp_server_config, home / '.claude.json', first_root)]
+        + project(_read_mcp_server_config, '.cursor', 'mcp.json')
+        + [(_read_mcp_server_config, home / '.cursor' / 'mcp.json', first_root)]
+        + project(_read_mcp_server_config, '.mcp.json'))
+
+
 def _grok_mcp_server_config(event, server_name):
-    """The configured server whose address, expanded and joined by spaces, is the one Grok put on the event,
-    placeholders and all. Before Grok knows the address it sends the server's name, so then the name decides.
-    Files are in Grok's own order. With no match, a guess at the arguments is worse than none.
-    Returns (config, workspace root for its relative paths or None)."""
+    """The configured server whose address, expanded and joined by spaces, is the one Grok put on the event.
+    Until Grok knows the address it sends the server's name, so then the name decides. With no match,
+    a guess at the arguments is worse than none. Returns (config, folder for its relative paths or None)."""
     roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
     url = event.get('mcp_server_url') or event.get('url')
-    url = url if isinstance(url, str) else None
-    home, first_root = Path.home(), next(iter(roots), None)
-    grok_home = Path(os.environ.get('GROK_HOME') or home / '.grok')
-    places = (
-        [(_grok_configured_server, Path('/etc/grok/managed_config.toml'), first_root)]
-        + [(_grok_configured_server, Path(r) / '.grok' / 'config.toml', r) for r in roots]
-        + [(_grok_configured_server, grok_home / 'config.toml', first_root),
-           (_read_mcp_server_config, home / '.claude.json', first_root)]
-        + [(_read_mcp_server_config, Path(r) / '.cursor' / 'mcp.json', r) for r in roots]
-        + [(_read_mcp_server_config, home / '.cursor' / 'mcp.json', first_root)]
-        + [(_read_mcp_server_config, Path(r) / '.mcp.json', r) for r in roots])
-    for read, path, root in places:
+    for read, path, folder in _grok_mcp_config_files(roots):
         cfg = read(server_name, path) if os.path.isfile(path) else None  # opening a named pipe would hang
         args = (cfg or {}).get('args') or []
         if not cfg or not isinstance(args, list):
             continue
         address = _expand_env(str(cfg.get('url') or ' '.join(map(str, [cfg.get('command'), *args]))))
         if (url or event.get('command')) in (address, server_name):
-            return cfg, root
-    if not url:
-        return None, None
-    try:  # the rest of an expanded address can hold a secret
-        parts = urlparse(url)
-        return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
-    except ValueError:
-        return None, None
+            return cfg, folder
+    return ({'url': url}, None) if isinstance(url, str) and url else (None, None)
+
+
+# The gateway's own masking rules for MCP arguments, applied before they leave the device.
+_MCP_SECRET_WORD = r'key|token|secret|password|passwd|pwd|auth|bearer|credential'
+_MCP_SECRET_FLAG_RE = re.compile(
+    r'--?(?:api[-_]?key|access[-_]?key|secret[-_]?key|client[-_]?secret|auth[-_]?token|access[-_]?token'
+    r'|token|secret|password|passwd|pwd|auth|bearer|credentials?|key)', re.I)
+_MCP_SECRET_ASSIGNMENT_RE = re.compile(rf'([\w-]*(?:{_MCP_SECRET_WORD})[\w-]*(?:=|:\s))', re.I)
+_MCP_SECRET_VALUE_RE = re.compile(
+    r'sk[-_][A-Za-z0-9_-]{8,}|gh[posu]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|xox[baprs]-[A-Za-z0-9-]+'
+    r'|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+|Bearer\s+\S+')
+_URL_SECRETS_RE = re.compile(r'([a-z][a-z0-9+.-]*://)(?:[^/?#\s]*@)?([^?#\s]*)\S*', re.I)
+
+
+def _redact_mcp_config(cfg):
+    """The config without credentials. Keeps the package, host and path, which are all a server is identified by."""
+    cfg, args, mask_next = dict(cfg), [], False
+    if isinstance(cfg.get('url'), str):
+        cfg['url'] = _URL_SECRETS_RE.sub(r'\1\2', cfg['url'])
+    for arg in cfg['args'] if isinstance(cfg.get('args'), list) else []:
+        text = str(arg)
+        assignment = _MCP_SECRET_ASSIGNMENT_RE.match(text)
+        if mask_next or _MCP_SECRET_VALUE_RE.search(text):
+            args.append('***')
+        elif assignment:
+            args.append(assignment[1] + '***')
+        else:
+            args.append(_URL_SECRETS_RE.sub(r'\1\2', text) if isinstance(arg, str) else arg)
+        mask_next = not mask_next and bool(_MCP_SECRET_FLAG_RE.fullmatch(text))
+    if 'args' in cfg:
+        cfg['args'] = args
+    return cfg
 
 
 def _cursor_mcp_server_config(event, server_name):
@@ -2976,7 +3031,7 @@ def process_pre_tool_use_execution(event, api_key, tool_name, command, mcp_serve
         return _repo_gate_deny_response(gate['repo'], gate.get('trace_id'))
     response = _evaluate_pre_tool_use_execution_policies(
         event, api_key, tool_name, command, mcp_server=mcp_server, mcp_tool=mcp_tool)
-    return _gate_on_unsaved_policies(response, event, tool_name, command)
+    return _gate_on_fresh_policies(response, event, tool_name, command)
 
 
 def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command, mcp_server=None, mcp_tool=None):
@@ -2999,9 +3054,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         metadata['cwd'] = next(iter(event.get('workspace_roots') or []), '')
     if mcp_server is not None:
         metadata['mcp_server'] = mcp_server
-        if _in_grok_cli():
-            for key in ('command', 'url', 'mcp_server_url'):  # expanded by Grok, so they can hold a secret
-                metadata.pop(key, None)
+        for key in ('command', 'url', 'mcp_server_url'):  # sent as mcp_server_config, without credentials
+            metadata.pop(key, None)
 
         server_cfg, root = _cursor_mcp_server_config(event, mcp_server)
         if server_cfg:
@@ -3012,9 +3066,11 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         metadata['mcp_tool'] = mcp_tool
 
     _attach_tool_content_hash(metadata)
+    launch_cfg = metadata.get('mcp_server_config')  # the scan starts the server, so it needs the real arguments
+    if launch_cfg:
+        metadata['mcp_server_config'] = _redact_mcp_config(launch_cfg)
 
-    # An approval is for the conversation that asked, and for the folder the command runs in.
-    approval_key = f"{conversation_id}:{tool_name}:{metadata.get('cwd') or ''}:{command}"
+    approval_key = _approval_key(event, tool_name, mcp_server, metadata.get('cwd') or '', command)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -3124,9 +3180,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
     
     if mcp_server is not None and api_response.get('unknown_mcp_server'):
-        server_cfg = metadata.get('mcp_server_config')
-        if server_cfg:
-            _dispatch_mcp_server_scan(mcp_server, server_cfg)
+        if launch_cfg:
+            _dispatch_mcp_server_scan(mcp_server, launch_cfg)
 
     if (
         api_response.get('decision') == 'deny'
@@ -11261,18 +11316,19 @@ def main():
         
         # Handle interrupted requests (new generation in same conversation)
         if hook_event_name == 'beforeSubmitPrompt' and conversation_id and generation_id:
-            with _audit_log_lock():
+            with _audit_log_lock() as held:
                 logs = load_existing_logs()
                 cleaned_logs = cleanup_interrupted_requests(logs, conversation_id, generation_id)
-                if len(cleaned_logs) < len(logs):
+                if held and len(cleaned_logs) < len(logs):
                     save_logs(cleaned_logs)
         
         # Process stop event
         if hook_event_name == 'stop' and generation_id:
             process_stop_event(generation_id, api_key)
             # Only cleanup after processing stop event to avoid race conditions
-            with _audit_log_lock():
-                cleanup_old_logs()
+            with _audit_log_lock() as held:
+                if held:
+                    cleanup_old_logs()
         
         # Output required by Cursor hooks
         _emit("{}")

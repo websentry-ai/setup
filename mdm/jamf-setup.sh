@@ -91,11 +91,15 @@ clear_with_binary() {
 # Grok keeps running our entries after the binary they call is gone, so take them out without it.
 # Fails when they are still there. Same markers as cursor/mdm/setup.py.
 remove_grok_block() {
-  local f="$1" rest ours='(>>>|<<<) unbound cursor hooks|cursor/hooks/unbound\.py|unbound-hook.*hook cursor'
+  local f="$1" rest ours='^# (>>>|<<<) unbound cursor hooks|^[^#]*(cursor/hooks/unbound\.py|unbound-hook.*hook cursor)'
   { [[ -f "$f" ]] && grep -qiE "$ours" "$f"; } || return 0
   [[ ! -L "$f" ]] || return 1
   rest="$(awk '/^# >>> unbound cursor hooks/{s=1;b++} !s{print} /^# <<< unbound cursor hooks/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' "$f")" || return 1
-  if [[ "$rest" == *[![:space:]]* ]]; then printf '%s\n' "$rest" > "$f"; else rm -f "$f"; fi || return 1
+  if [[ "$rest" == *[![:space:]]* ]]; then  # through a copy, so a failed write leaves the admin's file whole
+    { cp -p "$f" "$f.unbound" && printf '%s\n' "$rest" > "$f.unbound" && mv -f "$f.unbound" "$f"; } || { rm -f "$f.unbound"; return 1; }
+  else
+    rm -f "$f" || return 1
+  fi
   ! grep -qisE "$ours" "$f"
 }
 
@@ -114,10 +118,11 @@ if is_clear_token "${8:-}"; then
     echo "binary teardown complete"
   else
     echo "binary unavailable or failed; removing runtime files only"
-    if ! remove_grok_block /etc/grok/managed_config.toml; then
-      echo "Unbound's hooks are still in /etc/grok/managed_config.toml; keeping the runtime they call" >&2
-      exit 1
-    fi
+  fi
+  # Also after a successful clear: an older binary doesn't know about this block.
+  if ! remove_grok_block /etc/grok/managed_config.toml; then
+    echo "Unbound's hooks are still in /etc/grok/managed_config.toml; keeping the runtime they call" >&2
+    exit 1
   fi
   launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true
   rm -f "/Library/LaunchDaemons/${DAEMON_LABEL}.plist" /etc/newsyslog.d/ai.getunbound.conf

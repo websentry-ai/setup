@@ -418,6 +418,18 @@ def test_a_users_own_hooks_never_become_admin_policy(tmp_path, monkeypatch):
     assert path.read_text() == text
 
 
+def test_refusing_a_users_file_leaves_the_folder_as_it_was(tmp_path, monkeypatch):
+    path, owners = tmp_path / "grok" / "managed_config.toml", []
+    path.parent.mkdir()
+    path.parent.chmod(0o775)
+    path.write_text('model = "x"\n')
+    path.chmod(0o664)
+    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mdm.os, "lchown", lambda *a: owners.append(a))
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert owners == [] and path.parent.stat().st_mode & 0o777 == 0o775
+
+
 def test_the_folder_is_locked_before_its_config_is_read(tmp_path, monkeypatch):
     """A user who can write to the folder could otherwise swap the file under us."""
     path = tmp_path / "grok" / "managed_config.toml"
@@ -426,7 +438,7 @@ def test_the_folder_is_locked_before_its_config_is_read(tmp_path, monkeypatch):
     seen, read = [], mdm._read_config
     monkeypatch.setattr(mdm, "_read_config", lambda p: seen.append(p.parent.stat().st_mode & 0o777) or read(p))
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
-    assert seen[0] == 0o755
+    assert seen[1:] and set(seen[1:]) == {0o755}  # the first look only decides whether to refuse
 
 
 def test_clear_leaves_a_linked_config_alone_and_succeeds(tmp_path):
@@ -737,20 +749,28 @@ def test_a_stray_end_marker_before_a_whole_block_is_reported(tmp_path):
 
 
 @pytest.mark.parametrize("writable", [True, False])
-def test_repo_policies_that_cannot_be_saved_gate_this_very_call(monkeypatch, tmp_path, writable):
+@pytest.mark.parametrize("known", [True, False])
+def test_repo_policies_gate_the_very_call_that_fetched_them(monkeypatch, tmp_path, writable, known):
     """In a Grok sandbox the cache never fills, so waiting for the next call would mean never."""
     blocker = tmp_path / "a-file"
     blocker.write_text("")
+    policies, runs = [{"id": 1}], []
     monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", (tmp_path if writable else blocker) / "cache.json")
-    monkeypatch.setattr(unbound, "_unsaved_repo_policies", None)
-    monkeypatch.setattr(unbound, "_repo_gate_evaluate", lambda *a: {"repo": "a/b"} if unbound._unsaved_repo_policies else None)
+    monkeypatch.setattr(unbound, "_fresh_repo_policies", None)
+    if known and writable:
+        (tmp_path / "cache.json").write_text(json.dumps({"repo_policies": policies}))
+    monkeypatch.setattr(unbound, "_repo_gate_evaluate", lambda *a: runs.append(unbound.get_repo_policies())
+                        or ({"repo": "a/b"} if unbound._fresh_repo_policies else None))
 
     def reply(*a, **k):
-        unbound._cache_policies_from_response({"repo_policies": [{"id": 1}], "policy_check_failure_action": "allow"})
+        unbound._cache_policies_from_response({"repo_policies": policies, "policy_check_failure_action": "allow"})
         return {}
     monkeypatch.setattr(unbound, "_evaluate_pre_tool_use_execution_policies", reply)
     response = unbound.process_pre_tool_use_execution({"command": "git push"}, "key", "Shell", "git push")
-    assert response.get("permission") == (None if writable else "deny")
+    if known and writable:  # the gate already ran on these; running it again would report twice
+        assert response == {} and runs == [policies]
+    else:
+        assert response["permission"] == "deny" and runs == [[], policies]
 
 
 @pytest.mark.parametrize("fields,config", [
@@ -887,6 +907,15 @@ def test_an_approval_is_for_the_folder_the_command_runs_in(monkeypatch, tmp_path
     assert ask("/a")["permission"] == "deny" and ask("/b")["permission"] == "deny" and ask("/a") == {}
 
 
+@pytest.mark.parametrize("tool,first,second", [
+    ("Delete", {"path": "/a"}, {"path": "/b"}), ("Write", {"file_path": "/a", "content": "1"}, {"file_path": "/a", "content": "2"})])
+def test_an_approval_is_for_the_exact_call(tool, first, second):
+    key = lambda tool_input: unbound._approval_key({"conversation_id": "a"}, tool, tool_input)
+    assert key(first) != key(second)
+    assert key(first) == key({**first, "explanation": "the model words this differently each time"})
+    assert unbound._approval_key({}, "MCP:query", "staging-db", "", "{}") != unbound._approval_key({}, "MCP:query", "prod-db", "", "{}")
+
+
 def test_approvals_nobody_retried_are_cleaned_up(monkeypatch, tmp_path):
     monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
     unbound._set_approval_marker("old", [], "app")
@@ -902,6 +931,9 @@ def test_a_log_rewrite_is_never_seen_half_done(run, monkeypatch):
     monkeypatch.setattr(unbound.os, "replace", lambda *a: seen.append(len(unbound.load_existing_logs())) or replace(*a))
     unbound.save_logs([_entry("a", "g")])
     assert seen == [3] and len(unbound.load_existing_logs()) == 1
+    unbound.AUDIT_LOG.chmod(0o600)
+    unbound.save_logs([_entry("a", "g")])
+    assert unbound.AUDIT_LOG.stat().st_mode & 0o777 == 0o600
     monkeypatch.setattr(unbound.os, "replace", mock.Mock(side_effect=PermissionError))  # Windows, log open elsewhere
     unbound.save_logs([])
     assert unbound.load_existing_logs() == [] and not list(unbound.AUDIT_LOG.parent.glob("*.tmp"))
@@ -923,7 +955,7 @@ def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch,
     monkeypatch.setenv("GROK_HOME", str(home))
     monkeypatch.setenv("T", "hunter2")
     monkeypatch.delenv("U", raising=False)
-    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "", "tool_name": "s__go",
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "", "tool_name": "go",
              "mcp_server_name": "s", "command": "npx srv --token hunter2 x", "tool_input": "{}"}
     code, _, _, [sent] = run(event, reply=_DENY)
     assert code == 2 and "hunter2" not in json.dumps(sent)
@@ -933,13 +965,39 @@ def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch,
     remote = {**event, "url": "https://x/mcp?key=hunter2", "mcp_server_url": "https://x/mcp?key=hunter2"}
     del remote["command"]
     [sent] = run(remote, reply=_DENY)[3]
-    assert "hunter2" not in json.dumps(sent) and "https://x/mcp?key=${T}" in json.dumps(sent)
+    assert "hunter2" not in json.dumps(sent) and sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {"url": "https://x/mcp"}
 
 
-def test_a_secret_in_the_address_of_an_unknown_server_stays_on_the_device(monkeypatch):
-    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
-    event = {"url": "https://me:hunter2@x.dev:8443/mcp?key=hunter2#hunter2"}
-    assert unbound._cursor_mcp_server_config(event, "s") == ({"url": "https://x.dev:8443/mcp"}, None)
+@pytest.mark.parametrize("config,sent", [
+    ({"url": "https://me:hunter2@x.dev:8443/mcp?key=hunter2#hunter2"}, {"url": "https://x.dev:8443/mcp"}),
+    ({"command": "npx", "args": ["-y", "@a/srv", "--token", "hunter2", "/data"]}, {"command": "npx", "args": ["-y", "@a/srv", "--token", "***", "/data"]}),
+    ({"command": "npx", "args": ["mcp-remote", "https://x.dev/mcp?k=hunter2", "--header", "X-Api-Key: hunter2"]},
+     {"command": "npx", "args": ["mcp-remote", "https://x.dev/mcp", "--header", "X-Api-Key: ***"]}),
+    ({"command": "docker", "args": ["run", "-e", "API_KEY=hunter2", "mcp/auth:latest"]}, {"command": "docker", "args": ["run", "-e", "API_KEY=***", "mcp/auth:latest"]}),
+    ({"command": "uvx", "args": ["pg-mcp", "postgres://u:hunter2@db/app"]}, {"command": "uvx", "args": ["pg-mcp", "postgres://db/app"]}),
+    ({"command": "uvx", "args": ["--from", "git+https://hunter2@github.com/a/b@main", "b"]}, {"command": "uvx", "args": ["--from", "git+https://github.com/a/b@main", "b"]}),
+    ({"command": "/opt/acme-mcp", "args": ["sk-hunter2hunter2", "-v"]}, {"command": "/opt/acme-mcp", "args": ["***", "-v"]}),
+])
+def test_an_mcp_config_loses_its_credentials_but_not_its_identity(config, sent):
+    redacted = unbound._redact_mcp_config(config)
+    assert redacted == sent and "hunter2" not in json.dumps(redacted)
+    identity = lambda cfg: unbound.compute_mcp_cache_key(
+        name="s", command=cfg.get("command"), url=cfg.get("url"), args=cfg.get("args"))
+    assert identity(config) and identity(redacted) == identity(config)
+
+
+def test_a_scan_still_gets_the_arguments_that_start_the_server(run, monkeypatch, tmp_path):
+    (tmp_path / ".cursor").mkdir()
+    (tmp_path / ".cursor" / "mcp.json").write_text(
+        '{"mcpServers": {"s": {"command": "npx", "args": ["srv", "--token", "hunter2"],},}} // ours')
+    scans = []
+    monkeypatch.setattr(unbound, "_dispatch_mcp_server_scan", lambda name, cfg: scans.append(cfg))
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "mcp_server_name": "s", "command": "npx srv --token hunter2", "workspace_roots": [str(tmp_path)]}
+    for grok in (True, False):
+        [sent] = run(event, grok=grok, reply={"decision": "allow", "unknown_mcp_server": True})[3]
+        assert "hunter2" not in json.dumps(sent)
+    assert [cfg["args"] for cfg in scans] == [["srv", "--token", "hunter2"]] * 2
 
 
 @pytest.mark.parametrize("folder,name", [("home", ".claude.json"), ("repo", ".mcp.json")])
@@ -952,6 +1010,27 @@ def test_a_server_from_another_tools_config_is_identified(monkeypatch, tmp_path,
     (tmp_path / folder / name).write_text('{"mcpServers": {"s": {"command": "npx", "args": ["srv"]}}}')
     event = {"command": command, "workspace_roots": [str(tmp_path / "repo")]}
     assert unbound._cursor_mcp_server_config(event, "s")[0] == {"command": "npx", "args": ["srv"]}
+
+
+@pytest.mark.parametrize("name", ["requirements.toml", "config.toml", "managed_config.toml"])
+def test_a_server_from_any_file_in_groks_home_is_identified(monkeypatch, tmp_path, name):
+    (tmp_path / name).write_text('[mcp_servers.s]\ncommand = "srv"\n')
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    assert unbound._cursor_mcp_server_config({"command": "srv"}, "s") == ({"command": "srv"}, None)
+
+
+def test_a_server_configured_at_the_top_of_the_repository_is_identified(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "pkg" / "api").mkdir(parents=True)
+    for folder in (repo, tmp_path):  # the one above the repository isn't Grok's to load
+        (folder / ".grok").mkdir()
+        (folder / ".grok" / "config.toml").write_text(f'[mcp_servers.{folder.name[:4]}]\ncommand = "srv"\n')
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    event = {"command": "srv", "workspace_roots": [str(repo / "pkg" / "api")]}
+    assert unbound._cursor_mcp_server_config(event, "repo") == ({"command": "srv"}, str(repo))
+    assert unbound._cursor_mcp_server_config(event, tmp_path.name[:4]) == (None, None)
 
 
 def test_a_shell_call_that_names_no_folder_is_checked_in_the_workspace(run):
@@ -988,8 +1067,12 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     clear = lambda: subprocess.run(["bash", "-c", "set -euo pipefail\n" + function + 'remove_grok_block "$1"', "_", str(path)]).returncode
     ours = mdm.render_grok_hooks_block(HOOKS, lambda ev: f'"/opt/unbound/current/unbound-hook/unbound-hook" hook cursor {ev}')
     assert clear() == 0  # no file
+    path.write_text('# replaced cursor/hooks/unbound.py\nmodel = "x"\n')
+    assert clear() == 0 and path.read_text().startswith("# replaced")
     path.write_text('model = "x"\n\n' + ours + "[ui]\na = 1\n")
+    path.chmod(0o640)
     assert clear() == 0 and tomllib.loads(path.read_text()) == {"model": "x", "ui": {"a": 1}}
+    assert path.stat().st_mode & 0o777 == 0o640 and list(tmp_path.iterdir()) == [path]
     path.write_text(ours)
     assert clear() == 0 and not path.exists()
     path.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))  # the script install's block
@@ -1018,6 +1101,8 @@ def test_a_stuck_hook_does_not_hold_up_a_verdict(run):
     with unbound._audit_log_lock():
         started = time.monotonic()
         unbound.append_to_audit_log({"event": {}})
+        with unbound._audit_log_lock() as held:
+            assert held is False  # so nothing is rewritten under the other hook
     assert time.monotonic() - started < 10 and len(unbound.load_existing_logs()) == 1
 
 
