@@ -7,9 +7,11 @@ managed_config.toml. Setup mirrors hooks.json there; the hook keeps the 'cursor'
 import importlib.util
 import io
 import json
+import time
 import os
 import shlex
 import tomllib
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -278,7 +280,8 @@ def test_a_new_file_is_world_readable(tmp_path):
     assert oct(path.stat().st_mode & 0o777) == oct(0o644)
 
 
-@pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
+@pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}',
+                                 '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -334,6 +337,7 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
     ('model = "grok-4"\n', True),
     ('# hooks live elsewhere\n[agent]\nallow_managed_hooks_only = true\ndirs = ["a", "b"]  # two\n', True),
     ("hooks = {}\n", False),
+    ('[permission]\ndeny = [\n  "Read(**/.env)",\n  "Bash(rm *)",\n]\n', True),
     ("[model\n", False),
     ("model = \n", False),
     ('model = """\nx\n"""\n', False),  # valid, but not a line we can vouch for
@@ -551,6 +555,7 @@ def test_a_denied_read_is_withheld_with_its_reason_and_never_uploads_the_text(ru
 
 
 def test_an_allowed_read_is_still_logged(run):
+    unbound._save_grok_turn("c", "g")
     code, out, _, _ = run(_READ)
     assert (code, out) == (0, "{}\n")
     assert [e["event"]["file_path"] for e in unbound.load_existing_logs()] == ["/w/.env"]
@@ -613,6 +618,7 @@ def test_a_subagent_without_a_prompt_still_has_a_turn_key(run, monkeypatch):
 
 def test_the_text_of_a_read_never_reaches_the_log_through_post_tool_use(run):
     """Grok runs postToolUse with the text even after we denied the read."""
+    unbound._save_grok_turn("c", "g")
     run({"hook_event_name": "postToolUse", "conversation_id": "c", "tool_name": "Read", "tool_output": "TOKEN=hunter2"})
     assert "hunter2" not in unbound.AUDIT_LOG.read_text()
 
@@ -717,3 +723,59 @@ def test_an_mcp_server_in_grok_is_identified_by_the_event(monkeypatch, tmp_path,
     assert unbound._cursor_mcp_server_config(fields, "gh") == (config, None)
     monkeypatch.delenv("GROK_HOOK_EVENT")
     assert unbound._cursor_mcp_server_config(fields, "gh") == ({"command": "other"}, None)
+
+
+def _entry(conv, gen, name="afterShellExecution", age=0):
+    stamp = datetime.fromtimestamp(time.time() - age).astimezone().isoformat()
+    return {"timestamp": stamp, "event": {"hook_event_name": name, "conversation_id": conv, "generation_id": gen}}
+
+
+def test_a_trim_keeps_turns_that_have_not_stopped(run):
+    day = 24 * 3600
+    unbound.save_logs(
+        [_entry("open", "g1", "beforeSubmitPrompt"), _entry("open", "g1"), _entry("dead", "g0", age=2 * day)]
+        + [_entry("done", "g2"), _entry("done", "g2", "stop")]
+        + [_entry("newest", "g3")] * unbound.AUDIT_LOG_TOTAL_LIMIT)
+    unbound.cleanup_old_logs()
+    kept = [e["event"]["conversation_id"] for e in unbound.load_existing_logs()]
+    assert kept == ["open", "open"] + ["newest"] * unbound.AUDIT_LOG_TOTAL_LIMIT
+
+
+def test_a_subagents_calls_do_not_fill_the_log(run):
+    """No stop ever sends them, so they would only push real turns out."""
+    run({"hook_event_name": "afterShellExecution", "conversation_id": "child", "generation_id": "", "command": "ls"})
+    assert unbound.load_existing_logs() == []
+
+
+def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
+    """A config tool can rewrite the file and drop comments; clear must not call that clean."""
+    for command in ('"/opt/unbound/unbound-hook" hook cursor stop', "/etc/cursor/hooks/unbound.py stop"):
+        path = tmp_path / "managed_config.toml"
+        path.write_text(f"[[hooks.stop]]\ncommand = {json.dumps(command)}\n")
+        assert mdm.remove_grok_managed_hooks(path) is False
+        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+
+
+@pytest.mark.parametrize("folder,name,text", [
+    (".grok", "config.toml", '[mcp_servers.s]\ncommand = "python3"\nargs = ["/My Project/server.py"]\n'),
+    (".cursor", "mcp.json", '{"mcpServers": {"s": {"command": "python3", "args": ["/My Project/server.py"]}}}'),
+])
+def test_an_mcp_script_path_with_spaces_stays_whole(monkeypatch, tmp_path, folder, name, text):
+    if folder == ".grok":
+        pytest.importorskip("tomllib")
+    (tmp_path / folder).mkdir()
+    (tmp_path / folder / name).write_text(text)
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    event = {"command": "python3 /My Project/server.py", "workspace_roots": [str(tmp_path)]}
+    assert unbound._cursor_mcp_server_config(event, "s") == (
+        {"command": "python3", "args": ["/My Project/server.py"]}, str(tmp_path))
+
+
+@pytest.mark.parametrize("grok,email", [(True, None), (False, "me@corp.com")])
+def test_grok_without_an_email_is_not_given_the_editors_account(monkeypatch, grok, email):
+    monkeypatch.setattr(unbound, "read_account_identity", lambda: {
+        "user_email": "me@corp.com", "email_domain": "corp.com", "plan": "team", "org_id": "o"})
+    monkeypatch.setattr(unbound, "_device_serial", lambda probe=False: "S1")
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x") if grok else monkeypatch.delenv("GROK_HOOK_EVENT", raising=False)
+    identity = unbound.build_account_identity({"user_email": ""})
+    assert (identity["user_email"], identity["device_serial"]) == (email, "S1")

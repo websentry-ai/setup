@@ -927,6 +927,11 @@ def get_grok_managed_config() -> Optional[Path]:
     return None
 
 
+def _holds_our_grok_hooks(raw: bytes) -> bool:
+    """True when our markers or commands are there. A tool that rewrites the file can drop the marker comments."""
+    return any(s in raw for s in (GROK_HOOKS_BEGIN.encode(), GROK_HOOKS_END.encode(), b"hooks/unbound.py", b" hook cursor "))
+
+
 def _strip_grok_hooks_block(text: str) -> str:
     """The text without our block. Untouched unless each marker is there exactly once, in order."""
     lines = text.splitlines(keepends=True)
@@ -952,6 +957,7 @@ def _parses_as_toml(text: str, rest: str = "") -> bool:
     try:
         import tomllib
     except ImportError:
+        rest = re.sub(r"=\s*\[[^\[\]]*\]", lambda m: m.group().replace("\n", " "), rest)  # a list over several lines
         return all(_PLAIN_TOML_LINE.fullmatch(line) and not re.search(r"\bhooks\b", line.split("#")[0])
                    for line in rest.splitlines())
     try:
@@ -1035,8 +1041,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         raw = _read_config(path)
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
-        if rest == old and (GROK_HOOKS_BEGIN in old or GROK_HOOKS_END in old):
-            raise ValueError("our block's markers there are incomplete or repeated")
+        if _holds_our_grok_hooks(rest.encode()):
+            raise ValueError("it holds hooks of ours outside one marked block")
         rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if not _parses_as_toml(new, rest):
@@ -1070,7 +1076,7 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
             fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             with os.fdopen(fd, "rb") as f:
                 text = f.read() if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
-            ours = GROK_HOOKS_BEGIN.encode() in text or GROK_HOOKS_END.encode() in text
+            ours = _holds_our_grok_hooks(text)
         except OSError:
             ours = False
         if ours:
@@ -1079,12 +1085,12 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     try:
         raw = _read_config(path)
         # Nothing of ours, whatever the encoding.
-        if raw is None or (GROK_HOOKS_BEGIN.encode() not in raw and GROK_HOOKS_END.encode() not in raw):
+        if raw is None or not _holds_our_grok_hooks(raw):
             return True
         old = raw.decode("utf-8")
         rest = _strip_grok_hooks_block(old)
-        if rest == old:
-            raise ValueError("our block's markers there are incomplete or repeated")
+        if _holds_our_grok_hooks(rest.encode()):
+            raise ValueError("it holds hooks of ours outside one marked block")
         _check_unchanged(path, raw)
         if rest.strip():
             _replace_text(path, rest.rstrip() + "\n")
@@ -1095,6 +1101,10 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     except Exception as e:
         print(f"Failed to clear Grok CLI hooks from {path}: {e}")
         return False
+
+
+# Every policy check, and the event that sends the turn. A download without them is not our hooks.json.
+REQUIRED_HOOK_EVENTS = ("preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile", "beforeSubmitPrompt", "stop")
 
 
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
@@ -1132,8 +1142,8 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
             new_hooks_content = f.read()
         cursor_hooks = json.loads(new_hooks_content)["hooks"]  # a bad download must not replace a working file
         commands = [e["command"] for entries in cursor_hooks.values() for e in entries]
-        if not commands or not all(isinstance(c, str) and c.strip() for c in commands):
-            raise ValueError("it registers no hooks")
+        if not all(isinstance(c, str) and c.strip() for c in commands) or not all(map(cursor_hooks.get, REQUIRED_HOOK_EVENTS)):
+            raise ValueError("it is missing hooks we need")
         hooks_changed = compare_hooks_json(hooks_json, new_hooks_content)
         hooks_json.parent.mkdir(parents=True, exist_ok=True)
         temp_hooks_json.replace(hooks_json)

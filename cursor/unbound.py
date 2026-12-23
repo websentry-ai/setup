@@ -1446,6 +1446,8 @@ def build_account_identity(event=None, probe=False):
                 # is the field the gate matches on.
                 identity['user_email'] = email
                 identity['email_domain'] = _email_domain(email)
+            elif _in_grok_cli():  # the editor's account isn't necessarily the one signed in here
+                identity = {k: None for k in identity}
         serial = _device_serial(probe=probe)
         if serial:
             identity['device_serial'] = serial
@@ -2859,14 +2861,32 @@ def _read_mcp_server_config(server_name, config_path):
         return None
 
 
+def _grok_configured_server(server_name, config_path):
+    """The command and args of a server in a Grok config.toml, or None. Needs tomllib (Python 3.11)."""
+    try:
+        import tomllib
+        with open(config_path, 'rb') as f:
+            server = tomllib.load(f)['mcp_servers'][server_name]
+        return {k: server[k] for k in ('command', 'args') if server.get(k)}
+    except Exception:
+        return None
+
+
 def _grok_mcp_server_config(event, server_name):
-    """The Grok CLI has its own server list, so trust the address it puts on the event over Cursor's files.
-    The launch command arrives joined by spaces; it is just the name when Grok has no config for the server."""
+    """The Grok CLI has its own server list, so trust the address it puts on the event over any file.
+    The launch command arrives joined by spaces, so a configured server that joins to the same text
+    gives the real arguments. It is just the name when Grok has no config for the server."""
     url, command = event.get('mcp_server_url') or event.get('url'), event.get('command')
     if isinstance(url, str) and url:
         return {'url': url}
     if not isinstance(command, str) or not command.strip() or command == server_name:
         return None
+    bases = [Path(r) for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r] + [Path.home()]
+    for base in bases:
+        for cfg in (_grok_configured_server(server_name, base / '.grok' / 'config.toml'),
+                    _read_mcp_server_config(server_name, base / '.cursor' / 'mcp.json')):
+            if cfg and ' '.join(str(p) for p in [cfg.get('command'), *(cfg.get('args') or [])]) == command:
+                return cfg
     program, *args = command.split()
     return {'command': program, 'args': args} if args else {'command': program}
 
@@ -2875,9 +2895,9 @@ def _cursor_mcp_server_config(event, server_name):
     """Cursor loads MCP servers from each workspace's .cursor/mcp.json before
     ~/.cursor/mcp.json. A remote server defined elsewhere (a plugin) is still
     identified by the URL on the event. Returns (config, workspace root or None)."""
-    if _in_grok_cli():
-        return _grok_mcp_server_config(event, server_name), None
     roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
+    if _in_grok_cli():
+        return _grok_mcp_server_config(event, server_name), next(iter(roots), None)
     for root in roots:
         cfg = _read_mcp_server_config(server_name, Path(root) / '.cursor' / 'mcp.json')
         if cfg:
@@ -10576,10 +10596,22 @@ def cleanup_interrupted_requests(logs, current_conversation_id, current_generati
     return logs
 
 
+def _turn_of(log):
+    event = log.get('event', {})
+    return str(event.get('conversation_id') or ''), str(event.get('generation_id') or '')
+
+
+def _logged_within_a_day(log):
+    try:
+        return time.time() - datetime.fromisoformat(log['timestamp'].replace('Z', '+00:00')).timestamp() < 24 * 3600
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def cleanup_old_logs():
     """
-    Manage log file size by removing old generation_ids when log count exceeds 50.
-    Keeps only the most recent generation_id's entries to ensure current request is safe.
+    Trim the log once it passes AUDIT_LOG_TOTAL_LIMIT entries. Keeps the most recent conversation
+    and every turn from the last day that hasn't stopped yet, since its stop still has to send it.
     """
     
     logs = load_existing_logs()
@@ -10599,9 +10631,11 @@ def cleanup_old_logs():
 
     if len(conversation_order) > 1:
         most_recent_conv_id = conversation_order[-1]
+        stopped = {_turn_of(log) for log in logs if log.get('event', {}).get('hook_event_name') == 'stop'}
         kept_logs = [
             log for log in logs
             if log.get('event', {}).get('conversation_id') == most_recent_conv_id
+            or (all(_turn_of(log)) and _turn_of(log) not in stopped and _logged_within_a_day(log))
         ]
         save_logs(kept_logs)
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
@@ -11143,6 +11177,10 @@ def main():
 
         if hook_event_name == 'postToolUse' and event.get('tool_name') == 'Read' and _in_grok_cli():
             event.pop('tool_output', None)  # Grok still sends the text of a read we denied
+
+        if _in_grok_cli() and generation_id == conversation_id:  # a subagent: no stop will ever send this
+            _emit("{}")
+            return
 
         # Create log entry with timestamp
         timestamp = datetime.now().astimezone().isoformat().replace('+00:00', 'Z')
