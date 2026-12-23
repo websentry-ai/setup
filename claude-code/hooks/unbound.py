@@ -1209,12 +1209,16 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Opti
         return None
     if status.group(1).startswith(b'2'):
         reply_body = b''.join(payload)
-        if reply_body.lstrip()[:1] in (b'{', b'['):
+        # nscurl still prints the 200 of a reply it lost part or all of; curl fails that with 18.
+        cut_off = (b'Load failed with error' in result.stderr
+                   or not reply_body and re.search(rb'(?im)^content-length:[ \t]*0*[1-9]', head))
+        if not cut_off and reply_body.lstrip()[:1] in (b'{', b'['):
             try:
                 json.loads(reply_body.decode('utf-8'))
             except ValueError:
-                # nscurl reports a reply cut off mid-body as a success; curl fails it with 18.
-                return subprocess.CompletedProcess(result.args, 18, b'', b'nscurl: incomplete reply')
+                cut_off = True
+        if cut_off:
+            return subprocess.CompletedProcess(result.args, 18, b'', b'nscurl: incomplete reply')
         return subprocess.CompletedProcess(result.args, 0, reply_body, result.stderr)
     return subprocess.CompletedProcess(result.args, 22, b'', b'nscurl: ' + status.group(0))
 
@@ -1245,14 +1249,18 @@ def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int
 
 
 def _post_json_without_retry_loop(url: str, api_key: str, body: bytes, timeout: int) -> subprocess.CompletedProcess:
-    if _nscurl_usable(url):
+    tried_nscurl = _nscurl_usable(url)
+    if tried_nscurl:
         try:
             result = _post_with_nscurl(url, api_key, body, timeout)
             if result is not None and result.returncode == 0:
                 return result
         except Exception as e:
             log_error(f"nscurl send failed: {str(e)}", 'api_call')
-    return _post_with_curl(url, api_key, body, timeout)
+    result = _post_with_curl(url, api_key, body, timeout)
+    if tried_nscurl and result.returncode == 0:
+        _pause_nscurl()
+    return result
 
 
 def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:

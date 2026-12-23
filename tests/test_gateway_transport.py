@@ -20,8 +20,11 @@ URL = "https://gateway.example"
 DENY = b'{"decision": "deny"}'
 
 
-def nscurl_reply(body=DENY, status=b"200 OK"):
-    return 0, b"HTTP/1.1 " + status + b"\n\n" + body
+def nscurl_reply(body=DENY, status=b"200 OK", headers=b"", error=b""):
+    return 0, b"HTTP/1.1 " + status + b"\n" + headers + b"\n" + body, error
+
+
+LOST = b'Load failed with error: Error Domain=NSURLErrorDomain Code=-1005 "The network connection was lost."'
 
 
 @pytest.fixture(params=TOOLS)
@@ -45,8 +48,8 @@ def hook(request, monkeypatch, tmp_path):
         reply = replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        code, out = reply
-        return module.subprocess.CompletedProcess(argv, code, out, b"")
+        code, out, *error = reply
+        return module.subprocess.CompletedProcess(argv, code, out, b"".join(error))
 
     monkeypatch.setattr(module, "NSCURL_PATH", module.sys.executable)
     monkeypatch.setattr(module, "NSCURL_PAUSE_PATH", str(tmp_path / "state" / "nscurl-paused"))
@@ -85,7 +88,9 @@ def test_a_pretool_check_goes_out_once_over_nscurl(hook):
     assert not os.path.exists(argv[argv.index("-T") + 1])
 
 
-@pytest.mark.parametrize("first", [(0, b""), nscurl_reply(b"", b"500 Error"), nscurl_reply(b'{"decision": "de')])
+@pytest.mark.parametrize("first", [
+    (0, b""), nscurl_reply(b"", b"500 Error"), nscurl_reply(b'{"decision": "de'),
+    nscurl_reply(b"", error=LOST), nscurl_reply(b"", headers=b"Content-Length: 19\n")])
 def test_a_failed_or_cut_off_nscurl_reply_goes_to_curl(hook, first):
     hook.replies[:] = [first, (0, DENY)]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
@@ -119,10 +124,21 @@ def test_nscurl_is_tried_again_after_a_day_and_an_unwritable_home_is_harmless(ho
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
 
 
-def test_an_accepted_check_is_never_sent_again(hook):
-    hook.replies[:] = [nscurl_reply(b"")]
+@pytest.mark.parametrize("headers", [b"", b"Content-Length: 0\n"])
+def test_an_accepted_check_is_never_sent_again(hook, headers):
+    hook.replies[:] = [nscurl_reply(b"", headers=headers)]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {}
     assert hook.clients() == ["nscurl"]
+
+
+@pytest.mark.parametrize("failure", [TimeoutExpired("nscurl", 20), (0, b"")])
+def test_skills_sync_also_leaves_nscurl_alone_after_a_failure(hook, failure):
+    if not hasattr(hook.module, "_post_json_without_retry_loop"):
+        pytest.skip("only Claude Code syncs skills with nscurl")
+    hook.replies[:] = [failure, (0, b"{}"), (0, b"{}")]
+    for _ in range(2):
+        assert hook.module._post_json_without_retry_loop(URL, "key", b"{}", 20).stdout == b"{}"
+    assert hook.clients() == ["nscurl", "curl", "curl"]
 
 
 def test_the_approval_poll_and_upload_use_it_too(hook):
