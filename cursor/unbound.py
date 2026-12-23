@@ -10742,18 +10742,10 @@ def cleanup_old_logs():
     if len(logs) <= AUDIT_LOG_TOTAL_LIMIT:
         return
 
-    conversation_order = []
-    seen_conversations = set()
+    conversations = [conv for conv in (log.get('event', {}).get('conversation_id') for log in logs) if conv]
 
-    for log in logs:
-        event = log.get('event', {})
-        conv_id = event.get('conversation_id')
-        if conv_id and conv_id not in seen_conversations:
-            conversation_order.append(conv_id)
-            seen_conversations.add(conv_id)
-
-    if len(conversation_order) > 1:
-        most_recent_conv_id = conversation_order[-1]
+    if len(set(conversations)) > 1:
+        most_recent_conv_id = conversations[-1]  # by its last event: conversations overlap
         # A turn that stopped just now may still be waiting for its own hook to send it.
         sent = {_turn_of(log) for log in logs
                 if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}

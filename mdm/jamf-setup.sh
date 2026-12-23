@@ -97,7 +97,7 @@ remove_grok_block() {
   { [[ -f "$f" ]] && { grep -qiE "$ours" "$f" || tr '\n' ' ' < "$f" | grep -E '""".*unbound-hook.*"""' >/dev/null; }; } || return 0
   [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1
   before="$(cat "$f")" || return 1
-  rest="$(awk '/^# >>> unbound cursor hooks/{s=1;b++} !s{print} /^# <<< unbound cursor hooks/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' <<<"$before")" || return 1
+  rest="$(awk '/^# >>> unbound cursor hooks \(written by Unbound setup; edits here are replaced\)$/{s=1;b++} !s{print} /^# <<< unbound cursor hooks$/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' <<<"$before")" || return 1
   # Through a copy, so a failed write leaves the admin's file whole, and not over an edit made meanwhile.
   tmp="$(mktemp "$f.XXXXXX")" || return 1
   { cp -p "$f" "$tmp" && printf '%s\n' "$rest" > "$tmp" && [[ "$(cat "$f")" == "$before" ]]; } || { rm -f "$tmp"; return 1; }

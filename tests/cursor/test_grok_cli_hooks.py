@@ -960,6 +960,9 @@ def test_a_huge_log_keeps_only_the_latest_conversation(run, monkeypatch):
     unbound.save_logs([_entry("cancelled", "g")] + [_entry("latest", "g")] * 150)
     unbound.cleanup_old_logs()
     assert len(unbound.load_existing_logs()) == 150  # its running turn stays whole
+    unbound.save_logs([_entry("latest", "g"), _entry("other", "g")] * 75 + [_entry("latest", "g")])
+    unbound.cleanup_old_logs()
+    assert {log["event"]["conversation_id"] for log in unbound.load_existing_logs()} == {"latest"}
 
 
 @pytest.mark.parametrize("gap", [r"\t", r"\u0020"])
@@ -1188,8 +1191,9 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     assert clear() == 0 and not path.exists()
     path.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))  # the script install's block
     assert clear() == 0 and not path.exists()
-    path.write_text(ours.replace(mdm.GROK_HOOKS_END, ""))
-    assert clear() == 1 and "hook cursor" in path.read_text()
+    for end in ("", "a = 1\n" + mdm.GROK_HOOKS_END + " ended above"):  # lost, or an admin's note that starts like it
+        path.write_text(ours.replace(mdm.GROK_HOOKS_END, end))
+        assert clear() == 1 and "hook cursor" in path.read_text()
     for command in (r"/opt/unbound/current/unbound-hook/unbound-hook hook\u0020cursor stop", r"/opt/\u0075nbound/\u0075nbound-hook hook cursor stop"):
         path.write_text(f'[[hooks.stop]]\ncommand = "{command}"\n')
         assert clear() == 1 and path.exists()  # rewritten by another tool
