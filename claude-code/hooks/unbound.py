@@ -103,6 +103,10 @@ APPROVAL_TIMEOUT = 4 * 60 * 60
 # fail-open return still runs when the gateway never answers.
 PRETOOL_ATTEMPTS = 2
 
+# Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
+NSCURL_PATH = '/usr/bin/nscurl'
+PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
+
 DISCOVERY_DEBOUNCE_SECONDS = 24 * 3600
 DISCOVERY_STALE_LOCK_SECONDS = 15 * 60
 DISCOVERY_CACHE_PATH = Path.home() / ".unbound" / "discovery-cache.json"
@@ -1122,6 +1126,78 @@ def resolve_tool_use_id(event: Dict) -> str:
     return event.get('tool_use_id') or _synthetic_tool_use_id(event)
 
 
+def _nscurl_usable(url: str) -> bool:
+    # nscurl does not read curl's config file, which can carry a proxy.
+    return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
+            and url.startswith('https://') and os.access(NSCURL_PATH, os.X_OK)
+            and not any(os.environ.get(name) for name in PROXY_ENV_NAMES)
+            and _transfer_curlrc({}) is None)
+
+
+def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["curl", "-fsSL", "-X", "POST",
+         "-H", f"Authorization: Bearer {api_key}",
+         "-H", "Content-Type: application/json",
+         "--data-binary", "@-", url],
+        input=body,
+        capture_output=True,
+        timeout=timeout
+    )
+
+
+def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Optional[subprocess.CompletedProcess]:
+    """None when there is no HTTP reply to act on, or only a redirect."""
+    fd, body_path = tempfile.mkstemp(prefix='unbound-')
+    try:
+        with os.fdopen(fd, 'wb') as body_file:
+            body_file.write(body)
+        # Redirects stay with curl, which drops the token when the host changes.
+        result = subprocess.run(
+            [NSCURL_PATH, "-i", "--ignore-location", "-m", str(timeout), "-M", "POST", "-T", body_path,
+             "-H", f"Authorization: Bearer {api_key}",
+             "-H", "Content-Type: application/json", url],
+            capture_output=True,
+            timeout=timeout
+        )
+    finally:
+        os.unlink(body_path)
+    # nscurl exits 0 on every failure, so the status line decides the return code.
+    head, *payload = re.split(rb'\r?\n\r?\n', result.stdout, maxsplit=1)
+    status = re.match(rb'HTTP/\S+ (\d{3})', head)
+    if not status or status.group(1).startswith(b'3'):
+        return None
+    if status.group(1).startswith(b'2'):
+        return subprocess.CompletedProcess(result.args, 0, b''.join(payload), result.stderr)
+    return subprocess.CompletedProcess(result.args, 22, b'', b'nscurl: ' + status.group(0))
+
+
+def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int) -> subprocess.CompletedProcess:
+    """nscurl for the first attempt where usable, curl for every retry."""
+    if attempt == 0 and _nscurl_usable(url):
+        started = time.monotonic()
+        try:
+            result = _post_with_nscurl(url, api_key, body, timeout)
+        except OSError:
+            result = None
+        if result is not None:
+            return result
+        # curl still gets this attempt, within the same time limit.
+        timeout -= time.monotonic() - started
+    return _post_with_curl(url, api_key, body, timeout)
+
+
+def _post_json_without_retry_loop(url: str, api_key: str, body: bytes, timeout: int) -> subprocess.CompletedProcess:
+    if _nscurl_usable(url):
+        try:
+            result = _post_with_nscurl(url, api_key, body, timeout)
+            if result is not None and result.returncode == 0:
+                return result
+        except Exception as e:
+            log_error(f"nscurl send failed: {str(e)}", 'api_call')
+    return _post_with_curl(url, api_key, body, timeout)
+
+
 def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
     """Send request to /v1/hooks/pretool endpoint."""
     if not api_key:
@@ -1132,28 +1208,12 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
 
     for attempt in range(PRETOOL_ATTEMPTS):
         try:
-            result = subprocess.run(
-                ["curl", "-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
-                 "-H", "Content-Type: application/json",
-                 "--data-binary", "@-", url],
-                input=data.encode(),
-                capture_output=True,
-                timeout=20
-            )
+            result = _post_json(url, api_key, data.encode(), 20, attempt)
 
-            # rc==0 means curl got an HTTP 2xx (-f fails on 4xx/5xx), so the
-            # server accepted the request. Do NOT retry on success — a retry
-            # would re-deliver the same pre-tool event (duplicate). Parse the
-            # body if present, otherwise return {} (an empty 2xx is still a
-            # successful, non-blocking allow).
+            # rc==0 means HTTP 2xx. A readable reply is never re-sent; an empty or
+            # non-JSON one raises here and counts as a failed attempt.
             if result.returncode == 0:
-                if result.stdout:
-                    try:
-                        return json.loads(result.stdout.decode('utf-8'))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        return {}
-                return {}
+                return json.loads(result.stdout.decode('utf-8'))
         except Exception as e:
             log_error(f"Hook API error: {str(e)}", 'api_call')
 
@@ -1187,15 +1247,7 @@ def poll_approval_status(api_key: str, policy_ids: list, application_id: str, re
         time.sleep(_next_poll_interval(time.monotonic() - start))
         for attempt in range(3):
             try:
-                result = subprocess.run(
-                    ["curl", "-fsSL", "-X", "POST",
-                     "-H", f"Authorization: Bearer {api_key}",
-                     "-H", "Content-Type: application/json",
-                     "--data-binary", "@-", url],
-                    input=body.encode(),
-                    capture_output=True,
-                    timeout=10
-                )
+                result = _post_json(url, api_key, body.encode(), 10, attempt)
                 if result.returncode == 0 and result.stdout:
                     resp = json.loads(result.stdout.decode('utf-8'))
                     decision = resp.get('decision', 'pending')
@@ -4394,13 +4446,8 @@ def _sync_skills_once(api_key: str) -> None:
         # Both labels share this folder, so the gateway syncs claude-code and cowork as one skill set.
         payload = json.dumps({'installed': installed_skill_report(),
                               'app_label': os.environ.get('UNBOUND_SKILL_SYNC_APP_LABEL') or 'claude-code'})
-        result = subprocess.run(
-            ["curl", "-fsSL", "-X", "POST",
-             "-H", f"Authorization: Bearer {api_key}",
-             "-H", "Content-Type: application/json",
-             "--data-binary", "@-", f"{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync"],
-            input=payload.encode(), capture_output=True, timeout=SKILLS_SYNC_TIMEOUT_SECONDS,
-        )
+        result = _post_json_without_retry_loop(
+            f"{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync", api_key, payload.encode(), SKILLS_SYNC_TIMEOUT_SECONDS)
         if result.returncode != 0 or not result.stdout:
             return
         plan = json.loads(result.stdout.decode('utf-8'))
@@ -12279,15 +12326,7 @@ def send_to_api(exchange: Dict, api_key: str) -> bool:
 
     for attempt in range(3):
         try:
-            result = subprocess.run(
-                ["curl", "-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
-                 "-H", "Content-Type: application/json",
-                 "--data-binary", "@-", url],
-                input=data,
-                capture_output=True,
-                timeout=10
-            )
+            result = _post_json(url, api_key, data, 10, attempt)
 
             if result.returncode == 0:
                 return True
