@@ -2208,3 +2208,10 @@ def test_clear_fails_when_the_grok_block_cannot_be_removed(env, monkeypatch):
     """Its entries still run the managed script, so `clear` must not report a clean uninstall."""
     monkeypatch.setattr(env["modules"]["cursor"], "remove_grok_managed_hooks", lambda *a, **k: False)
     assert clear_cmd.run([]) == 1
+
+
+def test_clear_ignores_cursor_failures_other_than_the_grok_block(env, monkeypatch, capsys):
+    """Only a registration left in place fails clear; other cursor teardown misses keep the old behaviour."""
+    monkeypatch.setattr(env["modules"]["cursor"], "clear_setup", lambda **k: False)
+    clear_cmd.run([])
+    assert "cursor" not in capsys.readouterr().err

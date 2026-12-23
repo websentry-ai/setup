@@ -71,8 +71,9 @@ def run(argv) -> int:
         try:
             m = load_mdm_setup_module(tool)
             m.DEBUG = True
-            ok = m.clear_setup(argv=argv, mdm_key=mdm_key, mdm_backend=mdm_backend)
-            if tool == "cursor" and ok is False:  # e.g. a Grok block it couldn't remove still runs the hook
+            m.clear_setup(argv=argv, mdm_key=mdm_key, mdm_backend=mdm_backend)
+            # A Grok block left in place still runs the hook; asking again is a no-op once it's gone.
+            if tool == "cursor" and not m.remove_grok_managed_hooks():
                 failures.append(tool)
         except SystemExit:
             failures.append(tool)
