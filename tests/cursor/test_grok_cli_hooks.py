@@ -40,9 +40,7 @@ def test_block_mirrors_every_hooks_json_entry_with_its_timeout():
     parsed = _entries(mdm.render_grok_hooks_block(HOOKS, _quoted))
     assert set(parsed) == set(HOOKS)
     for event, entries in HOOKS.items():
-        # hooks.json holds milliseconds, Grok reads seconds: 15000 must become 15, not about four hours.
-        assert [e.get("timeout") for e in parsed[event]] == [
-            e["timeout"] // 1000 if "timeout" in e else None for e in entries]
+        assert [e.get("timeout") for e in parsed[event]] == [e.get("timeout") for e in entries]
         # Cursor's own entry shape: command straight under the event, no inner `hooks` list.
         assert all(set(e) <= {"command", "timeout"} for e in parsed[event])
 
@@ -58,7 +56,7 @@ def test_commands_are_absolute_and_shell_quoted():
 def test_binary_commands_render_as_valid_toml():
     cmd = '"/usr/local/bin/unbound-hook" hook cursor preToolUse'
     parsed = _entries(mdm.render_grok_hooks_block({"preToolUse": [{"timeout": 15000}]}, lambda ev: cmd))
-    assert parsed == {"preToolUse": [{"command": cmd, "timeout": 15}]}
+    assert parsed == {"preToolUse": [{"command": cmd, "timeout": 15000}]}
 
 
 # --- write / remove ---------------------------------------------------------
@@ -459,3 +457,10 @@ def test_a_hard_linked_config_is_refused(tmp_path):
     os.link(secret, path)
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
     assert secret.read_text() == 'token = "s"\n'
+
+
+def test_gating_hooks_outlast_an_approval_wait():
+    """Grok kills a hook at its timeout (seconds) and lets the call through, so it must cover the whole approval poll."""
+    parsed = _entries(mdm.render_grok_hooks_block(HOOKS, _quoted))
+    for event in ("preToolUse", "beforeShellExecution", "beforeMCPExecution"):
+        assert all(e["timeout"] > unbound.APPROVAL_TIMEOUT for e in parsed[event])

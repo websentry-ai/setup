@@ -1000,8 +1000,8 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
         for entry in entries:
             lines.append(f"[[hooks.{event}]]")
             lines.append(f"command = {json.dumps(command_for(event), ensure_ascii=False)}")
-            if isinstance(entry.get("timeout"), int):  # hooks.json holds milliseconds; Grok reads seconds
-                lines.append(f"timeout = {-(-entry['timeout'] // 1000)}")
+            if isinstance(entry.get("timeout"), int):  # seconds in both; long enough to wait for an approval
+                lines.append(f"timeout = {entry['timeout']}")
     lines.append(GROK_HOOKS_END)
     return "\n".join(lines) + "\n"
 
@@ -1157,7 +1157,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         return False, hooks_changed
     # The event as an argument (the script ignores it) keeps each command distinct: Grok skips an entry whose
     # command another hook already runs.
-    if not write_grok_managed_hooks(cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {event}"):
+    if not write_grok_managed_hooks(cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {shlex.quote(event)}"):
         if hooks_changed:  # Cursor's hooks are in place; a later run sees hooks.json unchanged and wouldn't restart
             restart_cursor()
         return False, hooks_changed
