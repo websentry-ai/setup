@@ -928,26 +928,32 @@ def get_grok_managed_config() -> Optional[Path]:
 
 
 def _strip_grok_hooks_block(text: str) -> str:
-    """The text without our block. Untouched unless both markers are there, in order."""
+    """The text without our block. Untouched unless each marker is there exactly once, in order."""
     lines = text.splitlines(keepends=True)
     marks = [line.strip() for line in lines]
-    try:
-        start = marks.index(GROK_HOOKS_BEGIN)
-        end = marks.index(GROK_HOOKS_END, start + 1)
-    except ValueError:
+    if marks.count(GROK_HOOKS_BEGIN) != 1 or marks.count(GROK_HOOKS_END) != 1:  # don't guess which lines are ours
         return text
-    if GROK_HOOKS_BEGIN in marks[start + 1:]:  # a second begin: don't guess which lines are ours
+    start, end = marks.index(GROK_HOOKS_BEGIN), marks.index(GROK_HOOKS_END)
+    if end < start:
         return text
     return "".join(lines[:start] + lines[end + 1:])
 
 
+_TOML_KEY = r"[\w-]+(\.[\w-]+)*"
+_TOML_VALUE = r"""("[^"\\]*"|'[^']*'|true|false|-?\d+(\.\d+)?)"""
+_PLAIN_TOML_LINE = re.compile(
+    rf"\s*(\[{_TOML_KEY}\]|\[\[{_TOML_KEY}\]\]|{_TOML_KEY}\s*=\s*"
+    rf"({_TOML_VALUE}|\[\s*({_TOML_VALUE}\s*(,\s*{_TOML_VALUE}\s*)*,?)?\s*\]))?\s*(#.*)?", re.ASCII)
+
+
 def _parses_as_toml(text: str, rest: str = "") -> bool:
-    """False when it won't parse. Older Pythons have no tomllib, so there any mention of hooks
-    outside our block (rest), the only thing our entries could clash with, counts as no."""
+    """False when it won't parse. Older Pythons have no tomllib, so there every line outside our block (rest)
+    must be a plain setting we can vouch for, and none may name hooks, which our entries could clash with."""
     try:
         import tomllib
     except ImportError:
-        return not re.search(r"hooks|\\u", rest, re.IGNORECASE)  # an escaped key could spell hooks
+        return all(_PLAIN_TOML_LINE.fullmatch(line) and not re.search(r"\bhooks\b", line.split("#")[0])
+                   for line in rest.splitlines())
     try:
         tomllib.loads(text)
         return True
@@ -1030,7 +1036,7 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
         if rest == old and (GROK_HOOKS_BEGIN in old or GROK_HOOKS_END in old):
-            raise ValueError("our block there is missing a marker")
+            raise ValueError("our block's markers there are incomplete or repeated")
         rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if not _parses_as_toml(new, rest):
@@ -1078,7 +1084,7 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
         old = raw.decode("utf-8")
         rest = _strip_grok_hooks_block(old)
         if rest == old:
-            raise ValueError("our block there is missing a marker")
+            raise ValueError("our block's markers there are incomplete or repeated")
         _check_unchanged(path, raw)
         if rest.strip():
             _replace_text(path, rest.rstrip() + "\n")

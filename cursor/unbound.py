@@ -764,8 +764,13 @@ def _attribution_footer(trace_id=None):
     return '\n\nEnforced by Unbound'
 
 
+_unsaved_repo_policies = None  # this run's fresh policies, when the cache can't be written
+
+
 def get_repo_policies():
     """Repo-scope policies from cache, [] if absent; a stale cache still applies."""
+    if _unsaved_repo_policies is not None:
+        return _unsaved_repo_policies
     cache = _read_policy_cache_raw()
     if cache is None:
         return []
@@ -800,7 +805,9 @@ def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, rep
         with open(POLICY_CACHE_FILE, 'w', encoding='utf-8') as f:
             f.write(json.dumps(cache))
     except (OSError, TypeError):
-        pass
+        global _unsaved_repo_policies
+        if isinstance(repo_policies, list):
+            _unsaved_repo_policies = repo_policies
 
 
 def _gateway_unreachable_response():
@@ -1504,7 +1511,15 @@ def process_pre_tool_use(event, api_key):
     gate = _repo_gate_evaluate(event, event.get('tool_name', ''))
     if gate:
         return _repo_gate_deny_response(gate['repo'], gate.get('trace_id'))
-    return _evaluate_pre_tool_use_policies(event, api_key)
+    return _gate_on_unsaved_policies(_evaluate_pre_tool_use_policies(event, api_key), event, event.get('tool_name', ''))
+
+
+def _gate_on_unsaved_policies(response, event, tool_name, command=''):
+    """Re-run the repo gate when this call's policies couldn't be saved for the next one, as in a sandbox."""
+    if _unsaved_repo_policies is None or response.get('permission') == 'deny':
+        return response
+    gate = _repo_gate_evaluate(event, tool_name, command)
+    return _repo_gate_deny_response(gate['repo'], gate.get('trace_id')) if gate else response
 
 
 def _evaluate_pre_tool_use_policies(event, api_key):
@@ -2844,10 +2859,24 @@ def _read_mcp_server_config(server_name, config_path):
         return None
 
 
+def _grok_mcp_server_config(event, server_name):
+    """The Grok CLI has its own server list, so trust the address it puts on the event over Cursor's files.
+    The launch command arrives joined by spaces; it is just the name when Grok has no config for the server."""
+    url, command = event.get('mcp_server_url') or event.get('url'), event.get('command')
+    if isinstance(url, str) and url:
+        return {'url': url}
+    if not isinstance(command, str) or not command.strip() or command == server_name:
+        return None
+    program, *args = command.split()
+    return {'command': program, 'args': args} if args else {'command': program}
+
+
 def _cursor_mcp_server_config(event, server_name):
     """Cursor loads MCP servers from each workspace's .cursor/mcp.json before
     ~/.cursor/mcp.json. A remote server defined elsewhere (a plugin) is still
     identified by the URL on the event. Returns (config, workspace root or None)."""
+    if _in_grok_cli():
+        return _grok_mcp_server_config(event, server_name), None
     roots = [r for r in (event.get('workspace_roots') or []) if isinstance(r, str) and r]
     for root in roots:
         cfg = _read_mcp_server_config(server_name, Path(root) / '.cursor' / 'mcp.json')
@@ -2865,8 +2894,9 @@ def process_pre_tool_use_execution(event, api_key, tool_name, command, mcp_serve
     gate = _repo_gate_evaluate(event, tool_name, command)
     if gate:
         return _repo_gate_deny_response(gate['repo'], gate.get('trace_id'))
-    return _evaluate_pre_tool_use_execution_policies(
+    response = _evaluate_pre_tool_use_execution_policies(
         event, api_key, tool_name, command, mcp_server=mcp_server, mcp_tool=mcp_tool)
+    return _gate_on_unsaved_policies(response, event, tool_name, command)
 
 
 def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command, mcp_server=None, mcp_tool=None):
@@ -11094,6 +11124,10 @@ def main():
             # No repo gate here: conversation is never gated, but this call refreshes the policy cache so the session's first gated TOOL call is enforceable.
             response = process_user_prompt_submit(event, api_key)
 
+            # Before a deny too: Grok runs its own prompts, such as a finished background task's, whatever we answer.
+            if _in_grok_cli() and conversation_id and generation_id:
+                _save_grok_turn(conversation_id, generation_id)
+
             # If denied, log the event, transform response for Cursor format and exit
             if response.get('decision') in ('deny', 'block'):
                 append_to_audit_log({
@@ -11106,9 +11140,6 @@ def main():
                 }
                 _emit(json.dumps(cursor_response))
                 handle_deny_and_exit(cursor_response)
-
-            if _in_grok_cli() and conversation_id and generation_id:
-                _save_grok_turn(conversation_id, generation_id)
 
         if hook_event_name == 'postToolUse' and event.get('tool_name') == 'Read' and _in_grok_cli():
             event.pop('tool_output', None)  # Grok still sends the text of a read we denied

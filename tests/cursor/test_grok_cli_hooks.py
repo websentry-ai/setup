@@ -332,7 +332,11 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
 @pytest.mark.parametrize("admin,ok", [
     ("", True),
     ('model = "grok-4"\n', True),
+    ('# hooks live elsewhere\n[agent]\nallow_managed_hooks_only = true\ndirs = ["a", "b"]  # two\n', True),
     ("hooks = {}\n", False),
+    ("[model\n", False),
+    ("model = \n", False),
+    ('model = """\nx\n"""\n', False),  # valid, but not a line we can vouch for
     ('[hooks.preToolUse]\ncommand = "/opt/guard.sh"\n', False),
     ('[[hooks.stop.hooks]]\ncommand = "/opt/x"\n', False),
     ('"\\u0068ooks" = {}\n', False),  # an escaped key that spells hooks
@@ -577,12 +581,11 @@ def test_a_blocked_prompt_gives_grok_its_reason(run, monkeypatch, verdict):
     assert run(event, grok=False)[::2] == (2, "")
 
 
-def test_a_turn_survives_another_sessions_log_trim_and_a_blocked_prompt(run, monkeypatch):
+def test_a_turn_survives_another_sessions_log_trim(run, monkeypatch):
     """The turn id has its own file, so rewriting the log can't move later tool events to another turn."""
-    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {"decision": "deny"} if e["prompt"] == "bad" else {})
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {})
     prompt = {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "a"}
     run({**prompt, "prompt": "hi", "generation_id": "g1"})
-    run({**prompt, "prompt": "bad", "generation_id": "blocked"})
     unbound.save_logs([])
     run({"hook_event_name": "afterShellExecution", "conversation_id": "a", "generation_id": "", "command": "ls"})
     assert [e["event"]["generation_id"] for e in unbound.load_existing_logs()] == ["g1"]
@@ -665,3 +668,52 @@ def test_a_log_that_cannot_be_used_is_reported(run, monkeypatch):
     unbound.append_to_audit_log({})
     unbound.load_existing_logs()
     assert len(errors) == 2
+
+
+def test_a_denied_prompt_grok_runs_anyway_keeps_its_tool_calls(run, monkeypatch):
+    """Grok ignores our deny on prompts it sends itself, such as a background task's wake."""
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {"decision": "deny"})
+    run({"hook_event_name": "beforeSubmitPrompt", "conversation_id": "a", "prompt": "x", "generation_id": "wake"})
+    run({"hook_event_name": "afterShellExecution", "conversation_id": "a", "generation_id": "", "command": "ls"})
+    assert [e["event"]["generation_id"] for e in unbound.load_existing_logs()] == ["wake", "wake"]
+
+
+def test_a_stray_end_marker_before_a_whole_block_is_reported(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    block = mdm.render_grok_hooks_block(HOOKS, _quoted)
+    text = block.replace(mdm.GROK_HOOKS_BEGIN + "\n", "") + "\n" + block
+    path.write_text(text)
+    assert mdm.remove_grok_managed_hooks(path) is False
+    assert path.read_text() == text
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_repo_policies_that_cannot_be_saved_gate_this_very_call(monkeypatch, tmp_path, writable):
+    """In a Grok sandbox the cache never fills, so waiting for the next call would mean never."""
+    blocker = tmp_path / "a-file"
+    blocker.write_text("")
+    monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", (tmp_path if writable else blocker) / "cache.json")
+    monkeypatch.setattr(unbound, "_unsaved_repo_policies", None)
+    monkeypatch.setattr(unbound, "_repo_gate_evaluate", lambda *a: {"repo": "a/b"} if unbound._unsaved_repo_policies else None)
+
+    def reply(*a, **k):
+        unbound._cache_policies_from_response({"repo_policies": [{"id": 1}], "policy_check_failure_action": "allow"})
+        return {}
+    monkeypatch.setattr(unbound, "_evaluate_pre_tool_use_execution_policies", reply)
+    response = unbound.process_pre_tool_use_execution({"command": "git push"}, "key", "Shell", "git push")
+    assert response.get("permission") == (None if writable else "deny")
+
+
+@pytest.mark.parametrize("fields,config", [
+    ({"command": "npx -y server"}, {"command": "npx", "args": ["-y", "server"]}),
+    ({"command": "gh"}, None),  # Grok sends the bare name when it has no config
+    ({"url": "https://x/mcp"}, {"url": "https://x/mcp"}),
+])
+def test_an_mcp_server_in_grok_is_identified_by_the_event(monkeypatch, tmp_path, fields, config):
+    stale = tmp_path / "mcp.json"
+    stale.write_text('{"mcpServers": {"gh": {"command": "other"}}}')
+    monkeypatch.setattr(unbound, "CURSOR_MCP_CONFIG_PATH", stale)
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    assert unbound._cursor_mcp_server_config(fields, "gh") == (config, None)
+    monkeypatch.delenv("GROK_HOOK_EVENT")
+    assert unbound._cursor_mcp_server_config(fields, "gh") == ({"command": "other"}, None)
