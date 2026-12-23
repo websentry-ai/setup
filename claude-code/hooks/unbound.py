@@ -106,6 +106,7 @@ PRETOOL_ATTEMPTS = 2
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'
 PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
+CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
 
 DISCOVERY_DEBOUNCE_SECONDS = 24 * 3600
 DISCOVERY_STALE_LOCK_SECONDS = 15 * 60
@@ -1126,12 +1127,25 @@ def resolve_tool_use_id(event: Dict) -> str:
     return event.get('tool_use_id') or _synthetic_tool_use_id(event)
 
 
+def _system_proxy_configured() -> bool:
+    """Whether macOS settings name a proxy, which nscurl follows and curl does not; true when unknown."""
+    try:
+        result = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, timeout=2)
+    except Exception:
+        return True
+    return result.returncode != 0 or bool(re.search(
+        rb'\b(HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable) : 1\b',
+        result.stdout))
+
+
 def _nscurl_usable(url: str) -> bool:
-    # nscurl does not read curl's config file, which can carry a proxy.
+    # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
     return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
             and url.startswith('https://') and os.access(NSCURL_PATH, os.X_OK)
-            and not any(os.environ.get(name) for name in PROXY_ENV_NAMES)
-            and _transfer_curlrc({}) is None)
+            and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
+            and _transfer_curlrc({}) is None
+            and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
+            and not _system_proxy_configured())
 
 
 def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subprocess.CompletedProcess:
@@ -1163,12 +1177,20 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Opti
     finally:
         os.unlink(body_path)
     # nscurl exits 0 on every failure, so the status line decides the return code.
-    head, *payload = re.split(rb'\r?\n\r?\n', result.stdout, maxsplit=1)
+    reply = re.sub(rb'\A(?:HTTP/\S+ 1\d\d.*?\r?\n\r?\n)+', b'', result.stdout, flags=re.DOTALL)
+    head, *payload = re.split(rb'\r?\n\r?\n', reply, maxsplit=1)
     status = re.match(rb'HTTP/\S+ (\d{3})', head)
     if not status or status.group(1).startswith(b'3'):
         return None
     if status.group(1).startswith(b'2'):
-        return subprocess.CompletedProcess(result.args, 0, b''.join(payload), result.stderr)
+        reply_body = b''.join(payload)
+        if reply_body.strip():
+            try:
+                json.loads(reply_body.decode('utf-8'))
+            except ValueError:
+                # nscurl reports a reply cut off mid-body as a success; curl fails it with 18.
+                return subprocess.CompletedProcess(result.args, 18, b'', b'nscurl: incomplete reply')
+        return subprocess.CompletedProcess(result.args, 0, reply_body, result.stderr)
     return subprocess.CompletedProcess(result.args, 22, b'', b'nscurl: ' + status.group(0))
 
 
@@ -1210,10 +1232,18 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
         try:
             result = _post_json(url, api_key, data.encode(), 20, attempt)
 
-            # rc==0 means HTTP 2xx. A readable reply is never re-sent; an empty or
-            # non-JSON one raises here and counts as a failed attempt.
+            # rc==0 means curl got an HTTP 2xx (-f fails on 4xx/5xx), so the
+            # server accepted the request. Do NOT retry on success — a retry
+            # would re-deliver the same pre-tool event (duplicate). Parse the
+            # body if present, otherwise return {} (an empty 2xx is still a
+            # successful, non-blocking allow).
             if result.returncode == 0:
-                return json.loads(result.stdout.decode('utf-8'))
+                if result.stdout:
+                    try:
+                        return json.loads(result.stdout.decode('utf-8'))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        return {}
+                return {}
         except Exception as e:
             log_error(f"Hook API error: {str(e)}", 'api_call')
 

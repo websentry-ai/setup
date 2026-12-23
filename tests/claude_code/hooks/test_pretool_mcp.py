@@ -1712,7 +1712,9 @@ class TestGatewayTransport(unittest.TestCase):
         self.calls = []
         self.uploads = []
         self.commands = []
-        env = {k: v for k, v in os.environ.items() if k not in unbound.PROXY_ENV_NAMES}
+        self.system_proxy = _curl(b"<dictionary> {\n  FTPPassive : 1\n}\n")
+        unset = unbound.PROXY_ENV_NAMES + unbound.CERT_ENV_NAMES + ("XDG_CONFIG_HOME",)
+        env = {k: v for k, v in os.environ.items() if k not in unset}
         release = MagicMock(release="25.0.0")
         for patcher in (patch.dict(os.environ, env, clear=True),
                         patch.object(unbound.sys, "platform", "darwin"),
@@ -1729,6 +1731,8 @@ class TestGatewayTransport(unittest.TestCase):
         replies = list(replies)
 
         def fake_run(argv, **kwargs):
+            if argv[0] == "/usr/sbin/scutil":
+                return self.system_proxy(argv)
             client = "curl" if argv[0] == "curl" else "nscurl"
             self.calls.append(client)
             self.commands.append((argv, kwargs["timeout"]))
@@ -1784,26 +1788,49 @@ class TestGatewayTransport(unittest.TestCase):
         self.assertEqual(self.calls, ["nscurl", "curl"])
         self.assertFalse(self.uploads[0][0].exists())
 
-    def test_an_unreadable_2xx_is_retried(self):
-        for body in (b"", b'{"decision": "de', b"<html>"):
-            with self.subTest(body=body):
-                self.calls.clear()
-                result = self._pretool(_nscurl(body), _curl(b'{"decision": "deny"}'))
-                self.assertEqual(result, {"decision": "deny"})
-                self.assertEqual(self.calls, ["nscurl", "curl"])
-
-    def test_unreadable_replies_on_every_attempt_give_no_verdict(self):
-        self.assertEqual(self._pretool(_nscurl(b""), _curl(b"")), {})
-        self.assertEqual(len(self.calls), unbound.PRETOOL_ATTEMPTS)
-
-    def test_curl_only_machines_retry_an_unreadable_2xx_too(self):
-        with patch.object(unbound.sys, "platform", "linux"):
-            result = self._pretool(_curl(b""), _curl(b'{"decision": "deny"}'))
+    def test_a_reply_nscurl_cut_off_is_retried_with_curl(self):
+        result = self._pretool(_nscurl(b'{"decision": "de'), _curl(b'{"decision": "deny"}'))
         self.assertEqual(result, {"decision": "deny"})
-        self.assertEqual(self.calls, ["curl", "curl"])
+        self.assertEqual(self.calls, ["nscurl", "curl"])
+
+    def test_an_accepted_event_with_an_empty_reply_is_not_sent_again(self):
+        self.assertEqual(self._pretool(_nscurl(b"")), {})
+        self.assertEqual(self.calls, ["nscurl"])
+
+    def test_curl_only_machines_never_resend_an_accepted_event(self):
+        for body in (b"", b"<html>"):
+            with self.subTest(body=body), patch.object(unbound.sys, "platform", "linux"):
+                self.calls.clear()
+                self.assertEqual(self._pretool(_curl(body)), {})
+                self.assertEqual(self.calls, ["curl"])
+
+    def test_interim_replies_before_the_final_one_are_skipped(self):
+        final = _nscurl()([]).stdout
+        interim = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+        self.assertEqual(self._pretool(_curl(interim + final)), {"decision": "deny"})
+        self.assertEqual(self.calls, ["nscurl"])
+
+    def test_a_proxy_in_macos_settings_keeps_the_mac_on_curl(self):
+        def missing(argv):
+            raise FileNotFoundError(argv[0])
+
+        for key in (b"HTTPSEnable", b"ProxyAutoConfigEnable", b"ProxyAutoDiscoveryEnable", b"SOCKSEnable"):
+            with self.subTest(key=key):
+                self.calls.clear()
+                self.system_proxy = _curl(b"<dictionary> {\n  " + key + b" : 1\n}\n")
+                self._pretool(_curl(b'{"decision": "deny"}'))
+                self.assertEqual(self.calls, ["curl"])
+        for unknown in (_curl(returncode=1), missing):
+            self.calls.clear()
+            self.system_proxy = unknown
+            self._pretool(_curl(b'{"decision": "deny"}'))
+            self.assertEqual(self.calls, ["curl"])
 
     def test_nscurl_is_not_used_where_it_is_not_eligible(self):
         url = "https://gateway.example"
+        scutil = patch.object(unbound.subprocess, "run", lambda argv, **kwargs: self.system_proxy(argv))
+        scutil.start()
+        self.addCleanup(scutil.stop)
         self.assertTrue(unbound._nscurl_usable(url))
         self.assertFalse(unbound._nscurl_usable("http://gateway.example"))
         for target, name, value in ((unbound.sys, "platform", "linux"), (unbound, "NSCURL_PATH", "/nope")):
@@ -1813,9 +1840,13 @@ class TestGatewayTransport(unittest.TestCase):
             self.assertFalse(unbound._nscurl_usable(url))
         with patch.object(unbound.os, "uname", return_value=MagicMock(release="24.6.0"), create=True):
             self.assertFalse(unbound._nscurl_usable(url))
-        for name in unbound.PROXY_ENV_NAMES:
-            with patch.dict(os.environ, {name: "http://proxy.example:8080"}):
+        for name in unbound.PROXY_ENV_NAMES + unbound.CERT_ENV_NAMES:
+            with patch.dict(os.environ, {name: "custom"}):
                 self.assertFalse(unbound._nscurl_usable(url), name)
+        with tempfile.TemporaryDirectory() as config_home, patch.dict(os.environ, {"XDG_CONFIG_HOME": config_home}):
+            self.assertTrue(unbound._nscurl_usable(url))
+            Path(config_home, "curlrc").write_text("proxy = proxy.example")
+            self.assertFalse(unbound._nscurl_usable(url))
 
     def test_an_accepted_upload_with_no_reply_body_is_not_sent_again(self):
         self.assertTrue(self._run(lambda: unbound.send_to_api({"a": 1}, "key"), _nscurl(b"")))
