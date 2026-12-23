@@ -2927,7 +2927,8 @@ def _grok_mcp_server_config(event, server_name):
     home, first_root = Path.home(), next(iter(roots), None)
     grok_home = Path(os.environ.get('GROK_HOME') or home / '.grok')
     places = (
-        [(_grok_configured_server, Path(r) / '.grok' / 'config.toml', r) for r in roots]
+        [(_grok_configured_server, Path('/etc/grok/managed_config.toml'), first_root)]
+        + [(_grok_configured_server, Path(r) / '.grok' / 'config.toml', r) for r in roots]
         + [(_grok_configured_server, grok_home / 'config.toml', first_root),
            (_read_mcp_server_config, home / '.claude.json', first_root)]
         + [(_read_mcp_server_config, Path(r) / '.cursor' / 'mcp.json', r) for r in roots]
@@ -3012,7 +3013,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
     _attach_tool_content_hash(metadata)
 
-    approval_key = f"{conversation_id}:{tool_name}:{command}"  # an approval is for the conversation that asked
+    # An approval is for the conversation that asked, and for the folder the command runs in.
+    approval_key = f"{conversation_id}:{tool_name}:{metadata.get('cwd') or ''}:{command}"
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {

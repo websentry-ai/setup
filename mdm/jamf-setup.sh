@@ -91,12 +91,12 @@ clear_with_binary() {
 # Grok keeps running our entries after the binary they call is gone, so take them out without it.
 # Fails when they are still there. Same markers as cursor/mdm/setup.py.
 remove_grok_block() {
-  local f="$1" rest
-  { [[ -f "$f" ]] && grep -q 'unbound-hook.*hook cursor' "$f"; } || return 0
+  local f="$1" rest ours='(>>>|<<<) unbound cursor hooks|cursor/hooks/unbound\.py|unbound-hook.*hook cursor'
+  { [[ -f "$f" ]] && grep -qiE "$ours" "$f"; } || return 0
   [[ ! -L "$f" ]] || return 1
   rest="$(awk '/^# >>> unbound cursor hooks/{s=1;b++} !s{print} /^# <<< unbound cursor hooks/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' "$f")" || return 1
   if [[ "$rest" == *[![:space:]]* ]]; then printf '%s\n' "$rest" > "$f"; else rm -f "$f"; fi || return 1
-  ! grep -qs 'unbound-hook.*hook cursor' "$f"
+  ! grep -qisE "$ours" "$f"
 }
 
 # Each slot accepts generic booleans plus only its own token.

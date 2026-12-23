@@ -876,6 +876,17 @@ def test_an_approval_belongs_to_the_conversation_that_asked(monkeypatch, tmp_pat
     assert polled == [1, 1]
 
 
+def test_an_approval_is_for_the_folder_the_command_runs_in(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "log")
+    monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
+    monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: {"decision": "approval_required", "approvalCheck": {}})
+    monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: "approved")
+    ask = lambda cwd: unbound._evaluate_pre_tool_use_execution_policies(
+        {"conversation_id": "a", "command": "rm -rf build", "cwd": cwd}, "key", "Shell", "rm -rf build")
+    assert ask("/a")["permission"] == "deny" and ask("/b")["permission"] == "deny" and ask("/a") == {}
+
+
 def test_approvals_nobody_retried_are_cleaned_up(monkeypatch, tmp_path):
     monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
     unbound._set_approval_marker("old", [], "app")
@@ -980,6 +991,8 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     path.write_text('model = "x"\n\n' + ours + "[ui]\na = 1\n")
     assert clear() == 0 and tomllib.loads(path.read_text()) == {"model": "x", "ui": {"a": 1}}
     path.write_text(ours)
+    assert clear() == 0 and not path.exists()
+    path.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))  # the script install's block
     assert clear() == 0 and not path.exists()
     path.write_text(ours.replace(mdm.GROK_HOOKS_END, ""))
     assert clear() == 1 and "hook cursor" in path.read_text()
