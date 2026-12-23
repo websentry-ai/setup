@@ -501,6 +501,7 @@ def test_clear_behind_a_linked_folder_fails_only_when_our_block_is_there(tmp_pat
 def run(monkeypatch, tmp_path, capsys):
     """Send one event through main(); returns (exit code, stdout, stderr, gateway requests)."""
     monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "agent-audit.log")
+    monkeypatch.setattr(unbound, "SKILL_POLICY_STATE_ROOT", tmp_path / "state")
     monkeypatch.setattr(unbound, "get_api_key", lambda: "key")
     monkeypatch.setattr(unbound, "load_policy_cache", lambda: {"tools_to_check": ["Read"]})
     monkeypatch.setattr(unbound, "is_cache_stale", lambda cache: False)
@@ -572,23 +573,27 @@ def test_a_blocked_prompt_gives_grok_its_reason(run, monkeypatch):
     assert run(event, grok=False)[::2] == (2, "")
 
 
-def _log(conv, gen, name="afterShellExecution"):
-    unbound.append_to_audit_log({"event": {"hook_event_name": name, "conversation_id": conv, "generation_id": gen, "prompt": "hi"}})
+def test_a_turn_survives_another_sessions_log_trim_and_a_blocked_prompt(run, monkeypatch):
+    """The turn id has its own file, so rewriting the log can't move later tool events to another turn."""
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {"decision": "deny"} if e["prompt"] == "bad" else {})
+    prompt = {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "a"}
+    run({**prompt, "prompt": "hi", "generation_id": "g1"})
+    run({**prompt, "prompt": "bad", "generation_id": "blocked"})
+    unbound.save_logs([])
+    run({"hook_event_name": "afterShellExecution", "conversation_id": "a", "generation_id": "", "command": "ls"})
+    assert [e["event"]["generation_id"] for e in unbound.load_existing_logs()] == ["g1"]
 
 
-def test_a_trim_keeps_every_open_sessions_latest_prompt_and_stays_capped(run):
-    """Grok places blank-id tool events by their prompt, whichever client or session does the trim."""
-    _log("a", "old", "beforeSubmitPrompt")
-    for i in range(unbound.KEPT_PROMPTS + 5):
-        _log(f"short{i}", "g", "beforeSubmitPrompt")
-    _log("a", "new", "beforeSubmitPrompt")
-    _log("b", "g2", "beforeSubmitPrompt")
-    for _ in range(3):
-        for _ in range(unbound.AUDIT_LOG_TOTAL_LIMIT):
-            _log("b", "g2")
-        unbound.cleanup_old_logs()
-        assert len(unbound.load_existing_logs()) <= unbound.AUDIT_LOG_TOTAL_LIMIT + unbound.KEPT_PROMPTS
-        assert (unbound._latest_generation_id("a"), unbound._latest_generation_id("b")) == ("new", "g2")
+def test_a_held_call_stays_held_when_nothing_can_be_written(run, monkeypatch, tmp_path):
+    """Grok's sandbox can make our folder read-only; the hold must not turn into an allow."""
+    blocker = tmp_path / "a-file"
+    blocker.write_text("")
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", blocker / "marker")
+    monkeypatch.setattr(unbound, "AUDIT_LOG", blocker / "log")
+    code, out, err, _ = run(_READ, reply={"decision": "approval_required", "approvalCheck": {}})
+    assert code == 2 and json.loads(out)["permission"] == "deny" and "Slack" in err
+    monkeypatch.setattr(unbound, "process_user_prompt_submit", lambda e, k: {"decision": "deny", "reason": "no"})
+    assert run({"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c", "generation_id": "g", "prompt": "x"})[0] == 2
 
 
 def test_a_subagent_without_a_prompt_still_has_a_turn_key(run, monkeypatch):
@@ -605,10 +610,12 @@ def test_the_text_of_a_read_never_reaches_the_log_through_post_tool_use(run):
     assert "hunter2" not in unbound.AUDIT_LOG.read_text()
 
 
-@pytest.mark.parametrize("breakage", ["bad bytes", "unreadable"])
+@pytest.mark.parametrize("breakage", ["bad bytes", "not an object", "unreadable"])
 def test_a_broken_log_never_skips_the_policy_check(run, breakage):
     if breakage == "bad bytes":
         unbound.AUDIT_LOG.write_bytes(b"\xff\xfe\n")
+    elif breakage == "not an object":
+        unbound.AUDIT_LOG.write_text('null\n{"event": null}\n')
     else:
         unbound.AUDIT_LOG.mkdir()  # opening it raises OSError, whoever runs the test
     code, out, _, _ = run(_READ, reply=_DENY)

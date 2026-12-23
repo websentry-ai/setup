@@ -101,7 +101,6 @@ POLICY_CHECK_FAILURE_DEFAULT = 'allow'
 POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
-KEPT_PROMPTS = 20
 
 # Ensure log directory exists
 try:
@@ -851,9 +850,11 @@ def load_existing_logs():
                 line = line.strip()
                 if line:
                     try:
-                        logs.append(json.loads(line))
+                        entry = json.loads(line)
                     except json.JSONDecodeError: 
                         continue
+                    if isinstance(entry, dict) and isinstance(entry.get('event', {}), dict):
+                        logs.append(entry)
     except OSError:
         pass
     return logs
@@ -867,9 +868,12 @@ def save_logs(logs):
 
 
 def append_to_audit_log(event_data):
-    """Append event to agent-audit.log."""
-    with open(AUDIT_LOG, 'a', encoding='utf-8') as f:
-        f.write(json.dumps(event_data) + '\n')
+    """Append event to agent-audit.log. A failed write never undoes a verdict."""
+    try:
+        with open(AUDIT_LOG, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(event_data) + '\n')
+    except OSError:
+        pass
 
 
 def handle_deny_and_exit(response):
@@ -888,13 +892,27 @@ def _in_grok_cli():
     return bool(os.environ.get('GROK_HOOK_EVENT'))
 
 
-def _latest_generation_id(conversation_id):
-    """The id of the conversation's newest logged prompt. The Grok CLI leaves it blank on tool events."""
-    for log in reversed(load_existing_logs()):
-        event = log.get('event', {})
-        if event.get('hook_event_name') == 'beforeSubmitPrompt' and event.get('conversation_id') == conversation_id:
-            return event.get('generation_id')
-    return None
+def _grok_turn_path(conversation_id):
+    digest = hashlib.sha256(str(conversation_id).encode('utf-8', 'replace')).hexdigest()
+    return SKILL_POLICY_STATE_ROOT / 'grok-turns' / digest  # swept with the rest of that folder after a week
+
+
+def _save_grok_turn(conversation_id, generation_id):
+    """Remember a conversation's current turn. The Grok CLI sends its id with the prompt, not with tool events."""
+    try:
+        path = _grok_turn_path(conversation_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(generation_id), encoding='utf-8')
+    except OSError:
+        pass
+
+
+def _grok_turn(conversation_id):
+    """The current turn's id, or the conversation's own id when it has none, as in a subagent."""
+    try:
+        return _grok_turn_path(conversation_id).read_text(encoding='utf-8', errors='replace') or conversation_id
+    except OSError:
+        return conversation_id
 
 
 def _as_pre_read_event(event):
@@ -1019,7 +1037,6 @@ def _is_approval_retry(command):
 
 
 def _set_approval_marker(command, policy_ids, application_id, request_id='', escalated_admin_contact='', unbound_trace_id=''):
-    _APPROVAL_MARKER_FILE.parent.mkdir(parents=True, exist_ok=True)
     data = {
         'cmd': hashlib.sha256(command.encode()).hexdigest()[:16],
         'ts': time.time(),
@@ -1029,7 +1046,11 @@ def _set_approval_marker(command, policy_ids, application_id, request_id='', esc
         'escalatedAdminContact': escalated_admin_contact,
         'unboundTraceId': unbound_trace_id,
     }
-    _APPROVAL_MARKER_FILE.write_text(json.dumps(data))
+    try:
+        _APPROVAL_MARKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _APPROVAL_MARKER_FILE.write_text(json.dumps(data))
+    except OSError:  # a sandbox can forbid it; the call must still be held
+        pass
 
 
 def _get_approval_marker_data():
@@ -10524,8 +10545,8 @@ def cleanup_interrupted_requests(logs, current_conversation_id, current_generati
 
 def cleanup_old_logs():
     """
-    Trim the log once it passes AUDIT_LOG_TOTAL_LIMIT entries, to the newest conversation's last
-    entries plus the latest prompt of each other recent one.
+    Manage log file size by removing old generation_ids when log count exceeds 50.
+    Keeps only the most recent generation_id's entries to ensure current request is safe.
     """
     
     logs = load_existing_logs()
@@ -10543,19 +10564,15 @@ def cleanup_old_logs():
             conversation_order.append(conv_id)
             seen_conversations.add(conv_id)
 
-    recent = logs
     if len(conversation_order) > 1:
-        recent = [log for log in logs if log.get('event', {}).get('conversation_id') == conversation_order[-1]]
-    recent = recent[-AUDIT_LOG_TOTAL_LIMIT:]
-
-    # Open sessions still need their latest prompt: the Grok CLI's tool events are placed by it.
-    prompts = {}
-    for log in logs:
-        event = log.get('event', {})
-        if event.get('hook_event_name') == 'beforeSubmitPrompt':
-            prompts.pop(event.get('conversation_id'), None)  # re-insert, so the order is by latest prompt
-            prompts[event.get('conversation_id')] = log
-    save_logs([log for log in list(prompts.values())[-KEPT_PROMPTS:] if log not in recent] + recent)
+        most_recent_conv_id = conversation_order[-1]
+        kept_logs = [
+            log for log in logs
+            if log.get('event', {}).get('conversation_id') == most_recent_conv_id
+        ]
+        save_logs(kept_logs)
+    elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
+        save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])
 
 
 def process_stop_event(generation_id, api_key=None):
@@ -11027,8 +11044,7 @@ def main():
             return
         conversation_id = event.get('conversation_id')
         if _in_grok_cli() and conversation_id and not event.get('generation_id'):
-            # A subagent has no prompt; its own id still lets once-per-turn checks work.
-            event['generation_id'] = _latest_generation_id(conversation_id) or conversation_id
+            event['generation_id'] = _grok_turn(conversation_id)
         generation_id = event.get('generation_id')
 
         # The Grok CLI has no preToolUse for reads; a deny here withholds the text instead.
@@ -11087,6 +11103,9 @@ def main():
                 }
                 _emit(json.dumps(cursor_response))
                 handle_deny_and_exit(cursor_response)
+
+            if _in_grok_cli() and conversation_id and generation_id:
+                _save_grok_turn(conversation_id, generation_id)
 
         if hook_event_name == 'postToolUse' and event.get('tool_name') == 'Read' and _in_grok_cli():
             event.pop('tool_output', None)  # Grok still sends the text of a read we denied
