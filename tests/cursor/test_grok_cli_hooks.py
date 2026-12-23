@@ -932,6 +932,38 @@ def test_an_approval_is_for_the_exact_call(tool, first, second):
     assert unbound._approval_key({}, "MCP:query", "staging-db", "", "{}") != unbound._approval_key({}, "MCP:query", "prod-db", "", "{}")
 
 
+def test_a_file_approval_is_for_the_folder_a_relative_path_is_in(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    monkeypatch.setattr(unbound, "AUDIT_LOG", tmp_path / "log")
+    monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
+    monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: {"decision": "approval_required", "approvalCheck": {}})
+    monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: "approved")
+    ask = lambda cwd: unbound._evaluate_pre_tool_use_policies(
+        {"conversation_id": "a", "tool_name": "Delete", "tool_input": {"path": "x"}, "cwd": cwd}, "key")
+    assert ask("/a")["permission"] == "deny" and ask("/b")["permission"] == "deny" and ask("/a") == {}
+
+
+def test_a_config_that_cannot_be_parsed_for_lack_of_a_parser_is_logged(monkeypatch, tmp_path):
+    (tmp_path / "config.toml").write_text('[mcp_servers.s]\ncommand = "x"\n')
+    logged = []
+    monkeypatch.setattr(unbound, "log_error", lambda *a: logged.append(a))
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "pip._vendor", None)
+    assert unbound._grok_configured_server("s", tmp_path / "config.toml") is None and len(logged) == 1
+
+
+def test_a_huge_log_keeps_only_the_latest_conversation(run, monkeypatch):
+    monkeypatch.setattr(unbound, "AUDIT_LOG_BYTE_LIMIT", 1000)
+    unbound.save_logs([_entry("cancelled", "g")] * 150 + [_entry("latest", "g")])
+    unbound.cleanup_old_logs()
+    assert [log["event"]["conversation_id"] for log in unbound.load_existing_logs()] == ["latest"]
+
+
+@pytest.mark.parametrize("gap", [r"\t", r"\u0020"])
+def test_clear_sees_our_command_however_its_space_is_written(gap):
+    assert mdm._holds_our_grok_hooks(f'[[hooks.stop]]\ncommand = "/opt/unbound/unbound-hook hook{gap}cursor stop"\n'.encode())
+
+
 def test_a_server_known_only_by_name_gets_no_made_up_address(monkeypatch):
     monkeypatch.setenv("GROK_HOOK_EVENT", "x")
     monkeypatch.setattr(unbound, "_grok_mcp_config_files", lambda roots: [])
@@ -1094,6 +1126,8 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     for command in (r"/opt/unbound/current/unbound-hook/unbound-hook hook\u0020cursor stop", r"/opt/\u0075nbound/\u0075nbound-hook hook cursor stop"):
         path.write_text(f'[[hooks.stop]]\ncommand = "{command}"\n')
         assert clear() == 1 and path.exists()  # rewritten by another tool
+    path.write_text('command = "printf \\x1b[0m"\n')
+    assert clear() == 0  # an admin's own
     (tmp_path / "victim").write_text("keep")
     (tmp_path / "managed_config.toml.unbound").symlink_to(tmp_path / "victim")
     path.write_text('model = "x"\n' + ours)

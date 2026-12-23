@@ -103,6 +103,7 @@ POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
 AUDIT_LOG_HARD_LIMIT = 1000  # with the unsent turns of other conversations
+AUDIT_LOG_BYTE_LIMIT = 10 * 1024 * 1024  # past this those turns go too: every check reads the whole log
 
 # Ensure log directory exists
 try:
@@ -1612,7 +1613,7 @@ def _evaluate_pre_tool_use_policies(event, api_key):
     if file_path:
         metadata['file_path'] = file_path
 
-    approval_key = _approval_key(event, tool_name, tool_input)
+    approval_key = _approval_key(event, tool_name, event.get('cwd') or '', tool_input)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -2933,6 +2934,9 @@ def _grok_configured_server(server_name, config_path):
         with open(config_path, 'rb') as f:
             server = tomllib.load(f)['mcp_servers'][server_name]
         return {k: server[k] for k in ('url', 'command', 'args') if server.get(k)}
+    except ImportError as e:
+        log_error(f"MCP servers in {config_path} can't be identified: no TOML parser ({e})")
+        return None
     except Exception:
         return None
 
@@ -10744,6 +10748,8 @@ def cleanup_old_logs():
         sent = {_turn_of(log) for log in logs
                 if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}
         unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, 24 * 3600)} - sent
+        if size > AUDIT_LOG_BYTE_LIMIT:
+            unsent = set()
         recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
         recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
         kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]

@@ -947,7 +947,7 @@ def _holds_our_grok_hooks(raw: bytes) -> bool:
     text = raw.decode("utf-8", "replace")
     return GROK_HOOKS_BEGIN in text or GROK_HOOKS_END in text or bool(
         re.search(r"(?im)^[^#\n]*" + ours, text)
-        or re.search("(?i)" + ours, json.dumps(_load_toml(text), default=str)))
+        or re.search("(?i)" + ours, re.sub(r"\\[tnr]", " ", json.dumps(_load_toml(text), default=str))))
 
 
 def _strip_grok_hooks_block(text: str) -> str:
@@ -1596,13 +1596,14 @@ HOOK_ERROR_LOG = (".cursor/hooks/error.log", "cursor")  # this tool's log under 
 TOOL_FOOTPRINTS = {
     # Cursor ships as Grok Build.app since the rebrand; older installs keep the
     # original bundle, so both names count as installed.
+    # The Grok CLI runs the same hook, and its installer puts it in ~/.grok/bin.
     "darwin": (("Applications/Cursor.app", "Applications/Grok Build.app"),
-               ("Applications/Cursor.app", "Applications/Grok Build.app")),
+               ("Applications/Cursor.app", "Applications/Grok Build.app", ".grok/bin/grok")),
     # Linux keeps the cursor directories and adds grok-build as the launcher.
     "linux": (("opt/Cursor", "opt/cursor", "usr/share/cursor", "usr/bin/cursor", "usr/local/bin/cursor",
                "usr/bin/grok-build", "usr/local/bin/grok-build"),
               ("Applications/Cursor*.AppImage", "Applications/cursor*.AppImage", ".local/bin/cursor",
-               ".local/bin/grok-build")),
+               ".local/bin/grok-build", ".grok/bin/grok")),
     "windows": (("Program Files/Cursor",), ("AppData/Local/Programs/cursor",)),
 }
 
