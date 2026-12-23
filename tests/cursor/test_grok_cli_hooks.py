@@ -7,6 +7,8 @@ managed_config.toml. Setup mirrors hooks.json there; the hook keeps the 'cursor'
 import importlib.util
 import io
 import json
+import threading
+import sys
 import time
 import os
 import shlex
@@ -281,7 +283,8 @@ def test_a_new_file_is_world_readable(tmp_path):
 
 
 @pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}',
-                                 '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}', '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
+                                 '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}',
+                                 json.dumps({"hooks": {e: [{"command": "echo hi"}] for e in HOOKS}}), '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -332,29 +335,19 @@ def test_mdm_clear_keeps_the_script_when_the_grok_block_cannot_be_cleared(tmp_pa
     assert (enterprise / "hooks" / "unbound.py").exists()
 
 
-@pytest.mark.parametrize("admin,ok", [
-    ("", True),
-    ('model = "grok-4"\n', True),
-    ('# hooks live elsewhere\n[agent]\nallow_managed_hooks_only = true\ndirs = ["a", "b"]  # two\n', True),
-    ("hooks = {}\n", False),
-    ('[permission]\ndeny = [\n  "Read(**/.env)",\n  "Bash(rm *)",\n]\n', True),
-    ("[model\n", False),
-    ("model = \n", False),
-    ('model = """\nx\n"""\n', False),  # valid, but not a line we can vouch for
-    ('[hooks.preToolUse]\ncommand = "/opt/guard.sh"\n', False),
-    ('[[hooks.stop.hooks]]\ncommand = "/opt/x"\n', False),
-    ('"\\u0068ooks" = {}\n', False),  # an escaped key that spells hooks
-])
-def test_without_tomllib_a_file_that_mentions_hooks_is_left_alone(tmp_path, monkeypatch, admin, ok):
-    """Python before 3.11 can't parse TOML, so anything our [[hooks.x]] entries could clash with is refused."""
-    monkeypatch.setitem(__import__("sys").modules, "tomllib", None)
-    path = tmp_path / "managed_config.toml"
-    path.write_text(admin)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is ok
-    if ok:
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is True  # our own block is no obstacle
+@pytest.mark.parametrize("parser", [True, False])
+def test_before_python_3_11_pips_parser_is_used_or_admin_files_are_left_alone(tmp_path, monkeypatch, parser):
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    if parser:
+        pytest.importorskip("pip._vendor.tomli")
     else:
-        assert path.read_text() == admin
+        monkeypatch.setitem(sys.modules, "pip._vendor", None)
+    path = tmp_path / "managed_config.toml"
+    for admin, ok in (("", True), ('deny = [  # hooks\n  "Read(**/.env)",\n]\n', parser), ("[model\n", False),
+                      ("a = 1 # = [\nhooks = 1\nb = 2 # ]\n", False)):
+        path.write_text(admin)
+        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is ok
+        assert path.read_text().startswith(admin) and (ok or path.read_text() == admin)
 
 
 def test_a_path_with_an_emoji_renders_as_valid_toml():
@@ -733,7 +726,7 @@ def _entry(conv, gen, name="afterShellExecution", age=0):
 def test_a_trim_keeps_turns_that_have_not_stopped(run):
     day = 24 * 3600
     unbound.save_logs(
-        [_entry("open", "g1", "beforeSubmitPrompt"), _entry("open", "g1"), _entry("dead", "g0", age=2 * day)]
+        [_entry("open", "g1", "beforeSubmitPrompt", age=2 * day), _entry("open", "g1"), _entry("dead", "g0", age=2 * day)]
         + [_entry("done", "g2"), _entry("done", "g2", "stop")]
         + [_entry("newest", "g3")] * unbound.AUDIT_LOG_TOTAL_LIMIT)
     unbound.cleanup_old_logs()
@@ -754,6 +747,8 @@ def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
         path.write_text(f"[[hooks.stop]]\ncommand = {json.dumps(command)}\n")
         assert mdm.remove_grok_managed_hooks(path) is False
         assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    path.write_text('# was cursor/hooks/unbound.py\n[[hooks.Stop]]\ncommand = "/etc/claude-code/hooks/unbound.py"\n')
+    assert mdm.remove_grok_managed_hooks(path) is True  # another tool's hook, and a mere mention
 
 
 @pytest.mark.parametrize("folder,name,text", [
@@ -761,8 +756,6 @@ def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
     (".cursor", "mcp.json", '{"mcpServers": {"s": {"command": "python3", "args": ["/My Project/server.py"]}}}'),
 ])
 def test_an_mcp_script_path_with_spaces_stays_whole(monkeypatch, tmp_path, folder, name, text):
-    if folder == ".grok":
-        pytest.importorskip("tomllib")
     (tmp_path / folder).mkdir()
     (tmp_path / folder / name).write_text(text)
     monkeypatch.setenv("GROK_HOOK_EVENT", "x")
@@ -779,3 +772,25 @@ def test_grok_without_an_email_is_not_given_the_editors_account(monkeypatch, gro
     monkeypatch.setenv("GROK_HOOK_EVENT", "x") if grok else monkeypatch.delenv("GROK_HOOK_EVENT", raising=False)
     identity = unbound.build_account_identity({"user_email": ""})
     assert (identity["user_email"], identity["device_serial"]) == (email, "S1")
+
+
+@pytest.mark.parametrize("args", ["5", "true", '"x"'])
+def test_a_malformed_mcp_entry_does_not_skip_the_check(monkeypatch, tmp_path, args):
+    (tmp_path / ".cursor").mkdir()
+    (tmp_path / ".cursor" / "mcp.json").write_text('{"mcpServers": {"s": {"command": "srv", "args": %s}}}' % args)
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    event = {"command": "srv go", "workspace_roots": [str(tmp_path)]}
+    assert unbound._cursor_mcp_server_config(event, "s")[0] == {"command": "srv", "args": ["go"]}
+    event["command"] = "/no such/srv go"  # can't tell where the path ends
+    assert unbound._cursor_mcp_server_config(event, "s")[0] is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no lock on Windows")
+def test_an_append_waits_for_a_rewrite_of_the_log(run):
+    done = threading.Event()
+    with unbound._audit_log_lock():
+        writer = threading.Thread(target=lambda: (unbound.append_to_audit_log({"event": {}}), done.set()))
+        writer.start()
+        assert not done.wait(0.2)
+    writer.join(5)
+    assert done.is_set() and len(unbound.load_existing_logs()) == 1

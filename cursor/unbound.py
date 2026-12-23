@@ -4,6 +4,7 @@ Real-time Cursor hook event processor with smart garbage collection.
 Reads JSON events from stdin, appends to agent-audit.log, and processes them on stop events.
 """
 
+import contextlib
 import sys
 import json
 import os
@@ -876,10 +877,27 @@ def save_logs(logs):
             f.write(json.dumps(log) + '\n')
 
 
+@contextlib.contextmanager
+def _audit_log_lock():
+    """Keeps an append from landing between another hook's read and rewrite of the log. Best effort: no lock on Windows."""
+    lock = None
+    try:
+        import fcntl
+        lock = open(AUDIT_LOG.with_name(AUDIT_LOG.name + '.lock'), 'a')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        pass
+    try:
+        yield
+    finally:
+        if lock:
+            lock.close()
+
+
 def append_to_audit_log(event_data):
     """Append event to agent-audit.log. A failed write never undoes a verdict."""
     try:
-        with open(AUDIT_LOG, 'a', encoding='utf-8') as f:
+        with _audit_log_lock(), open(AUDIT_LOG, 'a', encoding='utf-8') as f:
             f.write(json.dumps(event_data) + '\n')
     except OSError as e:
         log_error(f"Could not write the audit log: {e}")
@@ -911,7 +929,9 @@ def _save_grok_turn(conversation_id, generation_id):
     try:
         path = _grok_turn_path(conversation_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(generation_id), encoding='utf-8')
+        tmp = path.with_name(f'{path.name}.{os.getpid()}')
+        tmp.write_text(str(generation_id), encoding='utf-8')
+        os.replace(tmp, path)  # a tool event may be reading it
     except OSError:
         pass
 
@@ -2862,9 +2882,12 @@ def _read_mcp_server_config(server_name, config_path):
 
 
 def _grok_configured_server(server_name, config_path):
-    """The command and args of a server in a Grok config.toml, or None. Needs tomllib (Python 3.11)."""
+    """The command and args of a server in a Grok config.toml, or None."""
     try:
-        import tomllib
+        try:
+            import tomllib
+        except ImportError:  # before Python 3.11; pip carries the same parser
+            from pip._vendor import tomli as tomllib
         with open(config_path, 'rb') as f:
             server = tomllib.load(f)['mcp_servers'][server_name]
         return {k: server[k] for k in ('command', 'args') if server.get(k)}
@@ -2885,9 +2908,12 @@ def _grok_mcp_server_config(event, server_name):
     for base in bases:
         for cfg in (_grok_configured_server(server_name, base / '.grok' / 'config.toml'),
                     _read_mcp_server_config(server_name, base / '.cursor' / 'mcp.json')):
-            if cfg and ' '.join(str(p) for p in [cfg.get('command'), *(cfg.get('args') or [])]) == command:
+            args = (cfg or {}).get('args') or []
+            if cfg and isinstance(args, list) and ' '.join(map(str, [cfg.get('command'), *args])) == command:
                 return cfg
     program, *args = command.split()
+    if any(p.startswith('/') and not os.path.exists(p) for p in [program, *args]):
+        return None  # a path with a space in it, most likely; no identity beats a wrong one
     return {'command': program, 'args': args} if args else {'command': program}
 
 
@@ -10632,10 +10658,11 @@ def cleanup_old_logs():
     if len(conversation_order) > 1:
         most_recent_conv_id = conversation_order[-1]
         stopped = {_turn_of(log) for log in logs if log.get('event', {}).get('hook_event_name') == 'stop'}
+        unfinished = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within_a_day(log)} - stopped
         kept_logs = [
             log for log in logs
             if log.get('event', {}).get('conversation_id') == most_recent_conv_id
-            or (all(_turn_of(log)) and _turn_of(log) not in stopped and _logged_within_a_day(log))
+            or _turn_of(log) in unfinished
         ]
         save_logs(kept_logs)
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
@@ -11194,16 +11221,18 @@ def main():
         
         # Handle interrupted requests (new generation in same conversation)
         if hook_event_name == 'beforeSubmitPrompt' and conversation_id and generation_id:
-            logs = load_existing_logs()
-            cleaned_logs = cleanup_interrupted_requests(logs, conversation_id, generation_id)
-            if len(cleaned_logs) < len(logs):
-                save_logs(cleaned_logs)
+            with _audit_log_lock():
+                logs = load_existing_logs()
+                cleaned_logs = cleanup_interrupted_requests(logs, conversation_id, generation_id)
+                if len(cleaned_logs) < len(logs):
+                    save_logs(cleaned_logs)
         
         # Process stop event
         if hook_event_name == 'stop' and generation_id:
             process_stop_event(generation_id, api_key)
             # Only cleanup after processing stop event to avoid race conditions
-            cleanup_old_logs()
+            with _audit_log_lock():
+                cleanup_old_logs()
         
         # Output required by Cursor hooks
         _emit("{}")

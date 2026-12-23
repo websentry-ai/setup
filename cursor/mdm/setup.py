@@ -929,7 +929,8 @@ def get_grok_managed_config() -> Optional[Path]:
 
 def _holds_our_grok_hooks(raw: bytes) -> bool:
     """True when our markers or commands are there. A tool that rewrites the file can drop the marker comments."""
-    return any(s in raw for s in (GROK_HOOKS_BEGIN.encode(), GROK_HOOKS_END.encode(), b"hooks/unbound.py", b" hook cursor "))
+    return GROK_HOOKS_BEGIN.encode() in raw or GROK_HOOKS_END.encode() in raw or bool(
+        re.search(rb"(?im)^\s*command\s*=.*(cursor/hooks/unbound\.py| hook cursor )", raw))
 
 
 def _strip_grok_hooks_block(text: str) -> str:
@@ -944,26 +945,15 @@ def _strip_grok_hooks_block(text: str) -> str:
     return "".join(lines[:start] + lines[end + 1:])
 
 
-_TOML_KEY = r"[\w-]+(\.[\w-]+)*"
-_TOML_VALUE = r"""("[^"\\]*"|'[^']*'|true|false|-?\d+(\.\d+)?)"""
-_PLAIN_TOML_LINE = re.compile(
-    rf"\s*(\[{_TOML_KEY}\]|\[\[{_TOML_KEY}\]\]|{_TOML_KEY}\s*=\s*"
-    rf"({_TOML_VALUE}|\[\s*({_TOML_VALUE}\s*(,\s*{_TOML_VALUE}\s*)*,?)?\s*\]))?\s*(#.*)?", re.ASCII)
-
-
-def _parses_as_toml(text: str, rest: str = "") -> bool:
-    """False when it won't parse. Older Pythons have no tomllib, so there every line outside our block (rest)
-    must be a plain setting we can vouch for, and none may name hooks, which our entries could clash with."""
+def _parses_as_toml(text: str) -> bool:
     try:
-        import tomllib
-    except ImportError:
-        rest = re.sub(r"=\s*\[[^\[\]]*\]", lambda m: m.group().replace("\n", " "), rest)  # a list over several lines
-        return all(_PLAIN_TOML_LINE.fullmatch(line) and not re.search(r"\bhooks\b", line.split("#")[0])
-                   for line in rest.splitlines())
-    try:
+        try:
+            import tomllib
+        except ImportError:  # before Python 3.11; pip carries the same parser, on macOS's own Python too
+            from pip._vendor import tomli as tomllib
         tomllib.loads(text)
         return True
-    except tomllib.TOMLDecodeError:
+    except (ImportError, ValueError):
         return False
 
 
@@ -1045,8 +1035,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
             raise ValueError("it holds hooks of ours outside one marked block")
         rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
-        if not _parses_as_toml(new, rest):
-            raise ValueError("the file would not parse as TOML with our block added")
+        if rest and not _parses_as_toml(new):  # a file that is all ours needs no check, or a parser
+            raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
         if new != old:
             _check_unchanged(path, raw)
             _replace_text(path, new)
@@ -1142,7 +1132,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
             new_hooks_content = f.read()
         cursor_hooks = json.loads(new_hooks_content)["hooks"]  # a bad download must not replace a working file
         commands = [e["command"] for entries in cursor_hooks.values() for e in entries]
-        if not all(isinstance(c, str) and c.strip() for c in commands) or not all(map(cursor_hooks.get, REQUIRED_HOOK_EVENTS)):
+        if not all(isinstance(c, str) and "unbound.py" in c for c in commands) or not all(map(cursor_hooks.get, REQUIRED_HOOK_EVENTS)):
             raise ValueError("it is missing hooks we need")
         hooks_changed = compare_hooks_json(hooks_json, new_hooks_content)
         hooks_json.parent.mkdir(parents=True, exist_ok=True)
