@@ -936,7 +936,7 @@ def _strip_grok_hooks_block(text: str) -> str:
         end = marks.index(GROK_HOOKS_END, start + 1)
     except ValueError:
         return text
-    if GROK_HOOKS_BEGIN in marks[start + 1:end]:  # a begin without its own end: don't guess which lines are ours
+    if GROK_HOOKS_BEGIN in marks[start + 1:]:  # a second begin: don't guess which lines are ours
         return text
     return "".join(lines[:start] + lines[end + 1:])
 
@@ -1306,8 +1306,8 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
     if not grok_cleared:
         teardown_failed = True
 
-    # Remove hooks.json
-    if hooks_json.exists():
+    # Remove hooks.json (a dangling link too)
+    if os.path.lexists(hooks_json):
         try:
             hooks_json.unlink()
             print("Cleared enterprise hooks.json")

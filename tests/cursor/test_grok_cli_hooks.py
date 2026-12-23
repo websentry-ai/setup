@@ -412,3 +412,28 @@ def test_an_edit_made_while_we_work_is_never_overwritten(tmp_path, monkeypatch):
     monkeypatch.setattr(mdm, "_strip_grok_hooks_block", admin_edits_meanwhile)
     assert mdm.remove_grok_managed_hooks(path) is False
     assert 'model = "grok-4"' in path.read_text()
+
+
+def test_two_complete_blocks_are_left_alone(tmp_path):
+    """Stripping only one would leave the other running the hook after a clear."""
+    path = tmp_path / "managed_config.toml"
+    block = mdm.render_grok_hooks_block({"stop": [{}]}, _quoted)
+    path.write_text(block + 'model = "grok-4"\n' + block)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert mdm.remove_grok_managed_hooks(path) is False
+
+
+def test_clear_removes_a_dangling_hooks_json_link(tmp_path, monkeypatch):
+    enterprise = tmp_path / "Cursor"
+    enterprise.mkdir()
+    (enterprise / "hooks.json").symlink_to(tmp_path / "gone.json")
+    monkeypatch.setattr(mdm, "get_enterprise_hooks_dir", lambda: enterprise)
+    monkeypatch.setattr(mdm, "get_grok_managed_config", lambda: tmp_path / "etc-grok" / "managed_config.toml")
+    monkeypatch.setattr(mdm, "get_all_user_homes", lambda: [])
+    for name in ("check_admin_privileges", "_remove_env_var_for_all_users"):
+        monkeypatch.setattr(mdm, name, lambda *a, **k: True)
+    for name in ("record_removal", "restart_cursor"):
+        monkeypatch.setattr(mdm, name, lambda *a, **k: None)
+    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
+    mdm.clear_setup(argv=[])
+    assert not os.path.lexists(enterprise / "hooks.json")
