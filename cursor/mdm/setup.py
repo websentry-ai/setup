@@ -965,8 +965,9 @@ def _read_config(path: Path) -> Optional[bytes]:
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise ValueError("it is not a regular file")
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:  # a hard link could alias a root-only file
+            raise ValueError("it is not a regular file with a single link")
         return f.read()
 
 
@@ -1053,8 +1054,18 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
 def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     """Take our block out of Grok's managed config; delete the file if nothing else is left."""
     path = path or get_grok_managed_config()
-    if path is None or not path.exists() or path.is_symlink():  # we never write through a link
+    if path is None or not path.exists():
         return True
+    if path.is_symlink():  # we never write through a link, but a copy of our block may sit behind one
+        try:
+            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as f:
+                ours = stat.S_ISREG(os.fstat(f.fileno()).st_mode) and GROK_HOOKS_BEGIN.encode() in f.read()
+        except OSError:
+            ours = False
+        if ours:
+            print(f"Failed to clear Grok CLI hooks from {path}: it is a link to a file that holds our block")
+        return not ours
     if path.parent.is_symlink():
         print(f"Failed to clear Grok CLI hooks from {path}: its folder is a link")
         return False

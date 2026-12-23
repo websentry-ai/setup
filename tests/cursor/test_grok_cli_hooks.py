@@ -441,3 +441,21 @@ def test_clear_removes_a_dangling_hooks_json_link(tmp_path, monkeypatch):
     monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
     mdm.clear_setup(argv=[])
     assert not os.path.lexists(enterprise / "hooks.json")
+
+
+def test_clear_fails_when_a_linked_config_still_holds_our_block(tmp_path):
+    target = tmp_path / "managed-copy.toml"
+    target.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))
+    link = tmp_path / "managed_config.toml"
+    link.symlink_to(target)
+    assert mdm.remove_grok_managed_hooks(link) is False
+    assert link.is_symlink()
+
+
+def test_a_hard_linked_config_is_refused(tmp_path):
+    secret = tmp_path / "root-only"
+    secret.write_text('token = "s"\n')
+    path = tmp_path / "managed_config.toml"
+    os.link(secret, path)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert secret.read_text() == 'token = "s"\n'
