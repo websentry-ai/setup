@@ -1005,6 +1005,32 @@ def test_an_mcp_approval_survives_what_grok_and_a_scan_learn_meanwhile(monkeypat
     assert ask("npx srv") == {}
 
 
+def test_a_block_reason_is_all_that_reaches_stderr(tmp_path):
+    """From Python 3.12 utcnow() prints a warning there first when the hook runs as a script."""
+    (tmp_path / ".cursor" / "hooks").mkdir(parents=True)
+    script = tmp_path / "unbound.py"
+    script.write_text((REPO / "cursor/unbound.py").read_text().split("\nif __name__ ==")[0] + '''
+save_policy_cache(tools_to_check=[])
+is_cache_stale(load_policy_cache())
+''')
+    done = subprocess.run([sys.executable, "-W", "error::DeprecationWarning", str(script)], capture_output=True, text=True,
+                          env={**os.environ, "HOME": str(tmp_path)}, timeout=30)
+    assert (done.returncode, done.stderr) == (0, "") and "utcnow()." not in script.read_text()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_a_new_audit_log_is_the_users_alone(run):
+    unbound.AUDIT_LOG.unlink(missing_ok=True)
+    unbound.append_to_audit_log({"event": {}})
+    assert unbound.AUDIT_LOG.stat().st_mode & 0o777 == 0o600
+
+
+def test_grok_never_names_a_server_by_its_expanded_command(run):
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "command": "npx srv --token hunter2"}
+    assert "hunter2" not in json.dumps(run(event)[3])
+
+
 def test_a_server_known_only_by_name_gets_no_made_up_address(monkeypatch):
     monkeypatch.setenv("GROK_HOOK_EVENT", "x")
     monkeypatch.setattr(unbound, "_grok_mcp_config_files", lambda roots: [])
@@ -1169,7 +1195,9 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
         assert clear() == 1 and path.exists()  # rewritten by another tool
     path.write_text('command = "printf \\x1b[0m"\n')
     assert clear() == 0  # an admin's own
-    for admins in ('deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
+    path.write_text('[[hooks.stop]]\ncommand = """\n\\"/opt/unbound/current/unbound-hook/unbound-hook\\" \\\n  hook cursor stop"""\n')
+    assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
+    for admins in ('deny = ["Edit(/opt/unbound/unbound-hook/unbound-hook)", "Edit(/x/Cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
         path.write_text(admins)
         assert clear() == 0
     path.write_text('model = "x"\n' + ours)

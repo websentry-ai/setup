@@ -658,7 +658,7 @@ def report_error_to_gateway(message, category='general', api_key=None):
     message = redact_secrets(message, api_key)
     try:
         payload = json.dumps({
-            'errors': [{'message': message, 'timestamp': datetime.utcnow().isoformat() + 'Z', 'category': category}],
+            'errors': [{'message': message, 'timestamp': _utc_now().isoformat() + 'Z', 'category': category}],
             'hook_source': 'cursor',
         })
         proc = subprocess.Popen(
@@ -676,6 +676,11 @@ def report_error_to_gateway(message, category='general', api_key=None):
         pass
     finally:
         _reporting_error = False
+
+
+def _utc_now():
+    """utcnow() warns on stderr from Python 3.12, ahead of the reason Grok shows for a block."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def log_error(message, category='general'):
@@ -805,7 +810,7 @@ def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, rep
             'repo_policies': repo_policies,
             'unbound_attribution_enabled': unbound_attribution_enabled,
         }
-        last_synced = datetime.utcnow().isoformat() + 'Z' if tools_refreshed else prior.get('last_synced')
+        last_synced = _utc_now().isoformat() + 'Z' if tools_refreshed else prior.get('last_synced')
         if last_synced:
             cache['last_synced'] = last_synced
         with open(POLICY_CACHE_FILE, 'w', encoding='utf-8') as f:
@@ -846,7 +851,7 @@ def is_cache_stale(cache):
     """Check if cached data is older than CACHE_TTL_SECONDS."""
     try:
         synced = datetime.fromisoformat(cache['last_synced'].rstrip('Z'))
-        age = (datetime.utcnow() - synced).total_seconds()
+        age = (_utc_now() - synced).total_seconds()
         return age > CACHE_TTL_SECONDS
     except (ValueError, KeyError, AttributeError, TypeError):
         return True
@@ -929,7 +934,8 @@ def _audit_log_lock():
 def append_to_audit_log(event_data):
     """Append event to agent-audit.log. A failed write never undoes a verdict."""
     try:
-        with _audit_log_lock(), open(AUDIT_LOG, 'a', encoding='utf-8') as f:
+        # It holds prompts and file text, so a new one is the user's alone.
+        with _audit_log_lock(), open(AUDIT_LOG, 'a', encoding='utf-8', opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
             f.write(json.dumps(event_data) + '\n')
     except OSError as e:
         log_error(f"Could not write the audit log: {e}")
@@ -11261,7 +11267,7 @@ def main():
 
         if hook_event_name == 'beforeMCPExecution':
             # `command` is the stdio launch string, not a name; older Cursor builds sent no name.
-            mcp_server = event.get('mcp_server_name') or event.get('command') or ''
+            mcp_server = event.get('mcp_server_name') or ('' if _in_grok_cli() else event.get('command')) or ''
             mcp_tool_name = event.get('tool_name', '')
 
             response = _with_deferred_skill_context(event, process_pre_tool_use_execution(
