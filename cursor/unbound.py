@@ -11280,6 +11280,9 @@ def main():
         conversation_id = event.get('conversation_id')
         if _in_grok_cli() and conversation_id and not event.get('generation_id'):
             event['generation_id'] = _grok_turn(conversation_id)
+        root, cwd = next(iter(event.get('workspace_roots') or []), None), event.get('cwd')
+        if _in_grok_cli() and root and cwd and not _is_abs_path(cwd):  # the folder as the call names it
+            event['cwd'] = os.path.normpath(os.path.join(root, cwd))
         generation_id = event.get('generation_id')
 
         # The Grok CLI has no preToolUse for reads; a deny here withholds the text instead.

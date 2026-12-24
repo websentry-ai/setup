@@ -1263,6 +1263,9 @@ def test_a_shell_call_that_names_no_folder_is_checked_in_the_workspace(run):
              "cwd": "", "workspace_roots": ["/w"]}
     assert run(event)[3][0]["pre_tool_use_data"]["metadata"]["cwd"] == "/w"
     assert run(event, grok=False)[3][0]["pre_tool_use_data"]["metadata"]["cwd"] == ""
+    for named in ("other", "./other"):  # a relative folder would escape the repository policies
+        assert run({**event, "cwd": named})[3][0]["pre_tool_use_data"]["metadata"]["cwd"] == "/w/other"
+        assert run({**event, "cwd": named}, grok=False)[3][0]["pre_tool_use_data"]["metadata"]["cwd"] == named
 
 
 def test_clear_keeps_the_owner_of_an_admins_file(tmp_path, monkeypatch):
@@ -1277,7 +1280,7 @@ def test_clear_keeps_the_owner_of_an_admins_file(tmp_path, monkeypatch):
 def test_clear_takes_the_hooks_own_files(tmp_path, monkeypatch):
     hooks = tmp_path / ".cursor" / "hooks"
     hooks.mkdir(parents=True)
-    for name in ("agent-audit.log", "agent-audit.log.lock", "error.log", ".approval_pending", ".approval_pending-ab", "mine"):
+    for name in ("agent-audit.log", "agent-audit.log.lock", "agent-audit.log.123.tmp", "error.log", ".approval_pending", ".approval_pending-ab", "mine"):
         (hooks / name).write_text("")
     monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn: fn())
     mdm.remove_hook_logs_for_user("u", tmp_path)
