@@ -92,7 +92,7 @@ clear_with_binary() {
 # Grok keeps running our entries after the binary they call is gone, so take them out without it.
 # Fails when they are still there, or could be, escaped. Same markers as cursor/mdm/setup.py.
 remove_grok_block() {
-  local f="$1" before rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^[^#]*command.*(cursor/hooks/unbound\.py|(unbound-hook|\\[uUx]).*hook.*cursor)'
+  local f="$1" before rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^([^#]*[[:space:],{])?["'\'']?command["'\'']?[[:space:]]*=.*(cursor/hooks/unbound\.py|(unbound-hook|\\[uUx]).*hook.*cursor)'
   # Ours can also be wrapped over lines by another tool, which only a TOML parser could take out.
   local quotes="(\"{3}|'{3})"
   has_ours() {

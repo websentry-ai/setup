@@ -3011,13 +3011,14 @@ def _grok_mcp_server_config(event, server_name):
 
 
 # The words the gateway masks in its own logs. Group 1 stays, group 2 is the secret.
-_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|(?<![a-z])pat(?![a-z])))[\w.-]+'
+_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|(?<![a-z])(?:pat|pass|passphrase)(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
 _MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
 _MCP_ASSIGNMENT_RE = re.compile(rf'((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=)(.+)', re.I | re.S)
 _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     r'(://)([^/?#\s]+)(?=@)',
     r'([?&][^=&#\s]+=)([^&#\s"\']+)',
+    *(rf'(?<![\w.-])((?:{_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)|--?{_MCP_SECRET_NAME}\s)\s*{quote})((?:\\.|[^{quote}\\])+)' for quote in '"\''),
     rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*["\']?(?:(?:bearer|basic|token)\s+)?)([^\s"\'&]+)',
     rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)([^\s-]\S*)',
     r'()(?<![\w/@.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'

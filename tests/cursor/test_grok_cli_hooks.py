@@ -1024,11 +1024,15 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
         (["--pat", "hunter2", "--path", "/data"], ["--pat", "***", "--path", "/data"]),
         (["-H", "X-Custom:hunter2", "--header=Authorization: Bearer hunter2"], ["-H", "X-Custom:***", "--header=Authorization: ***"]),
         (['{"apiKey": "hunter2", "port": 1}'], ['{"apiKey": "***", "port": 1}']),
+        ([r'{"password": "a \"hunter2 b", "port": 1}'], ['{"password": "***", "port": 1}']),
+        (["--pg-pass", "hunter2", "--bypass", "x"], ["--pg-pass", "***", "--bypass", "x"]),
         (["sk-hunter2hunter2hunter2", "/data"], ["***", "/data"]),
         (["postgres://u:hunter2@db/app"], ["postgres://***@db/app"]),
         (["--token", "${TOKEN}", "--port", "1"],) * 2)],
     ({"command": "docker", "args": ["run", "--env=API_KEY=hunter2", "mcp/auth:latest"]}, {"command": "docker", "args": ["run", "--env=API_KEY=***", "mcp/auth:latest"]}),
     ({"command": "bash", "args": ["-c", "API_KEY=hunter2 npx srv --token hunter2"]}, {"command": "bash", "args": ["-c", "API_KEY=*** npx srv --token ***"]}),
+    ({"command": "bash", "args": ["-c", "export DB_PASS='a hunter2'; npx srv --token \"b hunter2\" --port 1"]},
+     {"command": "bash", "args": ["-c", "export DB_PASS='***'; npx srv --token *** --port 1"]}),
     # Only the part that names the server stays; a secret beside it still goes.
     ({"url": "https://u:hunter2@x.dev/token=hunter3/mcp?key=hunter2"}, {"url": "https://***@x.dev/token=hunter3/mcp?key=***"}),
     ({"command": "npx", "args": ["mcp-remote", "https://x.dev/token=hunter3/mcp?key=hunter2"]},
@@ -1304,6 +1308,10 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
     path.write_text("command = '''\n/usr/local/bin/audit'''\n")
     assert clear() == 0  # an admin's own
+    path.write_text(ours + 'deny_commands = ["unbound-hook hook cursor"]\n')
+    assert clear() == 0 and "deny_commands" in path.read_text()
+    path.write_text('hooks.stop = [{ type = "command", "command"="/opt/unbound/unbound-hook hook cursor stop" }]\n')
+    assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
     for admins in ('deny = ["Edit(/opt/unbound/unbound-hook/unbound-hook)", "Edit(/x/Cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
         path.write_text(admins)
         assert clear() == 0
