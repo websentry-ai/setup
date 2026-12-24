@@ -95,9 +95,11 @@ def test_a_body_left_by_a_killed_hook_is_removed_by_the_next_send(hook, tmp_path
         (tmp_path / name).write_bytes(b"transcript")
         if age:
             os.utime(tmp_path / name, (age, age))
+    listdir = os.listdir  # another hook's file, gone by the time it is looked at
+    monkeypatch.setattr(hook.module.os, "listdir", lambda path: ["unbound-nscurl-finished", *listdir(path)])
     hook.replies[:] = [nscurl_reply()]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["unbound-nscurl-sending", "unbound-other"]
+    assert sorted(listdir(tmp_path)) == ["unbound-nscurl-sending", "unbound-other"]
 
 
 @pytest.mark.parametrize("first", [

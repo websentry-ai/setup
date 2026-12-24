@@ -1068,13 +1068,17 @@ def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subpro
 def _remove_leftover_bodies() -> None:
     """Request bodies left on disk by hooks killed mid-send; no send lasts this long."""
     try:
-        for name in os.listdir(tempfile.gettempdir()):
-            if name.startswith('unbound-nscurl-'):
-                path = os.path.join(tempfile.gettempdir(), name)
+        names = os.listdir(tempfile.gettempdir())
+    except OSError:
+        return
+    for name in names:
+        if name.startswith('unbound-nscurl-'):
+            path = os.path.join(tempfile.gettempdir(), name)
+            try:
                 if time.time() - os.lstat(path).st_mtime > 120:
                     os.unlink(path)
-    except OSError:
-        pass
+            except OSError:  # another hook finished with it first
+                continue
 
 
 def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Optional[subprocess.CompletedProcess]:
