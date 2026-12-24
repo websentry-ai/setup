@@ -4,7 +4,7 @@
 # 40-char SHA pins to it. It tracks main so discovery changes ship on the next
 # runtime release without a lock bump; set a SHA here to freeze a release.
 SOURCE_REPO=https://github.com/websentry-ai/coding-discovery-tool.git
-SOURCE_REF=main
+SOURCE_REF=e4bd86f30be51ab642ca21779488460467c446ba
 SOURCE_ENTRYPOINT=scripts/coding_discovery_tools/ai_tools_discovery.py
 PYTHON_VERSION=3.12.10
 PYINSTALLER_VERSION=6.22.1
