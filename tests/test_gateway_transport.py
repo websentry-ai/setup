@@ -69,7 +69,7 @@ def hook(request, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("tool", TOOLS[1:])
 @pytest.mark.parametrize("name", ["_system_proxy_configured", "_nscurl_usable", "_post_with_curl",
-                                  "_post_with_nscurl", "_post_json",
+                                  "_post_with_nscurl", "_remove_leftover_bodies", "_post_json",
                                   "_nscurl_paused", "_pause_nscurl"])
 def test_every_hook_carries_the_same_transport(tool, name):
     source = inspect.getsource(getattr(tool_module(tool), name))
@@ -86,6 +86,18 @@ def test_a_pretool_check_goes_out_once_over_nscurl(hook):
     assert argv[-1] == URL + "/v1/hooks/pretool"
     assert json.loads(body) == {"a": 1}
     assert not os.path.exists(argv[argv.index("-T") + 1])
+
+
+def test_a_body_left_by_a_killed_hook_is_removed_by_the_next_send(hook, tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.module.tempfile, "tempdir", str(tmp_path))
+    old = hook.module.time.time() - 600
+    for name, age in (("unbound-nscurl-killed", old), ("unbound-nscurl-sending", None), ("unbound-other", old)):
+        (tmp_path / name).write_bytes(b"transcript")
+        if age:
+            os.utime(tmp_path / name, (age, age))
+    hook.replies[:] = [nscurl_reply()]
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["unbound-nscurl-sending", "unbound-other"]
 
 
 @pytest.mark.parametrize("first", [

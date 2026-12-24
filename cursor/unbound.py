@@ -977,9 +977,22 @@ def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subpro
     )
 
 
+def _remove_leftover_bodies() -> None:
+    """Request bodies left on disk by hooks killed mid-send; no send lasts this long."""
+    try:
+        for name in os.listdir(tempfile.gettempdir()):
+            if name.startswith('unbound-nscurl-'):
+                path = os.path.join(tempfile.gettempdir(), name)
+                if time.time() - os.lstat(path).st_mtime > 120:
+                    os.unlink(path)
+    except OSError:
+        pass
+
+
 def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Optional[subprocess.CompletedProcess]:
     """None when there is no HTTP reply to act on, or only a redirect."""
-    fd, body_path = tempfile.mkstemp(prefix='unbound-')
+    _remove_leftover_bodies()
+    fd, body_path = tempfile.mkstemp(prefix='unbound-nscurl-')
     try:
         with os.fdopen(fd, 'wb') as body_file:
             body_file.write(body)
