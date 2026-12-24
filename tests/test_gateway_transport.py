@@ -317,6 +317,9 @@ printf '{head}'; cat '{reply}'
     assert prompt() == ["nscurl"]  # a reply without the switch keeps the last answer
     assert prompt(nscurl_enabled=False) == ["nscurl"]
     assert prompt() == ["curl"]
+    assert prompt(nscurl_enabled=True) == ["curl"]
+    assert prompt(repo_policies=[]) == ["nscurl"]  # a refresh from a gateway rolled back to before the switch
+    assert prompt() == ["curl"]
 
 
 def test_saving_a_pause_does_not_depend_on_replacing_a_file(hook):

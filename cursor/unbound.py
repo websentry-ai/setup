@@ -849,7 +849,8 @@ def _cache_policies_from_response(api_response):
             policy_check_failure_action=api_response.get('policy_check_failure_action'),
             repo_policies=api_response.get('repo_policies'),
             unbound_attribution_enabled=api_response.get('unbound_attribution_enabled'),
-            nscurl_enabled=api_response.get('nscurl_enabled'),
+            # Every refresh carries repo_policies; one without the switch, from an older gateway, means off.
+            nscurl_enabled=api_response.get('nscurl_enabled', False if 'repo_policies' in api_response else None),
         )
 
 
