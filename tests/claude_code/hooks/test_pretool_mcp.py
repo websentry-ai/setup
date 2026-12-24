@@ -1713,6 +1713,8 @@ class TestGatewayTransport(unittest.TestCase):
         self.uploads = []
         self.commands = []
         self.system_proxy = _curl(b"<dictionary> {\n  FTPPassive : 1\n}\n")
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
         unset = unbound.PROXY_ENV_NAMES + unbound.CERT_ENV_NAMES + ("XDG_CONFIG_HOME",)
         env = {k: v for k, v in os.environ.items() if k not in unset}
         release = MagicMock(release="25.0.0")
@@ -1720,6 +1722,7 @@ class TestGatewayTransport(unittest.TestCase):
                         patch.object(unbound.sys, "platform", "darwin"),
                         patch.object(unbound.os, "uname", return_value=release, create=True),
                         patch.object(unbound, "NSCURL_PATH", unbound.sys.executable),
+                        patch.object(unbound, "NSCURL_DIR", state.name),
                         patch.object(unbound, "_nscurl_paused", return_value=False),
                         patch.object(unbound, "_pause_nscurl"),
                         patch.object(unbound, "_nscurl_failed", False),
@@ -1760,23 +1763,29 @@ class TestGatewayTransport(unittest.TestCase):
         self.assertEqual(argv, [
             unbound.sys.executable, "-i", "--ignore-location", "--fast-connect-timeout", "-m", "20", "-M", "POST", "-T", str(body_path),
             "-H", "Authorization: Bearer key", "-H", "Content-Type: application/json",
-            "https://gateway.example/v1/hooks/pretool"])
-        self.assertEqual(timeout, 20)
+            "-H", "Accept-Encoding: identity", "https://gateway.example/v1/hooks/pretool"])
+        self.assertAlmostEqual(timeout, 20, delta=1)
 
-    def test_no_usable_reply_from_nscurl_leaves_curl_all_its_attempts(self):
+    def test_nscurl_that_sent_nothing_leaves_curl_all_its_attempts(self):
         def refused(argv):
             raise PermissionError("blocked")
 
-        for first in (_curl(), _nscurl(status=b"302 Found"), refused):
+        def unreachable(argv):
+            return unbound.subprocess.CompletedProcess(argv, 0, b"", b"Error Domain=NSURLErrorDomain Code=-1004")
+
+        for first in (unreachable, refused):
             self.calls.clear()
             result = self._pretool(first, _curl(returncode=22), _curl(b'{"decision": "deny"}'))
             self.assertEqual(result, {"decision": "deny"})
             self.assertEqual(self.calls, ["nscurl", "curl", "curl"])
 
     def test_curl_taking_over_gets_only_the_time_left(self):
-        with patch.object(unbound.time, "monotonic", side_effect=[100.0, 112.0]):
-            self._pretool(_curl(), _curl(b'{"decision": "deny"}'))
-        self.assertEqual([timeout for _, timeout in self.commands], [20, 8.0])
+        def refused(argv):
+            raise PermissionError("blocked")
+
+        with patch.object(unbound.time, "monotonic", side_effect=[100.0, 101.0, 112.0]):
+            self._pretool(refused, _curl(b'{"decision": "deny"}'))
+        self.assertEqual([timeout for _, timeout in self.commands], [19.0, 8.0])
 
     def test_a_non_2xx_from_nscurl_is_retried_with_curl(self):
         result = self._pretool(_nscurl(status=b"500 Server Error"), _curl(b'{"decision": "deny"}'))
@@ -1863,16 +1872,21 @@ class TestGatewayTransport(unittest.TestCase):
         self.assertEqual(status, "approved")
         self.assertEqual(self.calls, ["nscurl", "curl"])
 
-    def test_skills_sync_gets_one_curl_try_when_nscurl_fails(self):
-        with patch.object(unbound, "_skills_lock_acquire", return_value=1), \
-             patch.object(unbound, "_skills_lock_release"), \
-             patch.object(unbound, "installed_skill_report", return_value=[]), \
-             patch.object(unbound, "prune_injected_skills") as prune, \
-             patch.object(unbound, "install_injected_skills"):
-            self._run(lambda: unbound._sync_skills_once("key"),
-                      _curl(), _curl(b'{"remove": ["gone"]}'))
-        self.assertEqual(self.calls, ["nscurl", "curl"])
-        prune.assert_called_once_with(["gone"])
+    def test_skills_sync_sends_once_and_curl_takes_over_only_when_nothing_was_sent(self):
+        def refused(argv):
+            raise PermissionError("blocked")
+
+        plan = b'{"remove": ["gone"]}'
+        for replies, clients, pruned in (([_nscurl(plan)], ["nscurl"], 1), ([_curl()], ["nscurl"], 0),
+                                         ([refused, _curl(plan)], ["nscurl", "curl"], 1)):
+            self.calls.clear()
+            with patch.object(unbound, "_skills_lock_acquire", return_value=1), \
+                 patch.object(unbound, "_skills_lock_release"), \
+                 patch.object(unbound, "installed_skill_report", return_value=[]), \
+                 patch.object(unbound, "prune_injected_skills") as prune, \
+                 patch.object(unbound, "install_injected_skills"):
+                self._run(lambda: unbound._sync_skills_once("key"), *replies)
+            self.assertEqual((self.calls, prune.call_count), (clients, pruned))
 
 
 if __name__ == "__main__":

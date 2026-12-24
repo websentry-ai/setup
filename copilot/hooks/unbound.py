@@ -1014,8 +1014,12 @@ def redact_secrets(text, key=None):
 NSCURL_PATH = '/usr/bin/nscurl'
 PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
 CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
-NSCURL_PAUSE_PATH = os.path.expanduser('~/.unbound/nscurl-paused')
+# Holds each request body while nscurl reads it, and `paused`, whose age says how long to stay on curl.
+NSCURL_DIR = os.path.expanduser('~/.unbound/nscurl')
 NSCURL_PAUSE_SECONDS = 24 * 3600
+# DNS, refused, offline and TLS failures, and --fast-connect-timeout giving up: the request never left.
+NSCURL_NEVER_SENT = re.compile(
+    rb'NSURLErrorDomain Code=-(?:1003|1004|1006|1009|1022|120[0-6])\b|_kCFStreamErrorCodeKey=-2106\b')
 _nscurl_failed = False
 
 
@@ -4453,7 +4457,7 @@ def _system_proxy_configured() -> bool:
 
 def _nscurl_paused() -> bool:
     try:
-        return abs(time.time() - os.stat(NSCURL_PAUSE_PATH).st_mtime) < NSCURL_PAUSE_SECONDS
+        return abs(time.time() - os.stat(os.path.join(NSCURL_DIR, 'paused')).st_mtime) < NSCURL_PAUSE_SECONDS
     except OSError:
         return False
 
@@ -4463,11 +4467,19 @@ def _pause_nscurl() -> None:
     global _nscurl_failed
     _nscurl_failed = False
     try:
-        os.makedirs(os.path.dirname(NSCURL_PAUSE_PATH), exist_ok=True)
-        with open(NSCURL_PAUSE_PATH, 'w'):
-            pass
+        os.utime(os.path.join(NSCURL_DIR, 'paused'))
     except OSError:
         pass
+
+
+def _check_pause_can_be_saved() -> None:
+    """Raises OSError unless `paused` is a file this hook can write to, which is all that saving a pause needs."""
+    path = os.path.join(NSCURL_DIR, 'paused')
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        os.utime(path, (0, 0))  # just made, so not a pause yet
+    except FileExistsError:
+        os.close(os.open(path, os.O_WRONLY))  # keeps its age, so a pause another hook just saved stands
 
 
 def _nscurl_usable(url: str) -> bool:
@@ -4497,76 +4509,93 @@ def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subpro
 
 def _remove_leftover_bodies() -> None:
     """Request bodies left on disk by hooks killed mid-send; no send lasts this long."""
+    for name in os.listdir(NSCURL_DIR):
+        path = os.path.join(NSCURL_DIR, name)
+        try:
+            if name.startswith('body-') and time.time() - os.lstat(path).st_mtime > 120:
+                os.unlink(path)
+        except OSError:  # another hook finished with it first
+            continue
+
+
+def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Optional[subprocess.CompletedProcess]:
+    """None when nothing was sent, so curl should take over at once.
+    A request that may have arrived comes back with curl's own exit code, so it counts as an attempt."""
     try:
-        names = os.listdir(tempfile.gettempdir())
+        os.makedirs(NSCURL_DIR, mode=0o700, exist_ok=True)
+        _remove_leftover_bodies()
+        _check_pause_can_be_saved()
+        fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
     except OSError:
-        return
-    for name in names:
-        if name.startswith('unbound-nscurl-'):
-            path = os.path.join(tempfile.gettempdir(), name)
-            try:
-                if time.time() - os.lstat(path).st_mtime > 120:
-                    os.unlink(path)
-            except OSError:  # another hook finished with it first
-                continue
-
-
-def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: int) -> Optional[subprocess.CompletedProcess]:
-    """None when there is no HTTP reply to act on, or only a redirect."""
-    _remove_leftover_bodies()
-    fd, body_path = tempfile.mkstemp(prefix='unbound-nscurl-')
+        return None
     try:
+        # A private file: nscurl cuts a body on stdin at 64 KB.
         with os.fdopen(fd, 'wb') as body_file:
             body_file.write(body)
-        # Redirects stay with curl, which drops the token when the host changes.
+        # A redirect counts as a failed attempt: curl follows it, and drops the token when the host changes.
         result = subprocess.run(
-            [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(timeout), "-M", "POST", "-T", body_path,
+            [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(max(1, round(timeout))),
+             "-M", "POST", "-T", body_path,
              "-H", f"Authorization: Bearer {api_key}",
-             "-H", "Content-Type: application/json", url],
+             "-H", "Content-Type: application/json",
+             # As curl asks. nscurl can print nothing at all of a compressed reply that was cut off.
+             "-H", "Accept-Encoding: identity", url],
             capture_output=True,
             timeout=timeout
         )
-    finally:
-        os.unlink(body_path)
-    # nscurl exits 0 on every failure, so the status line decides the return code.
-    reply = re.sub(rb'\A(?:HTTP/\S+ 1\d\d.*?\r?\n\r?\n)+', b'', result.stdout, flags=re.DOTALL)
-    head, *payload = re.split(rb'\r?\n\r?\n', reply, maxsplit=1)
-    status = re.match(rb'HTTP/\S+ (\d{3})', head)
-    if not status or status.group(1).startswith(b'3'):
+    except OSError:
         return None
-    if status.group(1).startswith(b'2'):
-        reply_body = b''.join(payload)
-        # nscurl still prints the 200 of a reply it lost part or all of; curl fails that with 18.
-        cut_off = (b'Load failed with error' in result.stderr
-                   or not reply_body and re.search(rb'(?im)^content-length:[ \t]*0*[1-9]', head))
-        if not cut_off and reply_body.lstrip()[:1] in (b'{', b'['):
+    finally:
+        try:
+            os.unlink(body_path)
+        except OSError:  # never at the cost of the reply; a later send removes it
+            pass
+
+    def outcome(code: int, stdout: bytes = b'', stderr: bytes = b'') -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([NSCURL_PATH], code, stdout, stderr)
+
+    # nscurl exits 0 on every failure, so its output decides the return code.
+    reply = re.sub(rb'\A(?:HTTP/\S+ 1\d\d.*?\r?\n\r?\n)+', b'', result.stdout, flags=re.DOTALL)
+    head, *rest = re.split(rb'\r?\n\r?\n', reply, maxsplit=1)
+    status = re.match(rb'HTTP/\S+ (\d{3})', head)
+    if not status:
+        return None if NSCURL_NEVER_SENT.search(result.stderr) else outcome(52, stderr=b'nscurl: no reply')
+    if not status.group(1).startswith(b'2'):
+        return outcome(22, stderr=b'nscurl: ' + status.group(0))
+    payload = b''.join(rest)
+    # nscurl still prints the 200 of a reply it lost part or all of; curl fails that with 18.
+    length = re.search(rb'(?im)^content-length:[ \t]*(\d+)', head)
+    if length and not re.search(rb'(?im)^content-encoding:', head):
+        cut_off = len(payload) < int(length.group(1))
+    elif not payload.strip():
+        cut_off = bool(payload) or b'content-encoding:' in head.lower()
+    else:
+        cut_off = False
+        if payload.lstrip()[:1] in (b'{', b'['):
+            # It says nothing about a chunked reply cut between chunks, and half a deny must not read as an allow.
             try:
-                json.loads(reply_body.decode('utf-8'))
+                json.loads(payload.decode('utf-8'))
             except ValueError:
                 cut_off = True
-        if cut_off:
-            return subprocess.CompletedProcess(result.args, 18, b'', b'nscurl: incomplete reply')
-        return subprocess.CompletedProcess(result.args, 0, reply_body, result.stderr)
-    return subprocess.CompletedProcess(result.args, 22, b'', b'nscurl: ' + status.group(0))
+    if cut_off or b'Load failed with error' in result.stderr:
+        return outcome(18, stderr=b'nscurl: incomplete reply')
+    return outcome(0, payload, result.stderr)
 
 
 def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int) -> subprocess.CompletedProcess:
-    """nscurl for the first attempt where usable, curl for every retry and whenever nscurl fails."""
+    """nscurl for the first attempt where usable, curl for every retry and whenever nscurl sent nothing.
+    A request that may have arrived is never sent more often than with curl alone."""
     global _nscurl_failed
+    deadline = time.monotonic() + timeout
     if attempt == 0 and _nscurl_usable(url):
-        started = time.monotonic()
         _nscurl_failed = True
-        try:
-            result = _post_with_nscurl(url, api_key, body, timeout)
-        except subprocess.TimeoutExpired:
-            raise
-        except Exception:
-            result = None
+        result = _post_with_nscurl(url, api_key, body, deadline - time.monotonic())
         if result is not None:
-            _nscurl_failed = result.returncode != 0
+            # A busy or failing gateway says nothing against nscurl.
+            _nscurl_failed = result.returncode != 0 and not re.search(rb' (408|429|5\d\d)\Z', result.stderr)
             return result
         # curl still gets this attempt, within the same time limit.
-        timeout -= time.monotonic() - started
+        timeout = deadline - time.monotonic()
         if timeout < 1:
             raise subprocess.TimeoutExpired(NSCURL_PATH, timeout)
     result = _post_with_curl(url, api_key, body, timeout)
