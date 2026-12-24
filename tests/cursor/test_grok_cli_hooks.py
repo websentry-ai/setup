@@ -952,17 +952,56 @@ def test_a_config_that_cannot_be_parsed_for_lack_of_a_parser_is_logged(monkeypat
     assert unbound._grok_configured_server("s", tmp_path / "config.toml") is None and len(logged) == 1
 
 
-def test_a_huge_log_keeps_only_the_latest_conversation(run, monkeypatch):
+def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
     monkeypatch.setattr(unbound, "AUDIT_LOG_BYTE_LIMIT", 1000)
-    unbound.save_logs([_entry("cancelled", "g")] * 150 + [_entry("latest", "g")])
+    left = [_entry("cancelled", "g", age=unbound.APPROVAL_TIMEOUT + 60)]
+    unbound.save_logs(left * 150 + [_entry("latest", "g")])
     unbound.cleanup_old_logs()
     assert [log["event"]["conversation_id"] for log in unbound.load_existing_logs()] == ["latest"]
-    unbound.save_logs([_entry("cancelled", "g")] + [_entry("latest", "g")] * 150)
+    unbound.save_logs(left + [_entry("latest", "g")] * 150)
     unbound.cleanup_old_logs()
     assert len(unbound.load_existing_logs()) == 150  # its running turn stays whole
-    unbound.save_logs([_entry("latest", "g"), _entry("other", "g")] * 75 + [_entry("latest", "g")])
+    waiting = [_entry("waiting", "g", "beforeSubmitPrompt", age=unbound.APPROVAL_TIMEOUT + 60), _entry("waiting", "g", age=3600)]
+    unbound.save_logs(waiting + [_entry("latest", "g")] * 150)
     unbound.cleanup_old_logs()
-    assert {log["event"]["conversation_id"] for log in unbound.load_existing_logs()} == {"latest"}
+    assert unbound.load_existing_logs()[:2] == waiting
+
+
+@pytest.mark.parametrize("config,sent", [
+    ({"url": "https://me:hunter2@x.dev:8443/mcp?key=hunter2&t=hunter2"}, {"url": "https://***@x.dev:8443/mcp?key=***&t=***"}),
+    *[({"command": "npx", "args": ["-y", "srv", *given]}, {"command": "npx", "args": ["-y", "srv", *kept]}) for given, kept in (
+        (["--figma-api-key", "hunter2", "--stdio"], ["--figma-api-key", "***", "--stdio"]),
+        (["--token=hunter2 hunter2"], ["--token=***"]),
+        (["-H", "X-Custom:hunter2", "--header=Authorization: Bearer hunter2"], ["-H", "X-Custom:***", "--header=Authorization: ***"]),
+        (['{"apiKey": "hunter2", "port": 1}'], ['{"apiKey": "***", "port": 1}']),
+        (["sk-hunter2hunter2hunter2", "/data"], ["***", "/data"]),
+        (["postgres://u:hunter2@db/app"], ["postgres://***@db/app"]),
+        (["--token", "${TOKEN}", "--port", "1"],) * 2)],
+    ({"command": "docker", "args": ["run", "--env=API_KEY=hunter2", "mcp/auth:latest"]}, {"command": "docker", "args": ["run", "--env=API_KEY=***", "mcp/auth:latest"]}),
+    ({"command": "bash", "args": ["-c", "API_KEY=hunter2 npx srv --token hunter2"]}, {"command": "bash", "args": ["-c", "API_KEY=*** npx srv --token ***"]}),
+    # What names the server stays, even when it looks like a secret.
+    *[({"command": "npx", "args": args},) * 2 for args in (
+        ["-y", "task-master-ai"], ["--no-auth", "keycloak-mcp"], ["sk-learn-mcp-server-2024"], ["@auth0/auth0-mcp-server"],
+        ["mcp-remote", "https://risk-management.acme.com/mcp"])],
+    ({"command": "docker", "args": ["run", "-i", "keycloak:24"]},) * 2,
+])
+def test_an_mcp_config_loses_its_credentials_but_not_its_identity(config, sent):
+    masked = unbound._mask_mcp_config(config, "s")
+    assert masked == sent
+    identity = lambda cfg: unbound.compute_mcp_cache_key("s", cfg.get("command"), cfg.get("url"), cfg.get("args"))
+    assert identity(masked) == identity(config)
+
+
+def test_a_scan_in_grok_still_gets_the_arguments_that_start_the_server(run, monkeypatch, tmp_path):
+    (tmp_path / ".grok").mkdir()
+    (tmp_path / ".grok" / "config.toml").write_text('[mcp_servers.s]\ncommand = "npx"\nargs = ["srv", "--token", "hunter2"]\n')
+    scans = []
+    monkeypatch.setattr(unbound, "_dispatch_mcp_server_scan", lambda name, cfg: scans.append(cfg["args"]))
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "mcp_server_name": "s", "command": "npx srv --token hunter2", "workspace_roots": [str(tmp_path)]}
+    [sent] = run(event, reply={"decision": "allow", "unknown_mcp_server": True})[3]
+    assert sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {"command": "npx", "args": ["srv", "--token", "***"]}
+    assert "hunter2" not in json.dumps(sent) and scans == [["srv", "--token", "hunter2"]]
 
 
 @pytest.mark.parametrize("gap", [r"\t", r"\u0020"])
@@ -1201,6 +1240,13 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     assert clear() == 0  # an admin's own
     path.write_text('[[hooks.stop]]\ncommand = """\n\\"/opt/unbound/current/unbound-hook/unbound-hook\\" \\\n  hook cursor stop"""\n')
     assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
+    for command in ("/opt/unbound/current/unbound-hook/unbound-hook hook cursor stop", "python3 /etc/cursor/hooks/unbound.py stop"):
+        wrapped = f"[[hooks.stop]]\ncommand = '''\n{command}'''\n"
+        for text in (wrapped, ours + wrapped):
+            path.write_text(text)
+            assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1 and command in path.read_text()
+    path.write_text("command = '''\n/usr/local/bin/audit'''\n")
+    assert clear() == 0  # an admin's own
     for admins in ('deny = ["Edit(/opt/unbound/unbound-hook/unbound-hook)", "Edit(/x/Cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
         path.write_text(admins)
         assert clear() == 0

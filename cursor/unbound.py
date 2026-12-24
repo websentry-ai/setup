@@ -103,7 +103,7 @@ POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
 AUDIT_LOG_HARD_LIMIT = 1000  # with the unsent turns of other conversations
-AUDIT_LOG_BYTE_LIMIT = 10 * 1024 * 1024  # past this only the latest conversation's: every check reads the whole log
+AUDIT_LOG_BYTE_LIMIT = 10 * 1024 * 1024  # past this only those still active: every check reads the whole log
 
 # Ensure log directory exists
 try:
@@ -3005,6 +3005,50 @@ def _grok_mcp_server_config(event, server_name):
     return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
 
 
+# The words the gateway masks in its own logs. Group 1 stays, group 2 is the secret.
+_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential))[\w.-]+'
+_MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
+_MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
+_MCP_ASSIGNMENT_RE = re.compile(rf'((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=)(.+)', re.I | re.S)
+_MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
+    r'(://)([^/?#\s]+)(?=@)',
+    r'([?&][^=&#\s]+=)([^&#\s"\']+)',
+    rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*["\']?(?:(?:bearer|basic|token)\s+)?)([^\s"\'&]+)',
+    rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)([^\s-]\S*)',
+    r'()(?<![\w/@.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
+    r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
+
+
+def _mask_mcp_text(text, previous=''):
+    """One part of an MCP config without its credentials. A `${VAR}` holds none."""
+    def mask(m):
+        return m[0] if re.fullmatch(r'\$\{[\w:]+\}', m[2]) else f'{m[1]}***'
+    if _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-'):
+        return mask(re.fullmatch(r'()(.*)', text, re.S))
+    script = re.fullmatch(r'-\w*c|/c', previous, re.I)  # the text is a shell command line, not one value
+    whole = not script and _MCP_ASSIGNMENT_RE.fullmatch(text) or (
+        (previous in ('-H', '--header') or text.startswith('--header=')) and _MCP_HEADER_RE.fullmatch(text))
+    if whole:
+        return mask(whole)
+    for pattern in _MCP_SECRET_RES:
+        text = pattern.sub(mask, text)
+    return text
+
+
+def _mask_mcp_config(cfg, server_name):
+    """The config without credentials, for the policy check. What tells the server apart is never masked:
+    policies match on it, and a package or host can look like a secret."""
+    def identity(parts):
+        return compute_mcp_cache_key(server_name, parts[1], parts[0], parts[2:], script_hash=cfg.get('scriptHash'))
+    parts = original = [cfg.get('url'), cfg.get('command'), *(cfg.get('args') or [])]
+    for i, part in enumerate(original):
+        if isinstance(part, str):
+            masked = parts[:i] + [_mask_mcp_text(part, str(original[i - 1]) if i > 2 else '')] + parts[i + 1:]
+            if identity(masked) == identity(original):
+                parts = masked
+    return {**cfg, **{k: v for k, v in zip(('url', 'command', 'args'), (*parts[:2], parts[2:])) if k in cfg}}
+
+
 def _cursor_mcp_server_config(event, server_name):
     """Cursor loads MCP servers from each workspace's .cursor/mcp.json before
     ~/.cursor/mcp.json. A remote server defined elsewhere (a plugin) is still
@@ -3071,6 +3115,9 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     server = event.get('mcp_server_url') or event.get('url') or event.get('command')
     if mcp_server is not None and server in (None, mcp_server):  # Grok sends the name until it knows the address
         server = _mcp_address(metadata.get('mcp_server_config') or {})
+    launch_cfg = metadata.get('mcp_server_config')  # a scan starts the server, so it needs the real arguments
+    if _in_grok_cli() and launch_cfg:
+        metadata['mcp_server_config'] = _mask_mcp_config(launch_cfg, mcp_server)
     approval_key = _approval_key(event, tool_name, mcp_server, server, str(metadata.get('cwd') or root or ''), command)
     marker_data = _approval_retry_marker(approval_key)
 
@@ -3181,9 +3228,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
     
     if mcp_server is not None and api_response.get('unknown_mcp_server'):
-        server_cfg = metadata.get('mcp_server_config')
-        if server_cfg:
-            _dispatch_mcp_server_scan(mcp_server, server_cfg)
+        if launch_cfg:
+            _dispatch_mcp_server_scan(mcp_server, launch_cfg)
 
     if (
         api_response.get('decision') == 'deny'
@@ -10749,9 +10795,9 @@ def cleanup_old_logs():
         # A turn that stopped just now may still be waiting for its own hook to send it.
         sent = {_turn_of(log) for log in logs
                 if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}
-        unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, 24 * 3600)} - sent
-        if size > AUDIT_LOG_BYTE_LIMIT:
-            unsent = {turn for turn in unsent if turn[0] == most_recent_conv_id}
+        # A running turn can be silent for as long as an approval may take.
+        window = APPROVAL_TIMEOUT if size > AUDIT_LOG_BYTE_LIMIT else 24 * 3600
+        unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, window)} - sent
         recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
         recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
         kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]

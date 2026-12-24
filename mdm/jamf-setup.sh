@@ -94,7 +94,11 @@ clear_with_binary() {
 remove_grok_block() {
   local f="$1" before rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^[^#]*command.*(cursor/hooks/unbound\.py|(unbound-hook|\\[uUx]).*hook.*cursor)'
   # Ours can also be wrapped over lines by another tool, which only a TOML parser could take out.
-  { [[ -f "$f" ]] && { grep -qiE "$ours" "$f" || tr '\n' ' ' < "$f" | grep -E '""".*unbound-hook.*"""' >/dev/null; }; } || return 0
+  local quotes="(\"{3}|'{3})"
+  has_ours() {
+    [[ -f "$f" ]] && { grep -qiE "$ours" "$f" || tr '\n' ' ' < "$f" | grep -E "$quotes.*(cursor/hooks/unbound\.py|unbound-hook).*$quotes" >/dev/null; }
+  }
+  has_ours || return 0
   [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1
   before="$(cat "$f")" || return 1
   rest="$(awk '/^# >>> unbound cursor hooks \(written by Unbound setup; edits here are replaced\)$/{s=1;b++} !s{print} /^# <<< unbound cursor hooks$/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' <<<"$before")" || return 1
@@ -106,7 +110,7 @@ remove_grok_block() {
   else
     rm -f "$tmp" "$f" || return 1
   fi
-  ! grep -qisE "$ours" "$f"
+  ! has_ours
 }
 
 # Each slot accepts generic booleans plus only its own token.
