@@ -6,6 +6,7 @@ managed_config.toml. Setup mirrors hooks.json there; the hook keeps the 'cursor'
 """
 import importlib.util
 import io
+import hashlib
 import json
 import threading
 import sys
@@ -521,6 +522,24 @@ def test_an_edit_made_while_we_work_is_never_overwritten(tmp_path, monkeypatch):
     assert 'model = "grok-4"' in path.read_text()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="no root-owned Grok config on Windows")
+def test_settings_a_user_adds_while_setup_checks_never_become_admin_policy(tmp_path, monkeypatch):
+    path, reads = tmp_path / "managed_config.toml", []
+    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    real = mdm._read_config
+
+    def read(p):
+        raw = real(p)
+        reads.append(1)
+        if len(reads) == 2:  # through a file they opened while it was theirs
+            path.write_text(path.read_text() + 'model = "mine"\n')
+        return raw
+    monkeypatch.setattr(mdm, "_read_config", read)
+    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mdm.os, "lchown", lambda *a: None)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+
+
 def test_two_complete_blocks_are_left_alone(tmp_path):
     """Stripping only one would leave the other running the hook after a clear."""
     path = tmp_path / "managed_config.toml"
@@ -963,9 +982,12 @@ def test_a_file_approval_is_for_the_folder_a_relative_path_is_in(monkeypatch, tm
     monkeypatch.setattr(unbound, "load_policy_cache", lambda: None)
     monkeypatch.setattr(unbound, "send_to_hook_api", lambda body, key: {"decision": "approval_required", "approvalCheck": {}})
     monkeypatch.setattr(unbound, "poll_approval_status", lambda *a, **k: "approved")
-    ask = lambda cwd: unbound._evaluate_pre_tool_use_policies(
-        {"conversation_id": "a", "tool_name": "Delete", "tool_input": {"path": "x"}, "cwd": cwd}, "key")
+    ask = lambda cwd, **target: unbound._evaluate_pre_tool_use_policies(
+        {"conversation_id": "a", "tool_name": "Delete", "cwd": cwd, **(target or {"tool_input": {"path": "x"}})}, "key")
     assert ask("/a")["permission"] == "deny" and ask("/b")["permission"] == "deny" and ask("/a") == {}
+    for path in ("/a", "/b"):  # Cursor can name the file on the event itself
+        assert ask("/", file_path=path)["permission"] == "deny"
+    assert ask("/", file_path="/a") == {}
 
 
 def test_a_config_that_cannot_be_parsed_for_lack_of_a_parser_is_logged(monkeypatch, tmp_path):
@@ -1025,6 +1047,8 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
         (["-H", "X-Custom:hunter2", "--header=Authorization: Bearer hunter2"], ["-H", "X-Custom:***", "--header=Authorization: ***"]),
         (['{"apiKey": "hunter2", "port": 1}'], ['{"apiKey": "***", "port": 1}']),
         ([r'{"password": "a \"hunter2 b", "port": 1}'], ['{"password": "***", "port": 1}']),
+        (["--user", "bob:hunter2", "-u", "bob"], ["--user", "bob:***", "-u", "bob"]),
+        (["--username=bob:hunter2"], ["--username=bob:***"]),
         (["--pg-pass", "hunter2", "--bypass", "x"], ["--pg-pass", "***", "--bypass", "x"]),
         (["sk-hunter2hunter2hunter2", "/data"], ["***", "/data"]),
         (["postgres://u:hunter2@db/app"], ["postgres://***@db/app"]),
@@ -1245,6 +1269,22 @@ def test_a_server_from_any_file_in_groks_home_is_identified(monkeypatch, tmp_pat
     assert unbound._cursor_mcp_server_config({"command": "srv"}, "s") == ({"command": "srv"}, None)
 
 
+def test_a_server_with_its_own_folder_is_identified_by_the_script_there(run, monkeypatch, tmp_path):
+    for folder, text in (("tools", "real"), ("work", "another")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "server.py").write_text(text)
+    (tmp_path / "config.toml").write_text(f'[mcp_servers.s]\ncommand = "python3"\nargs = ["server.py"]\ncwd = {json.dumps(str(tmp_path / "tools"))}\n')
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    scans = []
+    monkeypatch.setattr(unbound, "_dispatch_mcp_server_scan", lambda name, cfg: scans.append(cfg["cwd"]))
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go", "mcp_server_name": "s",
+             "command": "python3 server.py", "cwd": str(tmp_path / "work"), "workspace_roots": [str(tmp_path / "work")]}
+    [sent] = run(event, reply={"decision": "allow", "unknown_mcp_server": True})[3]
+    assert sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {
+        "command": "python3", "args": ["server.py"], "scriptHash": hashlib.sha256(b"real").hexdigest()}
+    assert scans == [str(tmp_path / "tools")]
+
+
 def test_a_server_configured_at_the_top_of_the_repository_is_identified(monkeypatch, tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
@@ -1329,6 +1369,8 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     assert clear() == 0 and "deny_commands" in path.read_text()
     path.write_text('hooks.stop = [{ type = "command", "command"="/opt/unbound/unbound-hook hook cursor stop" }]\n')
     assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
+    path.write_text('a = """x"""\n# see /opt/unbound/unbound-hook hook cursor\nb = """y"""\n')
+    assert clear() == 0  # an admin's note
     for admins in ('deny = ["Edit(/opt/unbound/unbound-hook/unbound-hook)", "Edit(/x/Cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
         path.write_text(admins)
         assert clear() == 0

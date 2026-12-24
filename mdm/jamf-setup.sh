@@ -96,7 +96,7 @@ remove_grok_block() {
   # Ours can also be wrapped over lines by another tool, which only a TOML parser could take out.
   local quotes="(\"{3}|'{3})"
   has_ours() {
-    [[ -f "$f" ]] && { grep -qiE "$ours" "$f" || tr '\n' ' ' < "$f" | grep -iE "$quotes.*(cursor/hooks/unbound\.py|unbound-hook|\\\\[uUx].*hook +cursor).*$quotes" >/dev/null; }
+    [[ -f "$f" ]] && { grep -qiE "$ours" "$f" || grep -vE '^[[:space:]]*#' "$f" | tr '\n' ' ' | grep -iE "$quotes.*(cursor/hooks/unbound\.py|unbound-hook.*hook +cursor|\\\\[uUx].*hook +cursor).*$quotes" >/dev/null; }
   }
   has_ours || return 0
   [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1

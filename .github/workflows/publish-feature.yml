@@ -40,6 +40,7 @@ jobs:
           cp claude-code/hooks/unbound.py devcontainer-feature/src/unbound-hooks/unbound.py
           cp cursor/unbound.py devcontainer-feature/src/unbound-hooks/cursor-unbound.py
           cp cursor/hooks.json devcontainer-feature/src/unbound-hooks/cursor-hooks.json
+          cp cursor/mdm/setup.py devcontainer-feature/src/unbound-hooks/cursor-mdm-setup.py
 
       - name: Sync feature version to the release tag (single source of truth)
         # The git tag is the single source of truth for BOTH the addon image tag and the

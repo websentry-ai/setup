@@ -1619,7 +1619,7 @@ def _evaluate_pre_tool_use_policies(event, api_key):
     if file_path:
         metadata['file_path'] = file_path
 
-    approval_key = _approval_key(event, tool_name, event.get('cwd') or '', tool_input)
+    approval_key = _approval_key(event, tool_name, event.get('cwd') or '', event.get('file_path') or '', tool_input)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -2938,7 +2938,7 @@ def _grok_configured_server(server_name, config_path):
             from pip._vendor import tomli as tomllib
         with open(config_path, 'rb') as f:
             server = tomllib.loads(f.read().decode('utf-8'))['mcp_servers'][server_name]  # an old pip's parser takes only text
-        return {k: server[k] for k in ('url', 'command', 'args') if server.get(k)}
+        return {k: server[k] for k in ('url', 'command', 'args', 'cwd') if server.get(k)}
     except ImportError as e:
         log_error(f"MCP servers in {config_path} can't be identified: no TOML parser ({e})")
         return None
@@ -2992,7 +2992,8 @@ def _grok_mcp_server_config(event, server_name):
     for read, path, folder in _grok_mcp_config_files(roots):
         cfg = read(server_name, path) if os.path.isfile(path) else None  # opening a named pipe would hang
         if cfg and isinstance(cfg.get('args') or [], list) and (url or event.get('command')) in (_mcp_address(cfg), server_name):
-            return cfg, folder
+            own = cfg.pop('cwd', None)  # the folder Grok starts it in, when the config sets one
+            return cfg, os.path.join(folder or '', _expand_env(own)) if isinstance(own, str) else folder
     if not isinstance(url, str) or not url:
         return None, None
     try:  # the rest of an expanded address can hold a secret
@@ -3007,6 +3008,7 @@ def _grok_mcp_server_config(event, server_name):
 # The words the gateway masks in its own logs. Group 1 stays, group 2 is the secret.
 _MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|(?<![a-z])(?:pat|pass|passphrase)(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
+_MCP_LOGIN_RE = re.compile(r'((?:--user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
 _MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
 _MCP_ASSIGNMENT_RE = re.compile(rf'((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=)(.+)', re.I | re.S)
 _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
@@ -3027,7 +3029,8 @@ def _mask_mcp_text(text, previous, same_server):
     script = re.fullmatch(r'-\w*c|/c', previous, re.I)  # the text is a shell command line, not one value
     after_flag = _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-')
     whole = after_flag and re.fullmatch(r'()(.*)', text, re.S) or not script and _MCP_ASSIGNMENT_RE.fullmatch(text) or (
-        (previous in ('-H', '--header') or text.startswith('--header=')) and _MCP_HEADER_RE.fullmatch(text))
+        (previous in ('-H', '--header') or text.startswith('--header=')) and _MCP_HEADER_RE.fullmatch(text)) or (
+        (previous in ('-u', '--user', '--username') or text.startswith(('--user=', '--username='))) and _MCP_LOGIN_RE.fullmatch(text))
     if whole and same_server(mask(whole)):
         return mask(whole)
     for pattern in _MCP_SECRET_RES:
@@ -3108,7 +3111,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         server_cfg, root = _cursor_mcp_server_config(event, mcp_server)
         if server_cfg:
             # Cursor sends no cwd on MCP events; a relative script resolves against its workspace.
-            metadata['mcp_server_config'] = _augment_script_hash(server_cfg, metadata.get('cwd') or root)
+            folder = root if _in_grok_cli() and root else metadata.get('cwd') or root
+            metadata['mcp_server_config'] = _augment_script_hash(server_cfg, folder)
 
     if mcp_tool is not None:
         metadata['mcp_tool'] = mcp_tool
@@ -3233,7 +3237,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     
     if mcp_server is not None and api_response.get('unknown_mcp_server'):
         if launch_cfg:
-            _dispatch_mcp_server_scan(mcp_server, launch_cfg)
+            _dispatch_mcp_server_scan(mcp_server, {**launch_cfg, 'cwd': root} if _in_grok_cli() and root else launch_cfg)
 
     if (
         api_response.get('decision') == 'deny'

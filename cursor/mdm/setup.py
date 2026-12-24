@@ -1025,12 +1025,12 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
 GROK_CONFIG_MODE, GROK_DIR_MODE = 0o644, 0o755
 
 
-def _refuse_admin_files(path: Path, as_root: bool) -> None:
+def _refuse_admin_files(path: Path, raw: Optional[bytes], as_root: bool) -> None:
     """Raise when adding our block would open up private settings, or make a user's own hooks admin policy."""
     if not path.parent.is_dir():
         return
     folder_private = path.parent.stat().st_mode & 0o005 != 0o005
-    settings = _strip_grok_hooks_block((_read_config(path) or b"").decode("utf-8", "replace")).strip()
+    settings = _strip_grok_hooks_block((raw or b"").decode("utf-8", "replace")).strip()
     mode, owner = (path.stat().st_mode, path.stat().st_uid) if settings else (GROK_CONFIG_MODE, 0)
     if folder_private and (settings or any(p != path for p in path.parent.iterdir())) or not mode & 0o004:
         raise ValueError("an admin keeps private settings there, and Grok needs the folder and file readable by all")
@@ -1048,14 +1048,14 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("it or its folder is a link")
         as_root = os.name != "nt" and os.geteuid() == 0
-        _refuse_admin_files(path, as_root)
+        _refuse_admin_files(path, _read_config(path), as_root)
         path.parent.mkdir(parents=True, exist_ok=True)
         if as_root:
             os.lchown(path.parent, 0, 0)
         if os.name != "nt":
             os.chmod(path.parent, GROK_DIR_MODE)
-        _refuse_admin_files(path, as_root)  # again, now that nobody else can swap the file
         raw = _read_config(path)
+        _refuse_admin_files(path, raw, as_root)  # again, now that nobody else can swap the file, and on the text we keep
         old = raw.decode("utf-8") if raw is not None else ""
         rest = _strip_grok_hooks_block(old)
         if _holds_our_grok_hooks(rest.encode()):
