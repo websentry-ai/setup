@@ -152,11 +152,19 @@ def pretool_budget(tool):
     """What send_to_hook_api actually spends and returns when the gateway never answers,
     measured off the real calls rather than restated from the module's constants."""
     module = tool_module(MODULES[tool])
+
+    def is_probe(argv):  # the local macOS proxy lookup, which is not a gateway attempt
+        return argv[0].endswith("scutil")
+
+    def no_gateway(argv, **kwargs):
+        if is_probe(argv):
+            return module.subprocess.CompletedProcess(argv, 0, b"", b"")
+        raise module.subprocess.TimeoutExpired(argv, 1)
+
     # log_error appends to the real ~/<tool>/hooks/error.log and rotates it to 25 lines,
     # so an unpatched probe evicts a developer's live diagnostics on their own machine.
     patches = [
-        mock.patch.object(module.subprocess, "run",
-                          side_effect=module.subprocess.TimeoutExpired("curl", 1)),
+        mock.patch.object(module.subprocess, "run", side_effect=no_gateway),
         mock.patch.object(module.time, "sleep"),
         mock.patch.object(module, "log_error"),
     ]
@@ -169,9 +177,10 @@ def pretool_budget(tool):
         for extra in patches[2:]:
             stack.enter_context(extra)
         result = module.send_to_hook_api({"a": 1}, "key")
-    timeouts = [c.kwargs["timeout"] for c in run.call_args_list]
-    slept = sum(c.args[0] for c in sleep.call_args_list)
-    return timeouts, slept, result, sleep.call_count
+    timeouts = [c.kwargs["timeout"] for c in run.call_args_list if not is_probe(c.args[0])]
+    waited = sum(c.args[0] for c in sleep.call_args_list)
+    waited += sum(c.kwargs["timeout"] for c in run.call_args_list if is_probe(c.args[0]))
+    return timeouts, waited, result, sleep.call_count
 
 
 @pytest.mark.parametrize("tool", sorted(MODULES))
