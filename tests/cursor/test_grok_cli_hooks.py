@@ -163,6 +163,29 @@ def test_mdm_setup_hooks_writes_grok_entries_for_the_enterprise_script(tmp_path,
     assert set(parsed) == set(HOOKS)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_a_strict_umask_does_not_hide_the_script_from_users(tmp_path, monkeypatch):
+    enterprise = tmp_path / "Cursor"
+    monkeypatch.setattr(mdm, "get_enterprise_hooks_dir", lambda: enterprise)
+    monkeypatch.setattr(mdm, "download_file", lambda *a: False)
+    before = os.umask(0o077)
+    try:
+        mdm.setup_hooks()
+    finally:
+        os.umask(before)
+    assert [p.stat().st_mode & 0o777 for p in (enterprise, enterprise / "hooks")] == [0o755, 0o755]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="an open file can't be replaced on Windows")
+def test_someone_with_the_old_config_open_cannot_change_the_new_one(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    with open(path, "a") as held:
+        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+        held.write("model = 'theirs'\n")
+    assert "theirs" not in path.read_text()
+
+
 def test_mdm_setup_defers_when_the_grok_write_fails(tmp_path, monkeypatch):
     """Like a failed hooks.json write: setup reports deferred so the next run retries."""
     enterprise = tmp_path / "Cursor"
@@ -952,6 +975,20 @@ def test_a_config_that_cannot_be_parsed_for_lack_of_a_parser_is_logged(monkeypat
     assert unbound._grok_configured_server("s", tmp_path / "config.toml") is None and len(logged) == 1
 
 
+def test_a_grok_config_is_read_with_an_old_pips_parser(monkeypatch, tmp_path):
+    """The one in Python 3.9's pip refuses a binary file."""
+    (tmp_path / "config.toml").write_text('[mcp_servers.s]\ncommand = "x"\n')
+    monkeypatch.setitem(sys.modules, "tomllib", type("tomli", (), {"loads": staticmethod(tomllib.loads)}))
+    assert unbound._grok_configured_server("s", tmp_path / "config.toml") == {"command": "x"}
+
+
+@pytest.mark.parametrize("tool", ["Cursor", "Cursor CLI", "Grok Build", "Grok CLI"])
+def test_a_tools_hash_is_found_under_every_name_discovery_reports(monkeypatch, tool):
+    key = unbound.compute_mcp_cache_key("s", "npx", None, ["srv"])
+    monkeypatch.setattr(unbound, "_read_mcp_tools_cache", lambda: {"tools": {tool: {Path.home().name: {key: {"go": "a" * 64}}}}})
+    assert unbound._lookup_tool_content_hash("s", "go", {"command": "npx", "args": ["srv"]}) == "a" * 64
+
+
 def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
     monkeypatch.setattr(unbound, "AUDIT_LOG_BYTE_LIMIT", 1000)
     left = [_entry("cancelled", "g", age=unbound.APPROVAL_TIMEOUT + 60)]
@@ -1240,11 +1277,14 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     assert clear() == 0  # an admin's own
     path.write_text('[[hooks.stop]]\ncommand = """\n\\"/opt/unbound/current/unbound-hook/unbound-hook\\" \\\n  hook cursor stop"""\n')
     assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
-    for command in ("/opt/unbound/current/unbound-hook/unbound-hook hook cursor stop", "python3 /etc/cursor/hooks/unbound.py stop"):
+    for command in ("/opt/unbound/current/unbound-hook/unbound-hook hook cursor stop", "python3 /etc/cursor/hooks/unbound.py stop",
+                    "'/Library/Application Support/Cursor/hooks/unbound.py' stop"):
         wrapped = f"[[hooks.stop]]\ncommand = '''\n{command}'''\n"
         for text in (wrapped, ours + wrapped):
             path.write_text(text)
             assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1 and command in path.read_text()
+    path.write_text('[[hooks.stop]]\ncommand = """\n/opt/unbound/unbound-\\u0068ook/unbound-\\u0068ook hook cursor stop"""\n')
+    assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
     path.write_text("command = '''\n/usr/local/bin/audit'''\n")
     assert clear() == 0  # an admin's own
     for admins in ('deny = ["Edit(/opt/unbound/unbound-hook/unbound-hook)", "Edit(/x/Cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):

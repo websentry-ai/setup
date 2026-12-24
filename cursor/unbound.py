@@ -1861,7 +1861,7 @@ def _augment_script_hash(result, cwd):
 
 _MCP_TOOLS_CACHE_FILENAME = 'mcp-tools-cache.json'
 _MCP_TOOLS_CACHE_MAX_BYTES = 2 * 1024 * 1024
-_MCP_CACHE_CODING_TOOL_NAMES = frozenset({'cursor', 'cursor cli'})
+_MCP_CACHE_CODING_TOOL_NAMES = frozenset({'cursor', 'cursor cli', 'grok build', 'grok cli'})
 _MCP_CACHE_CODING_TOOL_PREFIXES = ()
 _UNBOUND_CODING_TOOL = 'Cursor'
 
@@ -2938,7 +2938,7 @@ def _grok_configured_server(server_name, config_path):
         except ImportError:  # before Python 3.11; pip carries the same parser
             from pip._vendor import tomli as tomllib
         with open(config_path, 'rb') as f:
-            server = tomllib.load(f)['mcp_servers'][server_name]
+            server = tomllib.loads(f.read().decode('utf-8'))['mcp_servers'][server_name]  # an old pip's parser takes only text
         return {k: server[k] for k in ('url', 'command', 'args') if server.get(k)}
     except ImportError as e:
         log_error(f"MCP servers in {config_path} can't be identified: no TOML parser ({e})")

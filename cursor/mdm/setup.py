@@ -1064,16 +1064,9 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
         if rest and _load_toml(new) is None:  # a file that is all ours needs no check, or a parser
             raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
-        if new != old:
-            _check_unchanged(path, raw)
-            _replace_text(path, new)
-        elif os.name != "nt":  # through a no-follow descriptor, so a link swapped in meanwhile isn't chmodded
-            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            try:
-                os.fchmod(fd, GROK_CONFIG_MODE)
-            finally:
-                os.close(fd)
-        if as_root:  # a user who owned it could still edit our block
+        _check_unchanged(path, raw)
+        _replace_text(path, new)  # even when unchanged: a user who owned the old file may still have it open
+        if as_root:
             os.lchown(path, 0, 0)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
@@ -1139,6 +1132,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     # Warn rather than abort, so a chmod failure never leaves the hook uninstalled.
     try:
         hooks_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(enterprise_dir, 0o755)  # a strict umask would make it root's alone
         os.chmod(hooks_dir, 0o755)
         debug_print(f"Set hooks directory permissions to 755")
         print("✅ Set hooks directory permissions")
