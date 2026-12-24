@@ -975,6 +975,16 @@ def test_a_config_that_cannot_be_parsed_for_lack_of_a_parser_is_logged(monkeypat
     assert unbound._grok_configured_server("s", tmp_path / "config.toml") is None and len(logged) == 1
 
 
+@pytest.mark.skipif(os.name == "nt", reason="an open file can't be replaced on Windows")
+def test_the_policy_cache_is_never_seen_half_written(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", tmp_path / "cache.json")
+    unbound.save_policy_cache(["Write"], repo_policies=[{"id": 1}])
+    with open(tmp_path / "cache.json") as reading:
+        unbound.save_policy_cache(["Delete"])
+        assert json.load(reading)["tools_to_check"] == ["Write"]
+    assert unbound._read_policy_cache_raw()["repo_policies"] == [{"id": 1}] and len(list(tmp_path.iterdir())) == 1
+
+
 def test_a_grok_config_is_read_with_an_old_pips_parser(monkeypatch, tmp_path):
     """The one in Python 3.9's pip refuses a binary file."""
     (tmp_path / "config.toml").write_text('[mcp_servers.s]\ncommand = "x"\n')
@@ -1009,6 +1019,7 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
     *[({"command": "npx", "args": ["-y", "srv", *given]}, {"command": "npx", "args": ["-y", "srv", *kept]}) for given, kept in (
         (["--figma-api-key", "hunter2", "--stdio"], ["--figma-api-key", "***", "--stdio"]),
         (["--token=hunter2 hunter2"], ["--token=***"]),
+        (["--pat", "hunter2", "--path", "/data"], ["--pat", "***", "--path", "/data"]),
         (["-H", "X-Custom:hunter2", "--header=Authorization: Bearer hunter2"], ["-H", "X-Custom:***", "--header=Authorization: ***"]),
         (['{"apiKey": "hunter2", "port": 1}'], ['{"apiKey": "***", "port": 1}']),
         (["sk-hunter2hunter2hunter2", "/data"], ["***", "/data"]),

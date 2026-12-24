@@ -813,8 +813,12 @@ def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, rep
         last_synced = _utc_now().isoformat() + 'Z' if tools_refreshed else prior.get('last_synced')
         if last_synced:
             cache['last_synced'] = last_synced
-        with open(POLICY_CACHE_FILE, 'w', encoding='utf-8') as f:
-            f.write(json.dumps(cache))
+        tmp = POLICY_CACHE_FILE.with_name(f'{POLICY_CACHE_FILE.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(cache), encoding='utf-8')
+        try:
+            os.replace(tmp, POLICY_CACHE_FILE)  # a half-written cache would read as no policies
+        finally:
+            tmp.unlink(missing_ok=True)
     except (OSError, TypeError):
         pass
 
@@ -3006,7 +3010,7 @@ def _grok_mcp_server_config(event, server_name):
 
 
 # The words the gateway masks in its own logs. Group 1 stays, group 2 is the secret.
-_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential))[\w.-]+'
+_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|(?<![a-z])pat(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
 _MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
 _MCP_ASSIGNMENT_RE = re.compile(rf'((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=)(.+)', re.I | re.S)
