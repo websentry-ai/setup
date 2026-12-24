@@ -218,6 +218,17 @@ def test_without_a_place_to_save_a_pause_nscurl_is_never_started(hook, monkeypat
         assert hook.clients() == ["curl", "curl"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="named pipes are a Unix file type")
+def test_a_pause_that_is_a_named_pipe_never_blocks_the_hook(hook):
+    hook.state.mkdir(parents=True)
+    os.mkfifo(hook.state / "paused")
+    old = time.time() - 3 * 86400
+    os.utime(hook.state / "paused", (old, old))
+    hook.replies[:] = [(0, DENY)]
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert hook.clients() == ["curl"]
+
+
 # One hook run: an eligible Mac whose nscurl sends nothing back, and a curl that is answered.
 ONE_HOOK = """
 import importlib.util, os, sys, types

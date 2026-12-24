@@ -1049,7 +1049,12 @@ def _check_pause_can_be_saved() -> None:
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         os.utime(path, (0, 0))  # just made, so not a pause yet
     except FileExistsError:
-        os.close(os.open(path, os.O_WRONLY))  # keeps its age, so a pause another hook just saved stands
+        descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK)  # keeps its age, so a pause another hook just saved stands
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError('the pause is not a regular file')
+        finally:
+            os.close(descriptor)
 
 
 def _nscurl_usable(url: str) -> bool:
