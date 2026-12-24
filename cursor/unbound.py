@@ -1588,8 +1588,9 @@ def process_pre_tool_use(event, api_key):
 
 
 def _gate_on_fresh_policies(response, event, tool_name, command=''):
-    """Re-run the repo gate when this call fetched policies the first run didn't have."""
-    if _fresh_repo_policies is None or response.get('permission') == 'deny':
+    """Re-run the repo gate when this call, or another hook meanwhile, fetched policies the first run didn't have."""
+    gated = _gated_repo_policies
+    if response.get('permission') == 'deny' or get_repo_policies() == (gated or []):
         return response
     gate = _repo_gate_evaluate(event, tool_name, command)
     return _repo_gate_deny_response(gate['repo'], gate.get('trace_id')) if gate else response
@@ -3023,19 +3024,21 @@ _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
 
 
-def _mask_mcp_text(text, previous=''):
-    """One part of an MCP config without its credentials. A `${VAR}` holds none."""
+def _mask_mcp_text(text, previous, same_server):
+    """One part of an MCP config without its credentials. A `${VAR}` holds none.
+    A mask that `same_server` refuses is left out; the others still apply."""
     def mask(m):
         return m[0] if re.fullmatch(r'\$\{[\w:]+\}', m[2]) else f'{m[1]}***'
-    if _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-'):
-        return mask(re.fullmatch(r'()(.*)', text, re.S))
     script = re.fullmatch(r'-\w*c|/c', previous, re.I)  # the text is a shell command line, not one value
-    whole = not script and _MCP_ASSIGNMENT_RE.fullmatch(text) or (
+    after_flag = _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-')
+    whole = after_flag and re.fullmatch(r'()(.*)', text, re.S) or not script and _MCP_ASSIGNMENT_RE.fullmatch(text) or (
         (previous in ('-H', '--header') or text.startswith('--header=')) and _MCP_HEADER_RE.fullmatch(text))
-    if whole:
+    if whole and same_server(mask(whole)):
         return mask(whole)
     for pattern in _MCP_SECRET_RES:
-        text = pattern.sub(mask, text)
+        masked = pattern.sub(mask, text)
+        if masked != text and same_server(masked):
+            text = masked
     return text
 
 
@@ -3045,11 +3048,13 @@ def _mask_mcp_config(cfg, server_name):
     def identity(parts):
         return compute_mcp_cache_key(server_name, parts[1], parts[0], parts[2:], script_hash=cfg.get('scriptHash'))
     parts = original = [cfg.get('url'), cfg.get('command'), *(cfg.get('args') or [])]
+    server = identity(original)
     for i, part in enumerate(original):
         if isinstance(part, str):
-            masked = parts[:i] + [_mask_mcp_text(part, str(original[i - 1]) if i > 2 else '')] + parts[i + 1:]
-            if identity(masked) == identity(original):
-                parts = masked
+            def with_part(text):
+                return parts[:i] + [text] + parts[i + 1:]
+            parts = with_part(_mask_mcp_text(part, str(original[i - 1]) if i > 2 else '',
+                                             lambda text: identity(with_part(text)) == server))
     return {**cfg, **{k: v for k, v in zip(('url', 'command', 'args'), (*parts[:2], parts[2:])) if k in cfg}}
 
 

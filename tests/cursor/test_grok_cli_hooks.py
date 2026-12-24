@@ -771,7 +771,8 @@ def test_a_stray_end_marker_before_a_whole_block_is_reported(tmp_path):
     assert path.read_text() == text
 
 
-def test_policies_another_hook_cached_first_still_gate_this_call(monkeypatch, tmp_path):
+@pytest.mark.parametrize("fetches", [True, False])  # False: the other hook's fetch spared this one
+def test_policies_another_hook_cached_first_still_gate_this_call(monkeypatch, tmp_path, fetches):
     policies, cache = [{"id": 1}], tmp_path / "cache.json"
     monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", cache)
     monkeypatch.setattr(unbound, "_gated_repo_policies", None)
@@ -780,7 +781,8 @@ def test_policies_another_hook_cached_first_still_gate_this_call(monkeypatch, tm
 
     def reply(*a, **k):
         cache.write_text(json.dumps({"repo_policies": policies}))
-        unbound._cache_policies_from_response({"repo_policies": policies, "policy_check_failure_action": "allow"})
+        if fetches:
+            unbound._cache_policies_from_response({"repo_policies": policies, "policy_check_failure_action": "allow"})
         return {}
     monkeypatch.setattr(unbound, "_evaluate_pre_tool_use_execution_policies", reply)
     assert unbound.process_pre_tool_use_execution({"command": "git push"}, "key", "Shell", "git push")["permission"] == "deny"
@@ -1027,6 +1029,10 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
         (["--token", "${TOKEN}", "--port", "1"],) * 2)],
     ({"command": "docker", "args": ["run", "--env=API_KEY=hunter2", "mcp/auth:latest"]}, {"command": "docker", "args": ["run", "--env=API_KEY=***", "mcp/auth:latest"]}),
     ({"command": "bash", "args": ["-c", "API_KEY=hunter2 npx srv --token hunter2"]}, {"command": "bash", "args": ["-c", "API_KEY=*** npx srv --token ***"]}),
+    # Only the part that names the server stays; a secret beside it still goes.
+    ({"url": "https://u:hunter2@x.dev/token=hunter3/mcp?key=hunter2"}, {"url": "https://***@x.dev/token=hunter3/mcp?key=***"}),
+    ({"command": "npx", "args": ["mcp-remote", "https://x.dev/token=hunter3/mcp?key=hunter2"]},
+     {"command": "npx", "args": ["mcp-remote", "https://x.dev/token=hunter3/mcp?key=***"]}),
     # What names the server stays, even when it looks like a secret.
     *[({"command": "npx", "args": args},) * 2 for args in (
         ["-y", "task-master-ai"], ["--no-auth", "keycloak-mcp"], ["sk-learn-mcp-server-2024"], ["@auth0/auth0-mcp-server"],
