@@ -1697,5 +1697,197 @@ class TestGrepPolicyCheck(ProcessPreToolUseBase):
         self.assertNotIn("updatedInput", result["hookSpecificOutput"])
 
 
+def _curl(stdout=b"", returncode=0):
+    return lambda argv: unbound.subprocess.CompletedProcess(argv, returncode, stdout, b"")
+
+
+def _nscurl(body=b'{"decision": "deny"}', status=b"200 OK"):
+    return _curl(b"HTTP/1.1 " + status + b"\nContent-Type: application/json\n\n" + body)
+
+
+class TestGatewayTransport(unittest.TestCase):
+    """The hook's gateway calls on an eligible Mac, with only the client processes faked."""
+
+    def setUp(self):
+        self.calls = []
+        self.uploads = []
+        self.commands = []
+        self.system_proxy = _curl(b"<dictionary> {\n  FTPPassive : 1\n}\n")
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        unset = unbound.PROXY_ENV_NAMES + unbound.CERT_ENV_NAMES + ("XDG_CONFIG_HOME",)
+        env = {k: v for k, v in os.environ.items() if k not in unset}
+        release = MagicMock(release="25.0.0")
+        for patcher in (patch.dict(os.environ, env, clear=True),
+                        patch.object(unbound.sys, "platform", "darwin"),
+                        patch.object(unbound.os, "uname", return_value=release, create=True),
+                        patch.object(unbound, "NSCURL_PATH", unbound.sys.executable),
+                        patch.object(unbound, "NSCURL_DIR", state.name),
+                        patch.object(unbound, "_nscurl_paused", return_value=False),
+                        patch.object(unbound, "_pause_nscurl"),
+                        patch.object(unbound, "_nscurl_failed", False),
+                        patch.object(unbound, "UNBOUND_GATEWAY_URL", "https://gateway.example"),
+                        patch.object(unbound.time, "sleep"),
+                        patch.object(unbound, "_transfer_curlrc", return_value=None),
+                        patch.object(unbound, "log_error")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _run(self, call, *replies):
+        replies = list(replies)
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == "/usr/sbin/scutil":
+                return self.system_proxy(argv)
+            client = "curl" if argv[0] == "curl" else "nscurl"
+            self.calls.append(client)
+            self.commands.append((argv, kwargs["timeout"]))
+            if client == "nscurl":
+                body_path = Path(argv[argv.index("-T") + 1])
+                self.uploads.append((body_path, body_path.read_bytes()))
+            return replies.pop(0)(argv)
+
+        with patch.object(unbound.subprocess, "run", fake_run):
+            return call()
+
+    def _pretool(self, *replies):
+        return self._run(lambda: unbound.send_to_hook_api({"a": 1}, "key"), *replies)
+
+    def test_nscurl_sends_the_body_from_a_file_it_then_deletes(self):
+        self.assertEqual(self._pretool(_nscurl()), {"decision": "deny"})
+        self.assertEqual(self.calls, ["nscurl"])
+        body_path, body = self.uploads[0]
+        self.assertEqual(json.loads(body), {"a": 1})
+        self.assertFalse(body_path.exists())
+        argv, timeout = self.commands[0]
+        self.assertEqual(argv, [
+            unbound.sys.executable, "-i", "--ignore-location", "--fast-connect-timeout", "-m", "20", "-M", "POST", "-T", str(body_path),
+            "-H", "Authorization: Bearer key", "-H", "Content-Type: application/json",
+            "-H", "Accept-Encoding: identity", "https://gateway.example/v1/hooks/pretool"])
+        self.assertAlmostEqual(timeout, 20, delta=1)
+
+    def test_nscurl_that_sent_nothing_leaves_curl_all_its_attempts(self):
+        def refused(argv):
+            raise PermissionError("blocked")
+
+        def unreachable(argv):
+            return unbound.subprocess.CompletedProcess(argv, 0, b"", b"Error Domain=NSURLErrorDomain Code=-1004")
+
+        for first in (unreachable, refused):
+            self.calls.clear()
+            result = self._pretool(first, _curl(returncode=22), _curl(b'{"decision": "deny"}'))
+            self.assertEqual(result, {"decision": "deny"})
+            self.assertEqual(self.calls, ["nscurl", "curl", "curl"])
+
+    def test_curl_taking_over_gets_only_the_time_left(self):
+        def refused(argv):
+            raise PermissionError("blocked")
+
+        with patch.object(unbound.time, "monotonic", side_effect=[100.0, 101.0, 112.0]):
+            self._pretool(refused, _curl(b'{"decision": "deny"}'))
+        self.assertEqual([timeout for _, timeout in self.commands], [19.0, 8.0])
+
+    def test_a_non_2xx_from_nscurl_is_retried_with_curl(self):
+        result = self._pretool(_nscurl(status=b"500 Server Error"), _curl(b'{"decision": "deny"}'))
+        self.assertEqual(result, {"decision": "deny"})
+        self.assertEqual(self.calls, ["nscurl", "curl"])
+
+    def test_an_nscurl_timeout_is_retried_with_curl(self):
+        def boom(argv):
+            raise unbound.subprocess.TimeoutExpired(argv, 20)
+
+        self.assertEqual(self._pretool(boom, _curl(b'{"decision": "deny"}')), {"decision": "deny"})
+        self.assertEqual(self.calls, ["nscurl", "curl"])
+        self.assertFalse(self.uploads[0][0].exists())
+
+    def test_a_reply_nscurl_cut_off_is_retried_with_curl(self):
+        result = self._pretool(_nscurl(b'{"decision": "de'), _curl(b'{"decision": "deny"}'))
+        self.assertEqual(result, {"decision": "deny"})
+        self.assertEqual(self.calls, ["nscurl", "curl"])
+
+    def test_an_accepted_event_with_an_empty_reply_is_not_sent_again(self):
+        for body in (b"", b"<html>"):
+            self.calls.clear()
+            self.assertEqual(self._pretool(_nscurl(body)), {})
+            self.assertEqual(self.calls, ["nscurl"])
+
+    def test_curl_only_machines_never_resend_an_accepted_event(self):
+        for body in (b"", b"<html>"):
+            with self.subTest(body=body), patch.object(unbound.sys, "platform", "linux"):
+                self.calls.clear()
+                self.assertEqual(self._pretool(_curl(body)), {})
+                self.assertEqual(self.calls, ["curl"])
+
+    def test_interim_replies_before_the_final_one_are_skipped(self):
+        final = _nscurl()([]).stdout
+        interim = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+        self.assertEqual(self._pretool(_curl(interim + final)), {"decision": "deny"})
+        self.assertEqual(self.calls, ["nscurl"])
+
+    def test_a_proxy_in_macos_settings_keeps_the_mac_on_curl(self):
+        def missing(argv):
+            raise FileNotFoundError(argv[0])
+
+        for key in (b"HTTPSEnable", b"ProxyAutoConfigEnable", b"ProxyAutoDiscoveryEnable", b"SOCKSEnable"):
+            with self.subTest(key=key):
+                self.calls.clear()
+                self.system_proxy = _curl(b"<dictionary> {\n  " + key + b" : 1\n}\n")
+                self._pretool(_curl(b'{"decision": "deny"}'))
+                self.assertEqual(self.calls, ["curl"])
+        for unknown in (_curl(returncode=1), missing):
+            self.calls.clear()
+            self.system_proxy = unknown
+            self._pretool(_curl(b'{"decision": "deny"}'))
+            self.assertEqual(self.calls, ["curl"])
+
+    def test_nscurl_is_not_used_where_it_is_not_eligible(self):
+        url = "https://gateway.example"
+        scutil = patch.object(unbound.subprocess, "run", lambda argv, **kwargs: self.system_proxy(argv))
+        scutil.start()
+        self.addCleanup(scutil.stop)
+        self.assertTrue(unbound._nscurl_usable(url))
+        self.assertFalse(unbound._nscurl_usable("http://gateway.example"))
+        for target, name, value in ((unbound.sys, "platform", "linux"), (unbound, "NSCURL_PATH", "/nope")):
+            with patch.object(target, name, value):
+                self.assertFalse(unbound._nscurl_usable(url), name)
+        with patch.object(unbound, "_transfer_curlrc", return_value="/home/.curlrc"):
+            self.assertFalse(unbound._nscurl_usable(url))
+        with patch.object(unbound.os, "uname", return_value=MagicMock(release="24.6.0"), create=True):
+            self.assertFalse(unbound._nscurl_usable(url))
+        for name in unbound.PROXY_ENV_NAMES + unbound.CERT_ENV_NAMES:
+            with patch.dict(os.environ, {name: "custom"}):
+                self.assertFalse(unbound._nscurl_usable(url), name)
+        with tempfile.TemporaryDirectory() as config_home, patch.dict(os.environ, {"XDG_CONFIG_HOME": config_home}):
+            self.assertTrue(unbound._nscurl_usable(url))
+            Path(config_home, "curlrc").write_text("proxy = proxy.example")
+            self.assertFalse(unbound._nscurl_usable(url))
+
+    def test_an_accepted_upload_with_no_reply_body_is_not_sent_again(self):
+        self.assertTrue(self._run(lambda: unbound.send_to_api({"a": 1}, "key"), _nscurl(b"")))
+        self.assertEqual(self.calls, ["nscurl"])
+
+    def test_a_failed_approval_poll_is_retried_with_curl(self):
+        status = self._run(lambda: unbound.poll_approval_status("key", ["p"], "app", timeout=5),
+                           _nscurl(status=b"502 Bad Gateway"), _curl(b'{"decision": "allow"}'))
+        self.assertEqual(status, "approved")
+        self.assertEqual(self.calls, ["nscurl", "curl"])
+
+    def test_skills_sync_sends_once_and_curl_takes_over_only_when_nothing_was_sent(self):
+        def refused(argv):
+            raise PermissionError("blocked")
+
+        plan = b'{"remove": ["gone"]}'
+        for replies, clients, pruned in (([_nscurl(plan)], ["nscurl"], 1), ([_curl()], ["nscurl"], 0),
+                                         ([refused, _curl(plan)], ["nscurl", "curl"], 1)):
+            self.calls.clear()
+            with patch.object(unbound, "_skills_lock_acquire", return_value=1), \
+                 patch.object(unbound, "_skills_lock_release"), \
+                 patch.object(unbound, "installed_skill_report", return_value=[]), \
+                 patch.object(unbound, "prune_injected_skills") as prune, \
+                 patch.object(unbound, "install_injected_skills"):
+                self._run(lambda: unbound._sync_skills_once("key"), *replies)
+            self.assertEqual((self.calls, prune.call_count), (clients, pruned))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1010,6 +1010,19 @@ def redact_secrets(text, key=None):
     return text
 
 
+# Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
+NSCURL_PATH = '/usr/bin/nscurl'
+PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
+CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
+# Holds each request body while nscurl reads it, and `paused`, whose age says how long to stay on curl.
+NSCURL_DIR = os.path.expanduser('~/.unbound/nscurl')
+NSCURL_PAUSE_SECONDS = 24 * 3600
+# DNS, refused, offline and TLS failures, and --fast-connect-timeout giving up: the request never left.
+NSCURL_NEVER_SENT = re.compile(
+    rb'NSURLErrorDomain Code=-(?:1003|1004|1006|1009|1022|120[0-6])\b|_kCFStreamErrorCodeKey=-2106\b')
+_nscurl_failed = False
+
+
 def _curl_base():
     """curl argv prefix, with -q first when it is needed.
 
@@ -4431,6 +4444,171 @@ def extract_command_for_pretool(canonical, tool_input):
     return ''
 
 
+def _system_proxy_configured() -> bool:
+    """Whether macOS settings name a proxy, which nscurl follows and curl does not; true when unknown."""
+    try:
+        result = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, timeout=2)
+    except Exception:
+        return True
+    return result.returncode != 0 or bool(re.search(
+        rb'\b(HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable) : 1\b',
+        result.stdout))
+
+
+def _nscurl_paused() -> bool:
+    try:
+        return abs(time.time() - os.stat(os.path.join(NSCURL_DIR, 'paused')).st_mtime) < NSCURL_PAUSE_SECONDS
+    except OSError:
+        return False
+
+
+def _pause_nscurl() -> None:
+    """curl worked where nscurl did not, so this Mac stays on curl for a day instead of paying for it every call."""
+    global _nscurl_failed
+    _nscurl_failed = False
+    try:
+        os.utime(os.path.join(NSCURL_DIR, 'paused'))
+    except OSError:
+        pass
+
+
+def _check_pause_can_be_saved() -> None:
+    """Raises OSError unless `paused` is a file this hook can write to, which is all that saving a pause needs."""
+    path = os.path.join(NSCURL_DIR, 'paused')
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        os.utime(path, (0, 0))  # just made, so not a pause yet
+    except FileExistsError:
+        descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK)  # keeps its age, so a pause another hook just saved stands
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError('the pause is not a regular file')
+        finally:
+            os.close(descriptor)
+
+
+def _nscurl_usable(url: str) -> bool:
+    # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
+    try:
+        return (not RUNNING_CLOUD and sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
+                and url.startswith('https://') and not _nscurl_paused() and os.access(NSCURL_PATH, os.X_OK)
+                and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
+                and _transfer_curlrc({}) is None
+                and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
+                and not _system_proxy_configured())
+    except Exception:
+        return False
+
+
+def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        _curl_base() + ["-fsSL", "-X", "POST",
+         "-H", f"Authorization: Bearer {api_key}",
+         "-H", "Content-Type: application/json",
+         "--data-binary", "@-", url],
+        input=body,
+        capture_output=True,
+        timeout=timeout
+    )
+
+
+def _remove_leftover_bodies() -> None:
+    """Request bodies left on disk by hooks killed mid-send; no send lasts this long."""
+    for name in os.listdir(NSCURL_DIR):
+        path = os.path.join(NSCURL_DIR, name)
+        try:
+            if name.startswith('body-') and time.time() - os.lstat(path).st_mtime > 120:
+                os.unlink(path)
+        except OSError:  # another hook finished with it first
+            continue
+
+
+def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Optional[subprocess.CompletedProcess]:
+    """None when nothing was sent, so curl should take over at once.
+    A request that may have arrived comes back with curl's own exit code, so it counts as an attempt."""
+    try:
+        os.makedirs(NSCURL_DIR, mode=0o700, exist_ok=True)
+        _remove_leftover_bodies()
+        _check_pause_can_be_saved()
+        fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
+    except OSError:
+        return None
+    try:
+        # A private file: nscurl cuts a body on stdin at 64 KB.
+        with os.fdopen(fd, 'wb') as body_file:
+            body_file.write(body)
+        # A redirect counts as a failed attempt: curl follows it, and drops the token when the host changes.
+        result = subprocess.run(
+            [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(max(1, round(timeout))),
+             "-M", "POST", "-T", body_path,
+             "-H", f"Authorization: Bearer {api_key}",
+             "-H", "Content-Type: application/json",
+             # As curl asks. nscurl can print nothing at all of a compressed reply that was cut off.
+             "-H", "Accept-Encoding: identity", url],
+            capture_output=True,
+            timeout=timeout
+        )
+    except OSError:
+        return None
+    finally:
+        try:
+            os.unlink(body_path)
+        except OSError:  # never at the cost of the reply; a later send removes it
+            pass
+
+    def outcome(code: int, stdout: bytes = b'', stderr: bytes = b'') -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([NSCURL_PATH], code, stdout, stderr)
+
+    # nscurl exits 0 on every failure, so its output decides the return code.
+    reply = re.sub(rb'\A(?:HTTP/\S+ 1\d\d.*?\r?\n\r?\n)+', b'', result.stdout, flags=re.DOTALL)
+    head, *rest = re.split(rb'\r?\n\r?\n', reply, maxsplit=1)
+    status = re.match(rb'HTTP/\S+ (\d{3})', head)
+    if not status:
+        return None if NSCURL_NEVER_SENT.search(result.stderr) else outcome(52, stderr=b'nscurl: no reply')
+    if not status.group(1).startswith(b'2'):
+        return outcome(22, stderr=b'nscurl: ' + status.group(0))
+    payload = b''.join(rest)
+    # nscurl still prints the 200 of a reply it lost part or all of; curl fails that with 18.
+    length = re.search(rb'(?im)^content-length:[ \t]*(\d+)', head)
+    if length and not re.search(rb'(?im)^content-encoding:', head):
+        cut_off = len(payload) < int(length.group(1))
+    elif not payload.strip():
+        cut_off = bool(payload) or b'content-encoding:' in head.lower()
+    else:
+        cut_off = False
+        if payload.lstrip()[:1] in (b'{', b'['):
+            # It says nothing about a chunked reply cut between chunks, and half a deny must not read as an allow.
+            try:
+                json.loads(payload.decode('utf-8'))
+            except ValueError:
+                cut_off = True
+    if cut_off or b'Load failed with error' in result.stderr:
+        return outcome(18, stderr=b'nscurl: incomplete reply')
+    return outcome(0, payload, result.stderr)
+
+
+def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int) -> subprocess.CompletedProcess:
+    """nscurl for the first attempt where usable, curl for every retry and whenever nscurl sent nothing.
+    A request that may have arrived is never sent more often than with curl alone."""
+    global _nscurl_failed
+    deadline = time.monotonic() + timeout
+    if attempt == 0 and _nscurl_usable(url):
+        _nscurl_failed = True
+        result = _post_with_nscurl(url, api_key, body, deadline - time.monotonic())
+        if result is not None:
+            # A busy or failing gateway says nothing against nscurl.
+            _nscurl_failed = result.returncode != 0 and not re.search(rb' (408|429|5\d\d)\Z', result.stderr)
+            return result
+        # curl still gets this attempt, within the same time limit.
+        timeout = deadline - time.monotonic()
+        if timeout < 1:
+            raise subprocess.TimeoutExpired(NSCURL_PATH, timeout)
+    result = _post_with_curl(url, api_key, body, timeout)
+    if _nscurl_failed and result.returncode == 0:
+        _pause_nscurl()
+    return result
+
+
 def send_to_hook_api(request_body, api_key):
     """Send request to /v1/hooks/pretool endpoint."""
     if not api_key:
@@ -4444,15 +4622,7 @@ def send_to_hook_api(request_body, api_key):
 
     for attempt in range(attempts):
         try:
-            result = subprocess.run(
-                _curl_base() + ["-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
-                 "-H", "Content-Type: application/json",
-                 "--data-binary", "@-", url],
-                input=data.encode(),
-                capture_output=True,
-                timeout=per_attempt
-            )
+            result = _post_json(url, api_key, data.encode(), per_attempt, attempt)
 
             # rc==0 means curl got an HTTP 2xx (-f fails on 4xx/5xx), so the
             # server accepted the request. Do NOT retry on success — a retry
@@ -4548,15 +4718,7 @@ def poll_approval_status(api_key, policy_ids, application_id, request_id='', tim
         time.sleep(_next_poll_interval(time.monotonic() - start))
         for attempt in range(3):
             try:
-                result = subprocess.run(
-                    _curl_base() + ["-fsSL", "-X", "POST",
-                     "-H", f"Authorization: Bearer {api_key}",
-                     "-H", "Content-Type: application/json",
-                     "--data-binary", "@-", url],
-                    input=body.encode(),
-                    capture_output=True,
-                    timeout=10
-                )
+                result = _post_json(url, api_key, body.encode(), 10, attempt)
                 if result.returncode == 0 and result.stdout:
                     resp = json.loads(result.stdout.decode('utf-8'))
                     decision = resp.get('decision', 'pending')
@@ -13490,15 +13652,7 @@ def send_to_api(exchange, api_key):
 
     for attempt in range(3):
         try:
-            result = subprocess.run(
-                _curl_base() + ["-fsSL", "-X", "POST",
-                 "-H", f"Authorization: Bearer {api_key}",
-                 "-H", "Content-Type: application/json",
-                 "--data-binary", "@-", url],
-                input=data,
-                capture_output=True,
-                timeout=10
-            )
+            result = _post_json(url, api_key, data, 10, attempt)
 
             if result.returncode == 0:
                 return True
