@@ -1086,6 +1086,20 @@ def test_an_approval_for_a_relative_mcp_script_is_for_its_workspace(monkeypatch,
         {"conversation_id": "a", "mcp_server_name": "s", "command": "./s.sh", "workspace_roots": [str(tmp_path / name)]},
         "key", "MCP:go", "{}", mcp_server="s", mcp_tool="go")
     assert ask("a")["permission"] == "deny" and ask("b")["permission"] == "deny" and ask("a") == {}
+    script = tmp_path / "a" / "s.sh"
+    script.write_text("one")
+    assert ask("a")["permission"] == "deny"
+    script.write_text("two")  # another server now
+    assert ask("a")["permission"] == "deny" and ask("a") == {}
+
+
+def test_an_approval_marker_counts_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "_APPROVAL_MARKER_FILE", tmp_path / "marker")
+    unbound._set_approval_marker("k", ["p"], "app")
+    for error in (PermissionError, FileNotFoundError):  # a sandbox forbids it; a parallel retry was first
+        with mock.patch.object(Path, "unlink", side_effect=error):
+            assert unbound._approval_retry_marker("k") is None
+    assert unbound._approval_retry_marker("k")["policyIds"] == ["p"] and unbound._approval_retry_marker("k") is None
 
 
 def test_an_mcp_approval_survives_what_grok_and_a_scan_learn_meanwhile(monkeypatch, tmp_path):

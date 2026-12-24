@@ -1109,10 +1109,12 @@ def _approval_marker_file(command):
 
 
 def _approval_retry_marker(command):
-    """The marker for this exact command if it is fresh, else None."""
+    """The marker for this exact command if it is fresh, else None. Only the hook that deletes it may use it, so it counts once."""
+    marker = _approval_marker_file(command)
     try:
-        data = json.loads(_approval_marker_file(command).read_text())
+        data = json.loads(marker.read_text())
         if time.time() - data['ts'] < APPROVAL_TIMEOUT:
+            marker.unlink()
             return data
     except (OSError, ValueError, KeyError, TypeError):  # a damaged marker counts as none
         pass
@@ -1139,13 +1141,6 @@ def _set_approval_marker(command, policy_ids, application_id, request_id='', esc
     try:
         marker.write_text(json.dumps(data))
     except OSError:  # a sandbox can forbid it; the call must still be held
-        pass
-
-
-def _clear_approval_marker(command):
-    try:
-        _approval_marker_file(command).unlink(missing_ok=True)
-    except OSError:
         pass
 
 
@@ -1658,7 +1653,6 @@ def _evaluate_pre_tool_use_policies(event, api_key):
         request_id = marker_data.get('requestId', '')
         unbound_trace_id = marker_data.get('unboundTraceId')
         footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
-        _clear_approval_marker(approval_key)
         result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
         if result == 'approved':
@@ -3128,7 +3122,8 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     launch_cfg = metadata.get('mcp_server_config')  # a scan starts the server, so it needs the real arguments
     if _in_grok_cli() and launch_cfg:
         metadata['mcp_server_config'] = _mask_mcp_config(launch_cfg, mcp_server)
-    approval_key = _approval_key(event, tool_name, mcp_server, server, str(metadata.get('cwd') or root or ''), command)
+    approval_key = _approval_key(event, tool_name, mcp_server, server, str(metadata.get('cwd') or root or ''), command,
+                                 (launch_cfg or {}).get('scriptHash'))  # and the script it runs, which can be edited meanwhile
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -3165,7 +3160,6 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         request_id = marker_data.get('requestId', '')
         unbound_trace_id = marker_data.get('unboundTraceId')
         footer = _attribution_footer(unbound_trace_id) if unbound_trace_id else ''
-        _clear_approval_marker(approval_key)
         result = poll_approval_status(api_key, policy_ids, application_id, request_id=request_id)
 
         if result == 'approved':
