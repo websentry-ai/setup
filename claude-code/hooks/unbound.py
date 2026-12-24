@@ -336,6 +336,11 @@ def get_unbound_attribution_enabled() -> bool:
     return cache.get('unbound_attribution_enabled') is True
 
 
+def get_nscurl_enabled() -> bool:
+    """Whether the gateway lets this org's Macs send with nscurl, defaulting to off. Ignores TTL."""
+    return (_read_policy_cache_raw() or {}).get('nscurl_enabled') is True
+
+
 def _attribution_footer(trace_id: Optional[str] = None) -> str:
     """Footer closing a block shown to the user; no ID when no gateway saw the decision."""
     if trace_id:
@@ -352,7 +357,7 @@ def get_repo_policies() -> List[Dict]:
     return policies if isinstance(policies, list) else []
 
 
-def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_failure_action: Optional[str] = None, repo_policies: Optional[List[Dict]] = None, unbound_attribution_enabled: Optional[bool] = None):
+def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_failure_action: Optional[str] = None, repo_policies: Optional[List[Dict]] = None, unbound_attribution_enabled: Optional[bool] = None, nscurl_enabled: Optional[bool] = None):
     """Write policy cache to disk. None for any field preserves the prior value.
     last_synced moves only when tools_to_check is written, so a stale tool list still expires."""
     try:
@@ -367,11 +372,14 @@ def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_f
             repo_policies = get_repo_policies()
         if not isinstance(unbound_attribution_enabled, bool):
             unbound_attribution_enabled = prior.get('unbound_attribution_enabled') is True
+        if not isinstance(nscurl_enabled, bool):
+            nscurl_enabled = prior.get('nscurl_enabled') is True
         cache = {
             'tools_to_check': tools_to_check,
             'policy_check_failure_action': policy_check_failure_action,
             'repo_policies': repo_policies,
             'unbound_attribution_enabled': unbound_attribution_enabled,
+            'nscurl_enabled': nscurl_enabled,
         }
         last_synced = datetime.utcnow().isoformat() + 'Z' if tools_refreshed else prior.get('last_synced')
         if last_synced:
@@ -391,12 +399,14 @@ def _cache_policies_from_response(api_response: Optional[Dict]):
         or 'policy_check_failure_action' in api_response
         or 'repo_policies' in api_response
         or 'unbound_attribution_enabled' in api_response
+        or 'nscurl_enabled' in api_response
     ):
         save_policy_cache(
             tools_to_check=api_response.get('tools_to_check'),
             policy_check_failure_action=api_response.get('policy_check_failure_action'),
             repo_policies=api_response.get('repo_policies'),
             unbound_attribution_enabled=api_response.get('unbound_attribution_enabled'),
+            nscurl_enabled=api_response.get('nscurl_enabled'),
         )
 
 
@@ -1181,7 +1191,8 @@ def _nscurl_usable(url: str) -> bool:
     # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
     try:
         return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
-                and url.startswith('https://') and not _nscurl_paused() and os.access(NSCURL_PATH, os.X_OK)
+                and get_nscurl_enabled() and url.startswith('https://') and not _nscurl_paused()
+                and os.access(NSCURL_PATH, os.X_OK)
                 and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
                 and _transfer_curlrc({}) is None
                 and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))

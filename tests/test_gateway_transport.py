@@ -61,6 +61,7 @@ def hook(request, monkeypatch, tmp_path):
     monkeypatch.setattr(module, "NSCURL_PATH", module.sys.executable)
     monkeypatch.setattr(module, "NSCURL_DIR", str(state))
     monkeypatch.setattr(module, "_nscurl_failed", False)
+    monkeypatch.setattr(module, "get_nscurl_enabled", lambda: True)
     monkeypatch.setattr(module, "UNBOUND_GATEWAY_URL", URL)
     monkeypatch.setattr(module, "_transfer_curlrc", lambda env: None)
     monkeypatch.setattr(module, "log_error", mock.Mock())
@@ -239,6 +240,7 @@ sys.platform = "darwin"
 os.uname = lambda: types.SimpleNamespace(release="25.0.0")
 hook.NSCURL_PATH = sys.argv[2]
 hook._system_proxy_configured = lambda: False
+hook.get_nscurl_enabled = lambda: True
 hook.time.sleep = lambda seconds: None
 hook.RUNNING_CLOUD = False
 sys.exit(hook.send_to_hook_api({"a": 1}, "key") != {"decision": "deny"})
@@ -277,6 +279,44 @@ def test_the_next_hook_process_never_pays_for_nscurl_again(tmp_path, tool, pause
     finally:
         if paused == "locked":
             subprocess.run(["chflags", "nouchg", str(state / "paused")], check=True)
+
+
+# One prompt through the hook's own entry point, as the tool runs it on an eligible Mac.
+ONE_PROMPT = ONE_HOOK.split("hook.get_nscurl_enabled")[0] + "hook.RUNNING_CLOUD = False\nhook.main()\n"
+PROMPT_EVENTS = {"cursor": "beforeSubmitPrompt"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-ins are shell scripts")
+@pytest.mark.parametrize("tool", TOOLS)
+def test_the_org_switch_turns_nscurl_on_and_off_from_the_next_prompt(tmp_path, tool):
+    log, reply = tmp_path / "log", tmp_path / "reply"
+    (tmp_path / "bin").mkdir()
+    for name, head in (("nscurl", "HTTP/1.1 200 OK\\n\\n"), ("curl", "")):
+        client = tmp_path / "bin" / name
+        client.write_text(f"""#!/bin/sh
+case "$*" in *{URL}/v1/hooks/pretool*) echo {name} >> '{log}';; esac
+printf '{head}'; cat '{reply}'
+""")
+        client.chmod(0o755)
+    hook_file = Path(__file__).resolve().parent.parent / tool / "unbound.py"
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+           "UNBOUND_GATEWAY_URL": URL, "UNBOUND_DEVICE_TOKEN": "key"}
+    event = json.dumps({"hook_event_name": PROMPT_EVENTS.get(tool, "UserPromptSubmit"), "session_id": "s",
+                        "conversation_id": "s", "generation_id": "g", "prompt": "hello", "cwd": str(tmp_path)})
+
+    def prompt(**switch):
+        log.write_text("")
+        reply.write_text(json.dumps({"decision": "allow", **switch}))
+        subprocess.run([sys.executable, "-c", ONE_PROMPT, str(hook_file), str(tmp_path / "bin" / "nscurl")],
+                       input=event, text=True, env=env, check=True, timeout=30, capture_output=True)
+        return log.read_text().split()
+
+    assert prompt() == ["curl"]  # a gateway that does not know the switch
+    assert prompt(nscurl_enabled=False) == ["curl"]
+    assert prompt(nscurl_enabled=True) == ["curl"]
+    assert prompt() == ["nscurl"]  # a reply without the switch keeps the last answer
+    assert prompt(nscurl_enabled=False) == ["nscurl"]
+    assert prompt() == ["curl"]
 
 
 def test_saving_a_pause_does_not_depend_on_replacing_a_file(hook):

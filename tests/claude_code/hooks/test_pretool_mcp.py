@@ -1723,6 +1723,7 @@ class TestGatewayTransport(unittest.TestCase):
                         patch.object(unbound.os, "uname", return_value=release, create=True),
                         patch.object(unbound, "NSCURL_PATH", unbound.sys.executable),
                         patch.object(unbound, "NSCURL_DIR", state.name),
+                        patch.object(unbound, "get_nscurl_enabled", return_value=True),
                         patch.object(unbound, "_nscurl_paused", return_value=False),
                         patch.object(unbound, "_pause_nscurl"),
                         patch.object(unbound, "_nscurl_failed", False),
