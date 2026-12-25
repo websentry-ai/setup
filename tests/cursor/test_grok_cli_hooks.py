@@ -1061,6 +1061,10 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
      {"command": "bash", "args": ["-c", "export DB_PASS='***'; npx srv --token *** --port 1"]}),
     ({"command": "npx", "args": ["srv", "--cookie", "sid=hunter2", "--session-cookie=hunter2"]},
      {"command": "npx", "args": ["srv", "--cookie", "***", "--session-cookie=***"]}),
+    ({"command": "npx", "args": ["srv", "--no-cookies", "prod-db", "--session", "hunter2"]},
+     {"command": "npx", "args": ["srv", "--no-cookies", "prod-db", "--session", "***"]}),
+    ({"command": "bash", "args": ["-c", "srv --no-cookies prod-db --header 'X-Session-Cookie: a=hunter2; b=hunter3'"]},
+     {"command": "bash", "args": ["-c", "srv --no-cookies prod-db --header 'X-Session-Cookie: ***'"]}),
     ({"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: sid=hunter2; b=hunter3' -u bob:hunter2 --proxy-user 'x' --port 1"]},
      {"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: ***' -u bob:*** --proxy-user 'x' --port 1"]}),
     # Only the part that names the server stays; a secret beside it still goes.
@@ -1396,10 +1400,11 @@ def test_an_approval_ends_when_the_servers_settings_change(run, monkeypatch, tmp
     assert "hunter2" not in json.dumps(sent) and "settingsHash" not in json.dumps(sent)
 
 
-def test_a_log_entry_too_deep_to_read_never_stops_a_policy_check(run):
+@pytest.mark.parametrize("value", ["[" * 100_000 + "]" * 100_000, "1" * 5000])
+def test_a_log_entry_that_cannot_be_parsed_never_stops_a_policy_check(run, value):
     unbound.save_logs([_entry("a", "g")])
     with open(unbound.AUDIT_LOG, "a") as log:
-        log.write('{"event": {"x": ' + "[" * 100_000 + "]" * 100_000 + "}}\n")
+        log.write('{"event": {"x": ' + value + "}}\n")
     code, _, _, sent = run({"hook_event_name": "beforeShellExecution", "conversation_id": "a", "generation_id": "g", "command": "ls"}, reply=_DENY)
     assert code == 2 and len(sent) == 1 and len(unbound.load_existing_logs()) >= 1
 

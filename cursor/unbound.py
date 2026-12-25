@@ -894,7 +894,7 @@ def load_existing_logs():
                 if line:
                     try:
                         entry = json.loads(line)
-                    except (json.JSONDecodeError, RecursionError):
+                    except (ValueError, RecursionError):  # also a number too long to read
                         continue
                     if isinstance(entry, dict) and isinstance(entry.get('event', {}), dict):
                         logs.append(entry)
@@ -3195,8 +3195,8 @@ def _grok_mcp_server_config(event, server_name):
     return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
 
 
-# The words the gateway masks in its own logs. Group 1 stays, group 2 is the secret.
-_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|cookie|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
+# The words the gateway masks in its own logs, except in on/off flags like `--no-cookies`. Group 1 stays, group 2 is the secret.
+_MCP_SECRET_NAME = r'(?!-?(?:no|allow|accept)-)(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|cookie|session|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
 _MCP_LOGIN_RE = re.compile(r'((?:--user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
 _MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
@@ -3207,7 +3207,7 @@ _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     *(rf'(?<![\w.-])((?:{_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)|--?{_MCP_SECRET_NAME}\s)\s*{quote})((?:\\.|[^{quote}\\])+)' for quote in '"\''),
     rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*["\']?(?:(?:bearer|basic|token)\s+)?)([^\s"\'&]+)',
     rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)([^\s-]\S*)',
-    r'(?<![\w-])(cookie:\s*)([^"\'\r\n]+)',
+    r'(?<![\w-])([\w-]*cookie:\s*)([^"\'\r\n]+)',
     r'(?<![\w-])((?:-u|--user(?:name)?[=\s])\s*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',  # curl's login, inside a script or joined to its flag
     r'()(?<![\w/@.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
