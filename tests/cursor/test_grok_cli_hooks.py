@@ -1070,6 +1070,8 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
      {"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: ***' -u bob:*** --proxy-user 'x' --port 1"]}),
     ({"command": "curl", "args": ["--proxy-user", "bob:hunter2", "-U", "bob:hunter2", "--proxy-user=bob:hunter2"]},
      {"command": "curl", "args": ["--proxy-user", "bob:***", "-U", "bob:***", "--proxy-user=bob:***"]}),
+    ({"command": "curl", "args": ["--proxy-header", "X-Acct: hunter2"]}, {"command": "curl", "args": ["--proxy-header", "X-Acct: ***"]}),
+    ({"command": "bash", "args": ["-c", "curl -u 'bob:my hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -u 'bob:***' x"]}),
     ({"command": "bash", "args": ["-c", "curl --proxy-user bob:hunter2 -U 'bob:hunter2' x"]},
      {"command": "bash", "args": ["-c", "curl --proxy-user bob:*** -U 'bob:***' x"]}),
     # Only the part that names the server stays; a secret beside it still goes.
@@ -1437,6 +1439,26 @@ def test_an_event_that_cannot_be_parsed_counts_as_a_failed_policy_check(run, mon
     except SystemExit as e:
         code = e.code
     assert code == expected and ("deny" in capsys.readouterr().out) == (action == "block")
+
+
+def test_a_failure_outside_the_policy_check_never_blocks(run, monkeypatch):
+    monkeypatch.setattr(unbound, "get_policy_check_failure_action", lambda: "block")
+
+    def fail(*args):
+        raise RecursionError
+    monkeypatch.setattr(unbound, "process_stop_event", fail)
+    monkeypatch.setattr(unbound, "process_pre_tool_use_execution", fail)
+    assert run({"hook_event_name": "stop", "conversation_id": "c", "generation_id": "g"})[0] == 0
+    assert run({"hook_event_name": "beforeShellExecution", "conversation_id": "c", "generation_id": "g", "command": "ls"})[0] == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows environment values are always text")
+def test_a_variable_that_is_not_utf8_keeps_the_servers_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    monkeypatch.setenv("DB_URL", os.fsdecode(b"caf\xe9"))
+    (tmp_path / "config.toml").write_text('[mcp_servers.s]\ncommand = "srv"\nenv = {DB = "${DB_URL}"}\n')
+    assert unbound._cursor_mcp_server_config({"command": "srv"}, "s")[0]["command"] == "srv"
 
 
 def test_a_policy_cache_too_deep_to_read_counts_as_missing(monkeypatch, tmp_path):

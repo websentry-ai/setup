@@ -3080,7 +3080,7 @@ def _with_settings_hash(result, server):
     It covers the values behind any ${VAR}, and stays on the device."""
     others = {k: v for k, v in server.items() if k not in result}
     if result and others:
-        result['settingsHash'] = hashlib.sha256(_expand_env(json.dumps(others, sort_keys=True, default=str)).encode()).hexdigest()
+        result['settingsHash'] = hashlib.sha256(_expand_env(json.dumps(others, sort_keys=True, default=str)).encode('utf-8', 'surrogatepass')).hexdigest()
     return result
 
 
@@ -3199,7 +3199,7 @@ def _grok_mcp_server_config(event, server_name):
 _MCP_SECRET_NAME = r'(?!-?(?:no|allow|accept)-)(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|cookie|session|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
 _MCP_LOGIN_RE = re.compile(r'((?:--(?:proxy-)?user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
-_MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
+_MCP_HEADER_RE = re.compile(r'((?:--(?:proxy-)?header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
 _MCP_ASSIGNMENT_RE = re.compile(rf'((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=)(.+)', re.I | re.S)
 _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     r'(://)([^/?#\s]+)(?=@)',
@@ -3208,6 +3208,7 @@ _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*["\']?(?:(?:bearer|basic|token)\s+)?)([^\s"\'&]+)',
     rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)([^\s-]\S*)',
     r'(?<![\w-])([\w-]*cookie:\s*)([^"\'\r\n]+)',
+    *(rf'(?<![\w-])((?:-u|--(?:proxy-)?user(?:name)?[=\s])\s*{quote}[^\s:="\']+:)(?!//)([^{quote}]+)' for quote in '"\''),
     r'(?<![\w-])((?:-u|--(?:proxy-)?user(?:name)?[=\s])\s*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',  # curl's login, inside a script or joined to its flag
     r'()(?<![\w/@.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
@@ -3221,7 +3222,7 @@ def _mask_mcp_text(text, previous, same_server):
     script = re.fullmatch(r'-\w*c|/c', previous, re.I)  # the text is a shell command line, not one value
     after_flag = _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-')
     whole = after_flag and re.fullmatch(r'()(.*)', text, re.S) or not script and _MCP_ASSIGNMENT_RE.fullmatch(text) or (
-        (previous in ('-H', '--header') or text.startswith('--header=')) and _MCP_HEADER_RE.fullmatch(text)) or (
+        (previous in ('-H', '--header', '--proxy-header') or text.startswith(('--header=', '--proxy-header='))) and _MCP_HEADER_RE.fullmatch(text)) or (
         (previous in ('-u', '-U', '--user', '--username', '--proxy-user') or text.startswith(('--user=', '--username=', '--proxy-user='))) and _MCP_LOGIN_RE.fullmatch(text))
     if whole and same_server(mask(whole)):
         return mask(whole)
@@ -11443,6 +11444,7 @@ def main():
         _sync_skills_once(api_key)
         return
     
+    event = None
     try:
         # Read JSON from stdin
         input_data = sys.stdin.read().strip()
@@ -11583,8 +11585,10 @@ def main():
     except Exception as e:
         # Log errors but still output {} to not break Cursor
         log_error(f"Exception in main: {str(e)}", 'general')
-        # An event too deeply nested to read or send never reached the policy check.
-        if isinstance(e, (RecursionError, ValueError)) and get_policy_check_failure_action() == 'block':
+        # Too deeply nested, or a number too long, to read or send: the policy check never got it.
+        checked = event is None or event.get('hook_event_name') in ('preToolUse', 'beforeShellExecution', 'beforeMCPExecution', 'beforeReadFile')
+        unreadable = isinstance(e, (RecursionError, ValueError)) and not isinstance(e, UnicodeError)
+        if checked and unreadable and get_policy_check_failure_action() == 'block':
             response = _gateway_unreachable_response()
             _emit(json.dumps(response))
             handle_deny_and_exit(response)
