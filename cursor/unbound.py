@@ -919,8 +919,6 @@ def save_logs(logs, read_size=None):
     tmp = AUDIT_LOG.with_name(f'{AUDIT_LOG.name}.{os.getpid()}.tmp')
     try:
         tmp.touch(mode=0o600)
-        if AUDIT_LOG.exists():
-            shutil.copymode(AUDIT_LOG, tmp)
         tmp.write_text(text, encoding='utf-8')
         if read_size not in (None, _audit_log_size()):
             tmp.unlink()
@@ -997,8 +995,8 @@ def _save_grok_turn(conversation_id, generation_id):
         tmp = path.with_name(f'{path.name}.{os.getpid()}')
         tmp.write_text(str(generation_id), encoding='utf-8')
         os.replace(tmp, path)  # a tool event may be reading it
-    except OSError:
-        pass
+    except OSError as e:
+        log_error(f"Could not save the current turn, so it won't be logged: {e}")
 
 
 def _grok_turn(conversation_id):
@@ -10884,7 +10882,8 @@ def send_to_api(exchange, api_key):
             log_error(f"API request failed: {error_msg}", 'api_call')
         except Exception as e:
             log_error(f"Exception in send_to_api: {str(e)}", 'api_call')
-            if _in_grok_cli() and isinstance(e, subprocess.TimeoutExpired):
+            nscurl_hung = attempt == 0 and _nscurl_failed  # curl may still get through
+            if _in_grok_cli() and isinstance(e, subprocess.TimeoutExpired) and not nscurl_hung:
                 break  # Grok holds the turn open until this hook exits
 
         if attempt < 2:

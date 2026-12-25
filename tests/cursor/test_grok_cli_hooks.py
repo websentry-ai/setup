@@ -1224,6 +1224,35 @@ def test_a_cancelled_turn_does_not_stop_the_log_from_being_capped(run):
     assert len(unbound.load_existing_logs()) == limit + 1
 
 
+@pytest.mark.parametrize("nscurl,tries", [(True, 2), (False, 1)])
+def test_a_grok_turn_still_gets_curl_when_nscurl_hangs(run, monkeypatch, nscurl, tries):
+    calls = []
+
+    def hang(*args):
+        calls.append(args)
+        raise subprocess.TimeoutExpired("send", 10)
+    monkeypatch.setenv("GROK_HOOK_EVENT", "stop")
+    monkeypatch.setattr(unbound, "_nscurl_failed", False)
+    monkeypatch.setattr(unbound, "_nscurl_usable", lambda url: nscurl)
+    monkeypatch.setattr(unbound, "_post_with_nscurl", hang)
+    monkeypatch.setattr(unbound, "_post_with_curl", hang)
+    monkeypatch.setattr(unbound.time, "sleep", lambda s: None)
+    assert unbound.send_to_api({}, "key") is False and len(calls) == tries
+
+
+def test_a_rewrite_closes_an_old_log_to_other_users(run):
+    unbound.save_logs([_entry("a", "g")])
+    unbound.AUDIT_LOG.chmod(0o644)
+    unbound.save_logs([_entry("a", "g")])
+    assert os.name == "nt" or unbound.AUDIT_LOG.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_turn_that_cannot_be_saved_is_reported(run, monkeypatch):
+    unbound.SKILL_POLICY_STATE_ROOT.write_text("a file, not a folder")
+    unbound._save_grok_turn("c", "g")
+    assert "Could not save the current turn" in unbound.ERROR_LOG.read_text()
+
+
 def test_an_approval_belongs_to_the_account_that_asked():
     keys = {unbound._approval_key({"conversation_id": "c", "user_email": who}, "Shell", "ls") for who in ("a@x.dev", "b@x.dev")}
     assert len(keys) == 2
