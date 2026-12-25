@@ -1050,6 +1050,7 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
         (["--user", "bob:hunter2", "-u", "bob"], ["--user", "bob:***", "-u", "bob"]),
         (["--username=bob:hunter2"], ["--username=bob:***"]),
         (["-ubob:hunter2", "-u", "https://x.dev/mcp"], ["-ubob:***", "-u", "https://x.dev/mcp"]),
+        (["--creds", "hunter2"], ["--creds", "***"]),
         (["--pg-pass", "hunter2", "--bypass", "x"], ["--pg-pass", "***", "--bypass", "x"]),
         (["sk-hunter2hunter2hunter2", "/data"], ["***", "/data"]),
         (["postgres://u:hunter2@db/app"], ["postgres://***@db/app"]),
@@ -1223,6 +1224,11 @@ def test_a_cancelled_turn_does_not_stop_the_log_from_being_capped(run):
     assert len(unbound.load_existing_logs()) == limit + 1
 
 
+def test_an_approval_belongs_to_the_account_that_asked():
+    keys = {unbound._approval_key({"conversation_id": "c", "user_email": who}, "Shell", "ls") for who in ("a@x.dev", "b@x.dev")}
+    assert len(keys) == 2
+
+
 def test_cancelled_turns_are_trimmed_when_the_next_one_starts(run):
     """A cancelled Grok turn sends no stop, which is when the log is otherwise trimmed."""
     unbound.save_logs([_entry("c", f"t{i // 10}") for i in range(3 * unbound.AUDIT_LOG_TOTAL_LIMIT)])
@@ -1354,6 +1360,11 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     assert path.stat().st_mode & 0o777 == 0o640 and list(tmp_path.iterdir()) == [path]
     path.write_text(ours)
     assert clear() == 0 and not path.exists()
+    path.write_bytes(('model = "x"\n' + ours).replace("\n", "\r\n").encode())  # rewritten with Windows line endings
+    assert clear() == 0 and tomllib.loads(path.read_text()) == {"model": "x"}
+    path.write_text('a = """\nx"""\nprotect = ["/etc/cursor/hooks/unbound.py"]\nb = """\ny"""\n')
+    assert clear() == 0 and "protect" in path.read_text()  # an admin's rule between two long strings
+    path.unlink()
     path.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))  # the script install's block
     assert clear() == 0 and not path.exists()
     for end in ("", "a = 1\n" + mdm.GROK_HOOKS_END + " ended above"):  # lost, or an admin's note that starts like it

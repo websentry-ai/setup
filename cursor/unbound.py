@@ -1277,10 +1277,10 @@ _APPROVAL_MARKER_FILE = LOG_DIR / ".approval_pending"
 
 
 def _approval_key(event, tool_name, *operation):
-    """The exact call an approval is for, in the conversation that asked. Like the gateway, ignores the model's own notes."""
+    """The exact call an approval is for, in the conversation and account that asked. Like the gateway, ignores the model's own notes."""
     operation = [{k: v for k, v in part.items() if k not in ('description', 'explanation')} if isinstance(part, dict) else part
                  for part in operation]
-    return json.dumps([event.get('conversation_id'), tool_name, *operation], sort_keys=True, default=str)
+    return json.dumps([event.get('conversation_id'), event.get('user_email'), tool_name, *operation], sort_keys=True, default=str)
 
 
 def _approval_marker_file(command):
@@ -3179,7 +3179,7 @@ def _grok_mcp_server_config(event, server_name):
 
 
 # The words the gateway masks in its own logs. Group 1 stays, group 2 is the secret.
-_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|(?<![a-z])(?:pat|pass|passphrase)(?![a-z])))[\w.-]+'
+_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
 _MCP_LOGIN_RE = re.compile(r'((?:--user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
 _MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
