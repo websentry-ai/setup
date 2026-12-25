@@ -1049,6 +1049,7 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
         ([r'{"password": "a \"hunter2 b", "port": 1}'], ['{"password": "***", "port": 1}']),
         (["--user", "bob:hunter2", "-u", "bob"], ["--user", "bob:***", "-u", "bob"]),
         (["--username=bob:hunter2"], ["--username=bob:***"]),
+        (["-ubob:hunter2", "-u", "https://x.dev/mcp"], ["-ubob:***", "-u", "https://x.dev/mcp"]),
         (["--pg-pass", "hunter2", "--bypass", "x"], ["--pg-pass", "***", "--bypass", "x"]),
         (["sk-hunter2hunter2hunter2", "/data"], ["***", "/data"]),
         (["postgres://u:hunter2@db/app"], ["postgres://***@db/app"]),
@@ -1057,6 +1058,8 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
     ({"command": "bash", "args": ["-c", "API_KEY=hunter2 npx srv --token hunter2"]}, {"command": "bash", "args": ["-c", "API_KEY=*** npx srv --token ***"]}),
     ({"command": "bash", "args": ["-c", "export DB_PASS='a hunter2'; npx srv --token \"b hunter2\" --port 1"]},
      {"command": "bash", "args": ["-c", "export DB_PASS='***'; npx srv --token *** --port 1"]}),
+    ({"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: sid=hunter2; b=hunter3' -u bob:hunter2 --proxy-user 'x' --port 1"]},
+     {"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: ***' -u bob:*** --proxy-user 'x' --port 1"]}),
     # Only the part that names the server stays; a secret beside it still goes.
     ({"url": "https://u:hunter2@x.dev/token=hunter3/mcp?key=hunter2"}, {"url": "https://***@x.dev/token=hunter3/mcp?key=***"}),
     ({"command": "npx", "args": ["mcp-remote", "https://x.dev/token=hunter3/mcp?key=hunter2"]},
@@ -1218,6 +1221,14 @@ def test_a_cancelled_turn_does_not_stop_the_log_from_being_capped(run):
         _entry("busy", f"t{i}", name, age=400) for i in range(3 * limit) for name in ("afterShellExecution", "stop")])
     unbound.cleanup_old_logs()
     assert len(unbound.load_existing_logs()) == limit + 1
+
+
+def test_cancelled_turns_are_trimmed_when_the_next_one_starts(run):
+    """A cancelled Grok turn sends no stop, which is when the log is otherwise trimmed."""
+    unbound.save_logs([_entry("c", f"t{i // 10}") for i in range(3 * unbound.AUDIT_LOG_TOTAL_LIMIT)])
+    run({"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c", "generation_id": "new", "prompt": "hi"})
+    logs = unbound.load_existing_logs()
+    assert len(logs) == unbound.AUDIT_LOG_TOTAL_LIMIT and logs[-1]["event"]["prompt"] == "hi"
 
 
 def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch, tmp_path):
