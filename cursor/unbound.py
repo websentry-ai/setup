@@ -11586,7 +11586,7 @@ def main():
         # Log errors but still output {} to not break Cursor
         log_error(f"Exception in main: {str(e)}", 'general')
         # Too deeply nested, or a number too long, to read or send: the policy check never got it.
-        checked = event is None or event.get('hook_event_name') in ('preToolUse', 'beforeShellExecution', 'beforeMCPExecution', 'beforeReadFile')
+        checked = not isinstance(event, dict) or event.get('hook_event_name') in ('preToolUse', 'beforeShellExecution', 'beforeMCPExecution', 'beforeReadFile')
         unreadable = isinstance(e, (RecursionError, ValueError)) and not isinstance(e, UnicodeError)
         if checked and unreadable and get_policy_check_failure_action() == 'block':
             response = _gateway_unreachable_response()
