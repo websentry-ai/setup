@@ -3308,7 +3308,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     launch_cfg = metadata.get('mcp_server_config')  # a scan starts the server, so it needs the real arguments
     if _in_grok_cli() and launch_cfg:
         metadata['mcp_server_config'] = _mask_mcp_config(launch_cfg, mcp_server)
-    approval_key = _approval_key(event, tool_name, mcp_server, server, str(metadata.get('cwd') or root or ''),
+    approval_key = _approval_key(event, tool_name, mcp_server, server, [metadata.get('cwd'), root],
                                  command if mcp_server is None else _sorted_json(command),
                                  # and its exact arguments and script, which can be edited meanwhile
                                  [(launch_cfg or {}).get(k) for k in ('command', 'args', 'scriptHash')])

@@ -1348,6 +1348,18 @@ def test_a_server_with_its_own_folder_is_identified_by_the_script_there(run, mon
     assert scans == [str(tmp_path / "tools")]
 
 
+def test_an_approval_belongs_to_the_folder_the_server_starts_in(run, monkeypatch, tmp_path):
+    keys = []
+    monkeypatch.setattr(unbound, "_approval_retry_marker", lambda key: keys.append(key))
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go", "mcp_server_name": "s",
+             "command": "python3 server.py", "cwd": "/work", "workspace_roots": ["/work"]}
+    for folder in ("/a", "/a", "/b"):
+        (tmp_path / "config.toml").write_text(f'[mcp_servers.s]\ncommand = "python3"\nargs = ["server.py"]\ncwd = "{folder}"\n')
+        run(event, reply=_DENY)
+    assert keys[0] == keys[1] != keys[2]
+
+
 def test_a_server_configured_at_the_top_of_the_repository_is_identified(monkeypatch, tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
