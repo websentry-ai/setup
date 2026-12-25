@@ -1224,26 +1224,32 @@ def test_a_cancelled_turn_does_not_stop_the_log_from_being_capped(run):
     assert len(unbound.load_existing_logs()) == limit + 1
 
 
-@pytest.mark.parametrize("nscurl,tries", [(True, 2), (False, 1)])
-def test_a_grok_turn_still_gets_curl_when_nscurl_hangs(run, monkeypatch, nscurl, tries):
+@pytest.mark.parametrize("nscurl,tries", [("hangs", ["nscurl", "curl"]), ("sends nothing", ["nscurl", "curl"]), (None, ["curl"])])
+def test_a_grok_turn_waits_for_curl_only_once(run, monkeypatch, nscurl, tries):
     calls = []
 
-    def hang(*args):
-        calls.append(args)
-        raise subprocess.TimeoutExpired("send", 10)
+    def post_with_nscurl(*args):
+        calls.append("nscurl")
+        if nscurl == "hangs":
+            raise subprocess.TimeoutExpired([unbound.NSCURL_PATH, "-i"], 10)
+
+    def post_with_curl(*args):
+        calls.append("curl")
+        raise subprocess.TimeoutExpired(["curl", "-fsSL"], 10)
     monkeypatch.setenv("GROK_HOOK_EVENT", "stop")
     monkeypatch.setattr(unbound, "_nscurl_failed", False)
-    monkeypatch.setattr(unbound, "_nscurl_usable", lambda url: nscurl)
-    monkeypatch.setattr(unbound, "_post_with_nscurl", hang)
-    monkeypatch.setattr(unbound, "_post_with_curl", hang)
+    monkeypatch.setattr(unbound, "_nscurl_usable", lambda url: bool(nscurl))
+    monkeypatch.setattr(unbound, "_post_with_nscurl", post_with_nscurl)
+    monkeypatch.setattr(unbound, "_post_with_curl", post_with_curl)
     monkeypatch.setattr(unbound.time, "sleep", lambda s: None)
-    assert unbound.send_to_api({}, "key") is False and len(calls) == tries
+    assert unbound.send_to_api({}, "key") is False and calls == tries
 
 
-def test_a_rewrite_closes_an_old_log_to_other_users(run):
+@pytest.mark.parametrize("write", [lambda entry: unbound.save_logs([entry]), lambda entry: unbound.append_to_audit_log(entry)])
+def test_any_write_closes_an_old_log_to_other_users(run, write):
     unbound.save_logs([_entry("a", "g")])
     unbound.AUDIT_LOG.chmod(0o644)
-    unbound.save_logs([_entry("a", "g")])
+    write(_entry("a", "g"))
     assert os.name == "nt" or unbound.AUDIT_LOG.stat().st_mode & 0o777 == 0o600
 
 
@@ -1268,6 +1274,13 @@ def test_an_mcp_approval_follows_the_call_and_not_how_it_is_written(run, monkeyp
     assert key(["srv", "a", "b"], {"x": 1, "y": {"p": 1, "q": 2}}) == first
     assert key(["srv", "a", "b"], '{"x": 2, "y": {"p": 1, "q": 2}}') != first
     assert key(["srv", "a b"], '{"x": 1, "y": {"p": 1, "q": 2}}') != first  # another launch, same text
+
+
+def test_deeply_nested_mcp_arguments_are_still_checked(run):
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "mcp_server_name": "s", "command": "srv", "tool_input": '{"x": ' + "[" * 100_000 + "]" * 100_000 + "}"}
+    code, _, _, sent = run(event, reply=_DENY)
+    assert code == 2 and len(sent) == 1
 
 
 def test_an_approval_belongs_to_the_account_that_asked():

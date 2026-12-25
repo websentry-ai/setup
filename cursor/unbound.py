@@ -962,6 +962,7 @@ def append_to_audit_log(event_data):
         # It holds prompts and file text, so a new one is the user's alone.
         with _audit_log_lock(), open(AUDIT_LOG, 'a', encoding='utf-8', opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
             f.write(json.dumps(event_data) + '\n')
+            AUDIT_LOG.chmod(0o600)  # an older version left it readable to others
     except OSError as e:
         log_error(f"Could not write the audit log: {e}")
 
@@ -1285,9 +1286,9 @@ def _sorted_json(text):
     """MCP arguments with their keys in order, since a retry can write them in another."""
     try:
         value = json.loads(text)
-    except ValueError:
+        return _sorted_json(value) if isinstance(value, str) else json.dumps(value, sort_keys=True)
+    except (ValueError, RecursionError):  # too deeply nested to parse
         return text
-    return _sorted_json(value) if isinstance(value, str) else json.dumps(value, sort_keys=True)
 
 
 def _approval_marker_file(command):
@@ -10893,9 +10894,9 @@ def send_to_api(exchange, api_key):
             log_error(f"API request failed: {error_msg}", 'api_call')
         except Exception as e:
             log_error(f"Exception in send_to_api: {str(e)}", 'api_call')
-            nscurl_hung = attempt == 0 and _nscurl_failed  # curl may still get through
-            if _in_grok_cli() and isinstance(e, subprocess.TimeoutExpired) and not nscurl_hung:
-                break  # Grok holds the turn open until this hook exits
+            # Grok holds the turn open until this hook exits. After nscurl hung, curl may still get through.
+            if _in_grok_cli() and isinstance(e, subprocess.TimeoutExpired) and NSCURL_PATH not in e.cmd:
+                break
 
         if attempt < 2:
             time.sleep(0.5)
