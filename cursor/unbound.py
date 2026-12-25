@@ -746,7 +746,7 @@ def _read_policy_cache_raw():
         with open(POLICY_CACHE_FILE, 'r', encoding='utf-8') as f:
             cache = json.loads(f.read())
         return cache if isinstance(cache, dict) else None
-    except (ValueError, OSError):  # bad JSON or bad bytes
+    except (ValueError, RecursionError, OSError):  # bad JSON or bad bytes
         return None
 
 
@@ -3077,10 +3077,10 @@ def _attach_tool_content_hash(metadata):
 
 def _with_settings_hash(result, server):
     """Adds a hash of the server's other settings, such as env and headers, so an approval ends when they change.
-    It stays on the device."""
+    It covers the values behind any ${VAR}, and stays on the device."""
     others = {k: v for k, v in server.items() if k not in result}
     if result and others:
-        result['settingsHash'] = hashlib.sha256(json.dumps(others, sort_keys=True, default=str).encode()).hexdigest()
+        result['settingsHash'] = hashlib.sha256(_expand_env(json.dumps(others, sort_keys=True, default=str)).encode()).hexdigest()
     return result
 
 
@@ -3198,7 +3198,7 @@ def _grok_mcp_server_config(event, server_name):
 # The words the gateway masks in its own logs, except in on/off flags like `--no-cookies`. Group 1 stays, group 2 is the secret.
 _MCP_SECRET_NAME = r'(?!-?(?:no|allow|accept)-)(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|cookie|session|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
-_MCP_LOGIN_RE = re.compile(r'((?:--user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
+_MCP_LOGIN_RE = re.compile(r'((?:--(?:proxy-)?user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
 _MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
 _MCP_ASSIGNMENT_RE = re.compile(rf'((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=)(.+)', re.I | re.S)
 _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
@@ -3208,7 +3208,7 @@ _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*["\']?(?:(?:bearer|basic|token)\s+)?)([^\s"\'&]+)',
     rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)([^\s-]\S*)',
     r'(?<![\w-])([\w-]*cookie:\s*)([^"\'\r\n]+)',
-    r'(?<![\w-])((?:-u|--user(?:name)?[=\s])\s*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',  # curl's login, inside a script or joined to its flag
+    r'(?<![\w-])((?:-u|--(?:proxy-)?user(?:name)?[=\s])\s*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',  # curl's login, inside a script or joined to its flag
     r'()(?<![\w/@.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
 
@@ -3222,7 +3222,7 @@ def _mask_mcp_text(text, previous, same_server):
     after_flag = _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-')
     whole = after_flag and re.fullmatch(r'()(.*)', text, re.S) or not script and _MCP_ASSIGNMENT_RE.fullmatch(text) or (
         (previous in ('-H', '--header') or text.startswith('--header=')) and _MCP_HEADER_RE.fullmatch(text)) or (
-        (previous in ('-u', '--user', '--username') or text.startswith(('--user=', '--username='))) and _MCP_LOGIN_RE.fullmatch(text))
+        (previous in ('-u', '-U', '--user', '--username', '--proxy-user') or text.startswith(('--user=', '--username=', '--proxy-user='))) and _MCP_LOGIN_RE.fullmatch(text))
     if whole and same_server(mask(whole)):
         return mask(whole)
     for pattern in _MCP_SECRET_RES:
@@ -3290,7 +3290,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     )
 
     # Build metadata with the raw event, inject mcp fields if present
-    metadata, root, settings_hash = dict(event), None, None
+    metadata, root, launch_state = dict(event), None, None
     _attach_installed_skill_facts(metadata, event)
     if _in_grok_cli() and tool_name == 'Shell' and not metadata.get('cwd'):  # empty when the call names no folder
         metadata['cwd'] = next(iter(event.get('workspace_roots') or []), '')
@@ -3305,6 +3305,11 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
             settings_hash = server_cfg.pop('settingsHash', None)
             # Cursor sends no cwd on MCP events; a relative script resolves against its workspace.
             folder = root if _in_grok_cli() and root else metadata.get('cwd') or root
+            # Hashed from the expanded path. The config keeps its own scriptHash, which policies match on.
+            args = server_cfg.get('args')
+            launch = [_expand_env(part) if isinstance(part, str) else part
+                      for part in (server_cfg.get('command'), *(args if isinstance(args, list) else [args]))]
+            launch_state = [settings_hash, launch, _compute_script_hash(launch[0], launch[1:], folder)]
             metadata['mcp_server_config'] = _augment_script_hash(server_cfg, folder)
 
     if mcp_tool is not None:
@@ -3321,8 +3326,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         metadata['mcp_server_config'] = _mask_mcp_config(launch_cfg, mcp_server)
     approval_key = _approval_key(event, tool_name, mcp_server, server, [metadata.get('cwd'), root],
                                  command if mcp_server is None else _sorted_json(command),
-                                 # and its exact arguments and script, which can be edited meanwhile
-                                 [(launch_cfg or {}).get(k) for k in ('command', 'args', 'scriptHash')], settings_hash)
+                                 launch_state)  # and its exact arguments, script and settings, which can change meanwhile
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -11579,6 +11583,11 @@ def main():
     except Exception as e:
         # Log errors but still output {} to not break Cursor
         log_error(f"Exception in main: {str(e)}", 'general')
+        # An event too deeply nested to read or send never reached the policy check.
+        if isinstance(e, (RecursionError, ValueError)) and get_policy_check_failure_action() == 'block':
+            response = _gateway_unreachable_response()
+            _emit(json.dumps(response))
+            handle_deny_and_exit(response)
         try:
             print("{}", file=sys.stderr)
             print(f"Error: {redact_secrets(str(e), _cached_api_key)}", file=sys.stderr)

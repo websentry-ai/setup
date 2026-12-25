@@ -348,6 +348,7 @@ def test_a_new_file_is_world_readable(tmp_path):
                                  '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}',
                                  json.dumps({"hooks": {e: [{"command": "/tmp/other/unbound.py"}] for e in HOOKS}}), '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}',
                                  json.dumps({"hooks": {**HOOKS, "a b": HOOKS["stop"]}}),
+                                 json.dumps({"hooks": {**HOOKS, "stopé": HOOKS["stop"]}}),
                                  json.dumps({"hooks": {**HOOKS, "stop": [{"command": "./hooks/unbound.py", "timeout": True}]}})])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
@@ -1067,6 +1068,10 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
      {"command": "bash", "args": ["-c", "srv --no-cookies prod-db --header 'X-Session-Cookie: ***'"]}),
     ({"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: sid=hunter2; b=hunter3' -u bob:hunter2 --proxy-user 'x' --port 1"]},
      {"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: ***' -u bob:*** --proxy-user 'x' --port 1"]}),
+    ({"command": "curl", "args": ["--proxy-user", "bob:hunter2", "-U", "bob:hunter2", "--proxy-user=bob:hunter2"]},
+     {"command": "curl", "args": ["--proxy-user", "bob:***", "-U", "bob:***", "--proxy-user=bob:***"]}),
+    ({"command": "bash", "args": ["-c", "curl --proxy-user bob:hunter2 -U 'bob:hunter2' x"]},
+     {"command": "bash", "args": ["-c", "curl --proxy-user bob:*** -U 'bob:***' x"]}),
     # Only the part that names the server stays; a secret beside it still goes.
     ({"url": "https://u:hunter2@x.dev/token=hunter3/mcp?key=hunter2"}, {"url": "https://***@x.dev/token=hunter3/mcp?key=***"}),
     ({"command": "npx", "args": ["mcp-remote", "https://x.dev/token=hunter3/mcp?key=hunter2"]},
@@ -1400,6 +1405,46 @@ def test_an_approval_ends_when_the_servers_settings_change(run, monkeypatch, tmp
     assert "hunter2" not in json.dumps(sent) and "settingsHash" not in json.dumps(sent)
 
 
+def test_an_approval_ends_when_what_a_variable_stands_for_changes(run, monkeypatch, tmp_path):
+    keys = []
+    monkeypatch.setattr(unbound, "_approval_retry_marker", lambda key: keys.append(key))
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    script = tmp_path / "server.py"
+    monkeypatch.setenv("MCP_SCRIPT", str(script))
+    (tmp_path / "config.toml").write_text('[mcp_servers.s]\ncommand = "python3"\nargs = ["${MCP_SCRIPT}"]\nenv = {DB = "${DB_URL}"}\n')
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "mcp_server_name": "s", "command": f"python3 {script}"}
+    for text, db in (("a", "staging"), ("a", "staging"), ("b", "staging"), ("b", "hunter2")):
+        script.write_text(text)
+        monkeypatch.setenv("DB_URL", db)
+        [sent] = run(event, reply=_DENY)[3]
+    assert keys[0] == keys[1] and len(set(keys)) == 3 and "hunter2" not in keys[3]
+    # The policy check still gets the config as it is written, which is how discovery fingerprints it.
+    assert sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {"command": "python3", "args": ["${MCP_SCRIPT}"]}
+
+
+@pytest.mark.parametrize("action,expected", [("block", 2), ("allow", 0)])
+@pytest.mark.parametrize("value", ["[" * 100_000 + "]" * 100_000, "1" * 5000])
+def test_an_event_that_cannot_be_parsed_counts_as_a_failed_policy_check(run, monkeypatch, capsys, value, action, expected):
+    if value[0] == "1" and not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("this Python reads a number of any length")
+    run({"hook_event_name": "beforeShellExecution", "command": "ls"})  # sets the hook up
+    monkeypatch.setattr(unbound, "get_policy_check_failure_action", lambda: action)
+    monkeypatch.setattr(unbound.sys, "stdin", io.StringIO('{"hook_event_name": "beforeMCPExecution", "tool_input": {"x": ' + value + "}}"))
+    code = 0
+    try:
+        unbound.main()
+    except SystemExit as e:
+        code = e.code
+    assert code == expected and ("deny" in capsys.readouterr().out) == (action == "block")
+
+
+def test_a_policy_cache_too_deep_to_read_counts_as_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", tmp_path / "cache.json")
+    unbound.POLICY_CACHE_FILE.write_text('{"x": ' + "[" * 100_000 + "]" * 100_000 + "}")
+    assert unbound.load_policy_cache() is None
+
+
 @pytest.mark.parametrize("value", ["[" * 100_000 + "]" * 100_000, "1" * 5000])
 def test_a_log_entry_that_cannot_be_parsed_never_stops_a_policy_check(run, value):
     unbound.save_logs([_entry("a", "g")])
@@ -1482,6 +1527,10 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
         assert clear() == 1 and path.exists()  # rewritten by another tool
     path.write_text('command = "printf \\x1b[0m"\n')
     assert clear() == 0  # an admin's own
+    path.write_text(ours)
+    tmp_path.chmod(0o777)  # anyone could swap a file here
+    assert clear() == 1 and path.read_text() == ours
+    tmp_path.chmod(0o755)
     path.write_text('[[hooks.stop]]\ncommand = """\n\\"/opt/unbound/current/unbound-hook/unbound-hook\\" \\\n  hook cursor stop"""\n')
     assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
     for command in ("/opt/unbound/current/unbound-hook/unbound-hook hook cursor stop", "python3 /etc/cursor/hooks/unbound.py stop",

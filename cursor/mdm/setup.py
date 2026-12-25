@@ -1145,7 +1145,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     try:  # a bad download must not replace a working file
         cursor_hooks = json.loads(temp_hooks_json.read_text(encoding="utf-8"))["hooks"]
-        if not all(cursor_hooks.get(e) for e in REQUIRED_HOOK_EVENTS) or not all(map(str.isalnum, cursor_hooks)) or not all(
+        if not all(cursor_hooks.get(e) for e in REQUIRED_HOOK_EVENTS) or not all(e.isascii() and e.isalnum() for e in cursor_hooks) or not all(
                 entry["command"] == "./hooks/unbound.py" and type(entry.get("timeout", 0)) is int for entries in cursor_hooks.values() for entry in entries):
             raise ValueError("it doesn't register our script for every event we need")
     except Exception as e:

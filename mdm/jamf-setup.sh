@@ -100,6 +100,8 @@ remove_grok_block() {
   }
   has_ours || return 0
   [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1
+  # Someone else who can write to the folder could swap the copy below for a link.
+  [[ -z "$(find "${f%/*}" -maxdepth 0 \( ! -user "$(id -u)" -o -perm -020 -o -perm -002 \))" ]] || return 1
   before="$(cat "$f")" || return 1
   rest="$(awk '/^# >>> unbound cursor hooks \(written by Unbound setup; edits here are replaced\)\r?$/{s=1;b++} !s{print} /^# <<< unbound cursor hooks\r?$/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' <<<"$before")" || return 1
   # Through a copy, so a failed write leaves the admin's file whole, and not over an edit made meanwhile.
