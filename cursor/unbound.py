@@ -1281,6 +1281,15 @@ def _approval_key(event, tool_name, *operation):
     return json.dumps([event.get('conversation_id'), event.get('user_email'), tool_name, *operation], sort_keys=True, default=str)
 
 
+def _sorted_json(text):
+    """MCP arguments with their keys in order, since a retry can write them in another."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    return _sorted_json(value) if isinstance(value, str) else json.dumps(value, sort_keys=True)
+
+
 def _approval_marker_file(command):
     """One file per held call, so conversations waiting at the same time keep their own approvals."""
     digest = hashlib.sha256(command.encode('utf-8', 'surrogatepass')).hexdigest()[:16]
@@ -3299,8 +3308,10 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     launch_cfg = metadata.get('mcp_server_config')  # a scan starts the server, so it needs the real arguments
     if _in_grok_cli() and launch_cfg:
         metadata['mcp_server_config'] = _mask_mcp_config(launch_cfg, mcp_server)
-    approval_key = _approval_key(event, tool_name, mcp_server, server, str(metadata.get('cwd') or root or ''), command,
-                                 (launch_cfg or {}).get('scriptHash'))  # and the script it runs, which can be edited meanwhile
+    approval_key = _approval_key(event, tool_name, mcp_server, server, str(metadata.get('cwd') or root or ''),
+                                 command if mcp_server is None else _sorted_json(command),
+                                 # and its exact arguments and script, which can be edited meanwhile
+                                 [(launch_cfg or {}).get(k) for k in ('command', 'args', 'scriptHash')])
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {

@@ -586,7 +586,7 @@ def remove_hook_logs_for_user(username: str, home_dir: Path) -> None:
     hooks_dir = home_dir / ".cursor" / "hooks"
 
     def _clear():
-        ours = [p.name for pattern in ("agent-audit.log*", ".approval_pending*") for p in hooks_dir.glob(pattern)]
+        ours = [p.name for pattern in ("agent-audit.log", "agent-audit.log.lock", "agent-audit.log.*.tmp", ".approval_pending*") for p in hooks_dir.glob(pattern)]
         for _log in ("error.log", *ours):
             try:
                 (hooks_dir / _log).unlink()

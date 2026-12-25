@@ -1253,6 +1253,23 @@ def test_a_turn_that_cannot_be_saved_is_reported(run, monkeypatch):
     assert "Could not save the current turn" in unbound.ERROR_LOG.read_text()
 
 
+def test_an_mcp_approval_follows_the_call_and_not_how_it_is_written(run, monkeypatch, tmp_path):
+    keys = []
+    monkeypatch.setattr(unbound, "_approval_retry_marker", lambda key: keys.append(key))
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+
+    def key(server_args, tool_input):
+        (tmp_path / "config.toml").write_text(f'[mcp_servers.s]\ncommand = "npx"\nargs = {json.dumps(server_args)}\n')
+        run({"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "mcp_server_name": "s", "command": "npx srv a b", "tool_input": tool_input})
+        return keys[-1]
+    first = key(["srv", "a", "b"], '{"x": 1, "y": {"p": 1, "q": 2}}')
+    assert key(["srv", "a", "b"], '{"y": {"q": 2, "p": 1}, "x": 1}') == first  # another order
+    assert key(["srv", "a", "b"], {"x": 1, "y": {"p": 1, "q": 2}}) == first
+    assert key(["srv", "a", "b"], '{"x": 2, "y": {"p": 1, "q": 2}}') != first
+    assert key(["srv", "a b"], '{"x": 1, "y": {"p": 1, "q": 2}}') != first  # another launch, same text
+
+
 def test_an_approval_belongs_to_the_account_that_asked():
     keys = {unbound._approval_key({"conversation_id": "c", "user_email": who}, "Shell", "ls") for who in ("a@x.dev", "b@x.dev")}
     assert len(keys) == 2
@@ -1366,11 +1383,11 @@ def test_clear_keeps_the_owner_of_an_admins_file(tmp_path, monkeypatch):
 def test_clear_takes_the_hooks_own_files(tmp_path, monkeypatch):
     hooks = tmp_path / ".cursor" / "hooks"
     hooks.mkdir(parents=True)
-    for name in ("agent-audit.log", "agent-audit.log.lock", "agent-audit.log.123.tmp", "error.log", ".approval_pending", ".approval_pending-ab", "mine"):
+    for name in ("agent-audit.log", "agent-audit.log.lock", "agent-audit.log.123.tmp", "error.log", ".approval_pending", ".approval_pending-ab", "agent-audit.log.backup"):
         (hooks / name).write_text("")
     monkeypatch.setattr(mdm, "_run_as_user", lambda user, fn: fn())
     mdm.remove_hook_logs_for_user("u", tmp_path)
-    assert [p.name for p in hooks.iterdir()] == ["mine"]
+    assert [p.name for p in hooks.iterdir()] == ["agent-audit.log.backup"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="macOS shell scripts")
