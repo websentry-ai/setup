@@ -1059,6 +1059,8 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
     ({"command": "bash", "args": ["-c", "API_KEY=hunter2 npx srv --token hunter2"]}, {"command": "bash", "args": ["-c", "API_KEY=*** npx srv --token ***"]}),
     ({"command": "bash", "args": ["-c", "export DB_PASS='a hunter2'; npx srv --token \"b hunter2\" --port 1"]},
      {"command": "bash", "args": ["-c", "export DB_PASS='***'; npx srv --token *** --port 1"]}),
+    ({"command": "npx", "args": ["srv", "--cookie", "sid=hunter2", "--session-cookie=hunter2"]},
+     {"command": "npx", "args": ["srv", "--cookie", "***", "--session-cookie=***"]}),
     ({"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: sid=hunter2; b=hunter3' -u bob:hunter2 --proxy-user 'x' --port 1"]},
      {"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: ***' -u bob:*** --proxy-user 'x' --port 1"]}),
     # Only the part that names the server stays; a secret beside it still goes.
@@ -1371,6 +1373,35 @@ def test_an_approval_belongs_to_the_folder_the_server_starts_in(run, monkeypatch
         (tmp_path / "config.toml").write_text(f'[mcp_servers.s]\ncommand = "python3"\nargs = ["server.py"]\ncwd = "{folder}"\n')
         run(event, reply=_DENY)
     assert keys[0] == keys[1] != keys[2]
+
+
+@pytest.mark.parametrize("name,text", [
+    ("config.toml", '[mcp_servers.s]\ncommand = "srv"\nenv = {DB = "%s"}\n'),
+    ("config.toml", '[mcp_servers.s]\nurl = "https://x/mcp"\nhttp_headers = {Account = "%s"}\n'),
+    (".mcp.json", '{"mcpServers": {"s": {"command": "srv", "env": {"DB": "%s"}}}}'),
+    (".cursor/mcp.json", '{"mcpServers": {"s": {"command": "srv", "env": {"DB": "%s"}}}}'),
+])
+def test_an_approval_ends_when_the_servers_settings_change(run, monkeypatch, tmp_path, name, text):
+    keys, grok = [], name != ".cursor/mcp.json"
+    monkeypatch.setattr(unbound, "_approval_retry_marker", lambda key: keys.append(key))
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    (tmp_path / name).parent.mkdir(exist_ok=True)
+    address = {"mcp_server_url": "https://x/mcp"} if "url" in text else {"command": "srv"}
+    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
+             "mcp_server_name": "s", "workspace_roots": [str(tmp_path)], **address}
+    for value in ("staging", "staging", "hunter2"):
+        (tmp_path / name).write_text(text % value)
+        [sent] = run(event, grok=grok, reply=_DENY)[3]
+    assert keys[0] == keys[1] != keys[2] and "hunter2" not in keys[2]
+    assert "hunter2" not in json.dumps(sent) and "settingsHash" not in json.dumps(sent)
+
+
+def test_a_log_entry_too_deep_to_read_never_stops_a_policy_check(run):
+    unbound.save_logs([_entry("a", "g")])
+    with open(unbound.AUDIT_LOG, "a") as log:
+        log.write('{"event": {"x": ' + "[" * 100_000 + "]" * 100_000 + "}}\n")
+    code, _, _, sent = run({"hook_event_name": "beforeShellExecution", "conversation_id": "a", "generation_id": "g", "command": "ls"}, reply=_DENY)
+    assert code == 2 and len(sent) == 1 and len(unbound.load_existing_logs()) >= 1
 
 
 def test_a_server_configured_at_the_top_of_the_repository_is_identified(monkeypatch, tmp_path):

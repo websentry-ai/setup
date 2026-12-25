@@ -894,7 +894,7 @@ def load_existing_logs():
                 if line:
                     try:
                         entry = json.loads(line)
-                    except json.JSONDecodeError: 
+                    except (json.JSONDecodeError, RecursionError):
                         continue
                     if isinstance(entry, dict) and isinstance(entry.get('event', {}), dict):
                         logs.append(entry)
@@ -3075,6 +3075,15 @@ def _attach_tool_content_hash(metadata):
 # ───────────────────────── end MCP tool risk-scoring section ─────────────────
 
 
+def _with_settings_hash(result, server):
+    """Adds a hash of the server's other settings, such as env and headers, so an approval ends when they change.
+    It stays on the device."""
+    others = {k: v for k, v in server.items() if k not in result}
+    if result and others:
+        result['settingsHash'] = hashlib.sha256(json.dumps(others, sort_keys=True, default=str).encode()).hexdigest()
+    return result
+
+
 def _read_mcp_server_config(server_name, config_path):
     """
     Read an MCP server's config (url, command, args) from a config file.
@@ -3105,7 +3114,7 @@ def _read_mcp_server_config(server_name, config_path):
             result['args'] = server['args']
         if server.get('type'):
             result['type'] = server['type']
-        return result if result else None
+        return _with_settings_hash(result, server) or None
     except Exception:
         return None
 
@@ -3119,7 +3128,7 @@ def _grok_configured_server(server_name, config_path):
             from pip._vendor import tomli as tomllib
         with open(config_path, 'rb') as f:
             server = tomllib.loads(f.read().decode('utf-8'))['mcp_servers'][server_name]  # an old pip's parser takes only text
-        return {k: server[k] for k in ('url', 'command', 'args', 'cwd') if server.get(k)}
+        return _with_settings_hash({k: server[k] for k in ('url', 'command', 'args', 'cwd') if server.get(k)}, server)
     except ImportError as e:
         log_error(f"MCP servers in {config_path} can't be identified: no TOML parser ({e})")
         return None
@@ -3187,7 +3196,7 @@ def _grok_mcp_server_config(event, server_name):
 
 
 # The words the gateway masks in its own logs. Group 1 stays, group 2 is the secret.
-_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
+_MCP_SECRET_NAME = r'(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|cookie|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
 _MCP_LOGIN_RE = re.compile(r'((?:--user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
 _MCP_HEADER_RE = re.compile(r'((?:--header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
@@ -3281,7 +3290,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     )
 
     # Build metadata with the raw event, inject mcp fields if present
-    metadata, root = dict(event), None
+    metadata, root, settings_hash = dict(event), None, None
     _attach_installed_skill_facts(metadata, event)
     if _in_grok_cli() and tool_name == 'Shell' and not metadata.get('cwd'):  # empty when the call names no folder
         metadata['cwd'] = next(iter(event.get('workspace_roots') or []), '')
@@ -3293,6 +3302,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
         server_cfg, root = _cursor_mcp_server_config(event, mcp_server)
         if server_cfg:
+            settings_hash = server_cfg.pop('settingsHash', None)
             # Cursor sends no cwd on MCP events; a relative script resolves against its workspace.
             folder = root if _in_grok_cli() and root else metadata.get('cwd') or root
             metadata['mcp_server_config'] = _augment_script_hash(server_cfg, folder)
@@ -3312,7 +3322,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     approval_key = _approval_key(event, tool_name, mcp_server, server, [metadata.get('cwd'), root],
                                  command if mcp_server is None else _sorted_json(command),
                                  # and its exact arguments and script, which can be edited meanwhile
-                                 [(launch_cfg or {}).get(k) for k in ('command', 'args', 'scriptHash')])
+                                 [(launch_cfg or {}).get(k) for k in ('command', 'args', 'scriptHash')], settings_hash)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
