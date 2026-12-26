@@ -940,17 +940,10 @@ def _load_toml(text: str) -> Optional[dict]:
         return None
 
 
-def _holds_our_grok_hooks(raw: bytes) -> bool:
-    """True when our markers or commands are there. A tool that rewrites the file can drop the marker
-    comments or escape the command, so look at the parsed hooks. An admin's rule may name our script too."""
-    ours = r"(cursor/hooks/unbound\.py|unbound-hook\S*\s+hook\s+cursor\b)"
-    text = raw.decode("utf-8", "replace")
-    if GROK_HOOKS_BEGIN in text or GROK_HOOKS_END in text:
-        return True
-    config = _load_toml(text)
-    if config is None:
-        return bool(re.search(r"(?im)^[^#\n]*" + ours, text))
-    return bool(re.search("(?i)" + ours, re.sub(r"\\[tnr]", " ", json.dumps(config.get("hooks"), default=str))))
+def _holds_our_grok_hooks(text: str) -> bool:
+    """True when our markers or commands are there: another tool can drop the marker comments. Same check as in the MDM shell scripts."""
+    return bool(re.search(r"(?im)^# (>>>|<<<) unbound cursor hooks"
+                          r"|^\s*command\s*=.*(cursor/hooks/unbound\.py|unbound-hook\S*\s+hook\s+cursor\b)", text))
 
 
 def _strip_grok_hooks_block(text: str) -> str:
@@ -965,37 +958,13 @@ def _strip_grok_hooks_block(text: str) -> str:
     return "".join(lines[:start] + lines[end + 1:])
 
 
-def _read_config(path: Path) -> Optional[bytes]:
-    """The file's bytes, or None when there is none. Opened without following a link or waiting on a FIFO."""
-    try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:  # a hard link could alias a root-only file
-            raise ValueError("it is not a regular file with a single link")
-        return f.read()
-
-
-def _check_unchanged(path: Path, old: Optional[bytes]) -> None:
-    """Refuse to replace a file someone else changed since we read it."""
-    if _read_config(path) != old:
-        raise ValueError("it changed while we were editing it; the next run retries")
-
-
-def _replace_text(path: Path, text: str, like: Optional[os.stat_result] = None) -> None:
-    """Swap in new text through a fresh temp file, readable by all and writable only by root,
-    or with the owner, group and read access of `like`."""
+def _replace_text(path: Path, text: str, mode: int) -> None:
+    """Swap in new text through a temp file, so a failed write leaves the old file whole."""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            if os.name != "nt":
-                now = os.fstat(f.fileno())
-                if like and (like.st_uid, like.st_gid) != (now.st_uid, now.st_gid):
-                    os.fchown(f.fileno(), like.st_uid, like.st_gid)
-                os.fchmod(f.fileno(), like.st_mode & GROK_CONFIG_MODE if like else GROK_CONFIG_MODE)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(text)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         if os.path.lexists(tmp):
@@ -1020,54 +989,38 @@ def render_grok_hooks_block(hooks: dict, command_for) -> str:
     return "\n".join(lines) + "\n"
 
 
-# Grok reads its admin config as each user, so like the enterprise hooks.json it is readable by all
-# and writable only by root. An admin's own settings are never opened up to get there.
-GROK_CONFIG_MODE, GROK_DIR_MODE = 0o644, 0o755
-
-
-def _refuse_admin_files(path: Path, raw: Optional[bytes], as_root: bool) -> None:
-    """Raise when adding our block would open up private settings, or make a user's own hooks admin policy."""
-    if not path.parent.is_dir():
+def _require_admin_only(path: Path) -> None:
+    """Grok reads its admin config as each user, so our hooks go only where all can read and root alone can write.
+    We refuse rather than change that on an admin's own file or folder."""
+    if os.name == "nt":
         return
-    folder_private = path.parent.stat().st_mode & 0o005 != 0o005
-    settings = _strip_grok_hooks_block((raw or b"").decode("utf-8", "replace")).strip()
-    mode, owner = (path.stat().st_mode, path.stat().st_uid) if settings else (GROK_CONFIG_MODE, 0)
-    if folder_private and (settings or any(p != path for p in path.parent.iterdir())) or not mode & 0o004:
-        raise ValueError("an admin keeps private settings there, and Grok needs the folder and file readable by all")
-    if as_root and (owner != 0 or mode & 0o022):
-        raise ValueError("it holds other settings and someone other than root can edit it")
+    st, readable = path.stat(), 0o005 if path.is_dir() else 0o004
+    if st.st_mode & 0o022 or st.st_mode & readable != readable or st.st_uid != os.geteuid():
+        raise ValueError(f"{path} must be readable by all and writable only by root")
 
 
 def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> bool:
     """Put our block in Grok's managed config, keeping anything else the file holds.
-    A file we can't add to cleanly (a link, a broken block of ours, or a result that won't parse) is left as it is."""
+    A file we can't add to cleanly is left as it is."""
     path = path or get_grok_managed_config()
     if path is None:
         return True
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("it or its folder is a link")
-        as_root = os.name != "nt" and os.geteuid() == 0
-        _refuse_admin_files(path, _read_config(path), as_root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        if as_root:
-            os.lchown(path.parent, 0, 0)
-        if os.name != "nt":
-            os.chmod(path.parent, GROK_DIR_MODE)
-        raw = _read_config(path)
-        _refuse_admin_files(path, raw, as_root)  # again, now that nobody else can swap the file, and on the text we keep
-        old = raw.decode("utf-8") if raw is not None else ""
-        rest = _strip_grok_hooks_block(old)
-        if _holds_our_grok_hooks(rest.encode()):
+        if not any(path.parent.iterdir()):
+            os.chmod(path.parent, 0o755)  # whatever the umask it was made with
+        _require_admin_only(path.parent)
+        rest = _strip_grok_hooks_block(path.read_text(encoding="utf-8")).rstrip() if path.exists() else ""
+        if _holds_our_grok_hooks(rest):
             raise ValueError("it holds hooks of ours outside one marked block")
-        rest = rest.rstrip()
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
-        if rest and _load_toml(new) is None:  # a file that is all ours needs no check, or a parser
-            raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
-        _check_unchanged(path, raw)
-        _replace_text(path, new)  # even when unchanged: a user who owned the old file may still have it open
-        if as_root:
-            os.lchown(path, 0, 0)
+        if rest:
+            _require_admin_only(path)
+            if _load_toml(new) is None:
+                raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
+        _replace_text(path, new, 0o644)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
     except Exception as e:
@@ -1080,30 +1033,17 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
     path = path or get_grok_managed_config()
     if path is None or not path.exists():
         return True
-    # Never written through a link, but our block may sit behind one.
-    if path.is_symlink() or path.parent.is_symlink() or path.stat().st_nlink != 1:
-        try:
-            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-            with os.fdopen(fd, "rb") as f:
-                text = f.read() if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
-            ours = _holds_our_grok_hooks(text)
-        except OSError:
-            ours = False
-        if ours:
-            print(f"Failed to clear Grok CLI hooks from {path}: it is behind a link and holds our block")
-        return not ours
     try:
-        raw = _read_config(path)
-        # Nothing of ours, whatever the encoding.
-        if raw is None or not _holds_our_grok_hooks(raw):
+        old = path.read_text(encoding="utf-8", errors="surrogateescape")
+        if not _holds_our_grok_hooks(old):
             return True
-        old = raw.decode("utf-8")
-        rest = _strip_grok_hooks_block(old)
-        if _holds_our_grok_hooks(rest.encode()):
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("it or its folder is a link")
+        rest = _strip_grok_hooks_block(old).rstrip()
+        if _holds_our_grok_hooks(rest):
             raise ValueError("it holds hooks of ours outside one marked block")
-        _check_unchanged(path, raw)
-        if rest.strip():
-            _replace_text(path, rest.rstrip() + "\n", like=path.stat())
+        if rest:
+            _replace_text(path, rest + "\n", path.stat().st_mode & 0o777)
         else:
             path.unlink()
         print(f"Cleared Grok CLI hooks from {path}")
@@ -1145,8 +1085,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     try:  # a bad download must not replace a working file
         cursor_hooks = json.loads(temp_hooks_json.read_text(encoding="utf-8"))["hooks"]
-        if not all(cursor_hooks.get(e) for e in REQUIRED_HOOK_EVENTS) or not all(e.isascii() and e.isalnum() for e in cursor_hooks) or not all(
-                entry["command"] == "./hooks/unbound.py" and type(entry.get("timeout", 0)) is int for entries in cursor_hooks.values() for entry in entries):
+        if not all(cursor_hooks.get(event) for event in REQUIRED_HOOK_EVENTS):
             raise ValueError("it doesn't register our script for every event we need")
     except Exception as e:
         print(f"⚠️  Could not install hooks.json: {e}")
@@ -1359,8 +1298,8 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
     if not grok_cleared:
         teardown_failed = True
 
-    # Remove hooks.json (a dangling link too)
-    if os.path.lexists(hooks_json):
+    # Remove hooks.json
+    if hooks_json.exists():
         try:
             hooks_json.unlink()
             print("Cleared enterprise hooks.json")

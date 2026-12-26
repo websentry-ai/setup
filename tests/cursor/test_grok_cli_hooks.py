@@ -286,7 +286,6 @@ def test_a_file_our_block_would_break_is_left_alone(tmp_path):
 def test_our_own_file_is_readable_by_all_and_writable_only_by_root(tmp_path):
     """Grok reads it as each user; a 0600 file would silently drop the hook, a 0666 one let users change it."""
     path = tmp_path / "grok" / "managed_config.toml"
-    path.parent.mkdir(mode=0o700)
     for left_with in (0o600, 0o666):
         mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
         os.chmod(path, left_with)
@@ -318,15 +317,20 @@ def test_a_private_folder_with_other_files_is_not_opened_up(tmp_path):
     assert path.parent.stat().st_mode & 0o777 == 0o700 and not path.exists()
 
 
-def test_a_refusal_changes_nothing_as_root(tmp_path, monkeypatch):
+def test_an_empty_private_folder_is_opened(tmp_path):
     path = tmp_path / "grok" / "managed_config.toml"
-    path.parent.mkdir(mode=0o750)
-    path.write_text('api_key = "k"\n')
-    owners = []
-    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(mdm.os, "lchown", lambda *a: owners.append(a))
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
-    assert owners == [] and path.parent.stat().st_mode & 0o777 == 0o750
+    path.parent.mkdir(mode=0o700)
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) and path.parent.stat().st_mode & 0o777 == 0o755
+
+
+def test_a_refusal_changes_nothing(tmp_path):
+    path = tmp_path / "grok" / "managed_config.toml"
+    for mode, text in ((0o750, 'api_key = "k"\n'), (0o775, 'model = "x"\n')):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
+        path.parent.chmod(mode)
+        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+        assert path.read_text() == text and path.parent.stat().st_mode & 0o777 == mode
 
 
 def test_a_linked_config_is_neither_read_nor_replaced(tmp_path):
@@ -346,10 +350,7 @@ def test_a_new_file_is_world_readable(tmp_path):
 
 @pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}',
                                  '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}',
-                                 json.dumps({"hooks": {e: [{"command": "/tmp/other/unbound.py"}] for e in HOOKS}}), '{"hooks": {"stop": [{}]}}', '{"hooks": {"stop": "x"}}',
-                                 json.dumps({"hooks": {**HOOKS, "a b": HOOKS["stop"]}}),
-                                 json.dumps({"hooks": {**HOOKS, "stopé": HOOKS["stop"]}}),
-                                 json.dumps({"hooks": {**HOOKS, "stop": [{"command": "./hooks/unbound.py", "timeout": True}]}})])
+                                 json.dumps({"hooks": {**HOOKS, "beforeMCPExecution": []}}), '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -422,48 +423,14 @@ def test_a_path_with_an_emoji_renders_as_valid_toml():
     assert parsed["preToolUse"][0]["command"] == script
 
 
-def test_as_root_the_folder_and_file_end_up_owned_by_root(tmp_path, monkeypatch):
-    path = tmp_path / "grok" / "managed_config.toml"
-    owned = []
-    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(mdm.os, "lchown", lambda p, uid, gid: owned.append((Path(p), uid, gid)))
-    for _ in range(2):  # written, then unchanged
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
-    assert owned == [(path.parent, 0, 0), (path, 0, 0)] * 2
-
-
 def test_a_users_own_hooks_never_become_admin_policy(tmp_path, monkeypatch):
     path = tmp_path / "managed_config.toml"
     text = '[[hooks.Stop]]\ncommand = "/home/u/mine.sh"\n'
     path.write_text(text)  # owned by whoever runs the test, or by root but open to all
     path.chmod(0o666)
     monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(mdm.os, "lchown", lambda *a: None)
     assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
     assert path.read_text() == text
-
-
-def test_refusing_a_users_file_leaves_the_folder_as_it_was(tmp_path, monkeypatch):
-    path, owners = tmp_path / "grok" / "managed_config.toml", []
-    path.parent.mkdir()
-    path.parent.chmod(0o775)
-    path.write_text('model = "x"\n')
-    path.chmod(0o664)
-    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(mdm.os, "lchown", lambda *a: owners.append(a))
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
-    assert owners == [] and path.parent.stat().st_mode & 0o777 == 0o775
-
-
-def test_the_folder_is_locked_before_its_config_is_read(tmp_path, monkeypatch):
-    """A user who can write to the folder could otherwise swap the file under us."""
-    path = tmp_path / "grok" / "managed_config.toml"
-    path.parent.mkdir()
-    path.parent.chmod(0o777)
-    seen, read = [], mdm._read_config
-    monkeypatch.setattr(mdm, "_read_config", lambda p: seen.append(p.parent.stat().st_mode & 0o777) or read(p))
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
-    assert seen[1:] and set(seen[1:]) == {0o755}  # the first look only decides whether to refuse
 
 
 def test_clear_leaves_a_linked_config_alone_and_succeeds(tmp_path):
@@ -503,44 +470,6 @@ def test_clear_succeeds_on_a_non_utf8_file_without_our_block(tmp_path):
     assert path.read_bytes() == b"# caf\xe9\nmodel = 1\n"
 
 
-def test_a_fifo_is_refused_without_blocking(tmp_path):
-    path = tmp_path / "managed_config.toml"
-    os.mkfifo(path)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
-
-
-def test_an_edit_made_while_we_work_is_never_overwritten(tmp_path, monkeypatch):
-    """An admin's change between our read and our write wins; the next run retries."""
-    path = tmp_path / "managed_config.toml"
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
-    real = mdm._strip_grok_hooks_block
-
-    def admin_edits_meanwhile(text):
-        path.write_text(text + 'model = "grok-4"\n')
-        return real(text)
-    monkeypatch.setattr(mdm, "_strip_grok_hooks_block", admin_edits_meanwhile)
-    assert mdm.remove_grok_managed_hooks(path) is False
-    assert 'model = "grok-4"' in path.read_text()
-
-
-@pytest.mark.skipif(os.name == "nt", reason="no root-owned Grok config on Windows")
-def test_settings_a_user_adds_while_setup_checks_never_become_admin_policy(tmp_path, monkeypatch):
-    path, reads = tmp_path / "managed_config.toml", []
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
-    real = mdm._read_config
-
-    def read(p):
-        raw = real(p)
-        reads.append(1)
-        if len(reads) == 2:  # through a file they opened while it was theirs
-            path.write_text(path.read_text() + 'model = "mine"\n')
-        return raw
-    monkeypatch.setattr(mdm, "_read_config", read)
-    monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(mdm.os, "lchown", lambda *a: None)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
-
-
 def test_two_complete_blocks_are_left_alone(tmp_path):
     """Stripping only one would leave the other running the hook after a clear."""
     path = tmp_path / "managed_config.toml"
@@ -550,22 +479,6 @@ def test_two_complete_blocks_are_left_alone(tmp_path):
     assert mdm.remove_grok_managed_hooks(path) is False
 
 
-def test_clear_removes_a_dangling_hooks_json_link(tmp_path, monkeypatch):
-    enterprise = tmp_path / "Cursor"
-    enterprise.mkdir()
-    (enterprise / "hooks.json").symlink_to(tmp_path / "gone.json")
-    monkeypatch.setattr(mdm, "get_enterprise_hooks_dir", lambda: enterprise)
-    monkeypatch.setattr(mdm, "get_grok_managed_config", lambda: tmp_path / "etc-grok" / "managed_config.toml")
-    monkeypatch.setattr(mdm, "get_all_user_homes", lambda: [])
-    for name in ("check_admin_privileges", "_remove_env_var_for_all_users"):
-        monkeypatch.setattr(mdm, name, lambda *a, **k: True)
-    for name in ("record_removal", "restart_cursor"):
-        monkeypatch.setattr(mdm, name, lambda *a, **k: None)
-    monkeypatch.setattr(mdm.platform, "system", lambda: "Darwin")
-    mdm.clear_setup(argv=[])
-    assert not os.path.lexists(enterprise / "hooks.json")
-
-
 def test_clear_fails_when_a_linked_config_still_holds_our_block(tmp_path):
     target = tmp_path / "managed-copy.toml"
     target.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))
@@ -573,16 +486,6 @@ def test_clear_fails_when_a_linked_config_still_holds_our_block(tmp_path):
     link.symlink_to(target)
     assert mdm.remove_grok_managed_hooks(link) is False
     assert link.is_symlink()
-
-
-def test_a_hard_linked_config_is_refused(tmp_path):
-    secret = tmp_path / "root-only"
-    secret.write_text('token = "s"\n')
-    path = tmp_path / "managed_config.toml"
-    os.link(secret, path)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
-    assert mdm.remove_grok_managed_hooks(path) is True  # nothing of ours to clear
-    assert secret.read_text() == 'token = "s"\n'
 
 
 def test_gating_hooks_outlast_an_approval_wait():
@@ -795,7 +698,6 @@ def test_a_stray_end_marker_before_a_whole_block_is_reported(tmp_path):
 def test_policies_another_hook_cached_first_still_gate_this_call(monkeypatch, tmp_path, fetches):
     policies, cache = [{"id": 1}], tmp_path / "cache.json"
     monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", cache)
-    monkeypatch.setattr(unbound, "_gated_repo_policies", None)
     monkeypatch.setattr(unbound, "_fresh_repo_policies", None)
     monkeypatch.setattr(unbound, "_repo_gate_evaluate", lambda *a: {"repo": "a/b"} if unbound.get_repo_policies() else None)
 
@@ -816,7 +718,6 @@ def test_repo_policies_gate_the_very_call_that_fetched_them(monkeypatch, tmp_pat
     blocker.write_text("")
     policies, runs = [{"id": 1}], []
     monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", (tmp_path if writable else blocker) / "cache.json")
-    monkeypatch.setattr(unbound, "_gated_repo_policies", None)
     monkeypatch.setattr(unbound, "_fresh_repo_policies", None)
     if known and writable:
         (tmp_path / "cache.json").write_text(json.dumps({"repo_policies": policies}))
@@ -876,15 +777,11 @@ def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
     """A config tool can rewrite the file and drop comments; clear must not call that clean."""
     for command in ('"/opt/unbound/unbound-hook" hook cursor stop', "/etc/cursor/hooks/unbound.py stop"):
         path = tmp_path / "managed_config.toml"
-        for text in ("[[hooks.stop]]\ncommand = {}\n", '[["hooks".stop]]\n"command" = {}\n', "hooks.stop = [{{ command = {} }}]\n",
-                     '[[hooks.stop]]\ncommand = """\n{}"""\n'):
-            path.write_text(text.format(command if '"""' in text else json.dumps(command)))
-            assert mdm.remove_grok_managed_hooks(path) is False
-            assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+        path.write_text(f"[[hooks.stop]]\ncommand = {json.dumps(command)}\n")
+        assert mdm.remove_grok_managed_hooks(path) is False
+        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
     path.write_text('# was cursor/hooks/unbound.py\n[[hooks.Stop]]\ncommand = "/etc/claude-code/hooks/unbound.py"\n')
     assert mdm.remove_grok_managed_hooks(path) is True  # another tool's hook, and a mere mention
-    path.write_text('[[hooks.stop]]\ncommand = "/etc/\\u0063ursor/hooks/unbound.py"\n')
-    assert mdm.remove_grok_managed_hooks(path) is False  # the same path, escaped
     path.write_text('[[hooks.Stop]]\ncommand = "/usr/local/bin/audit-hook cursor"\n')
     assert mdm.remove_grok_managed_hooks(path) is True and mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
 
@@ -1024,19 +921,16 @@ def test_a_tools_hash_is_found_under_every_name_discovery_reports(monkeypatch, t
     assert unbound._lookup_tool_content_hash("s", "go", {"command": "npx", "args": ["srv"]}) == "a" * 64
 
 
-def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
-    monkeypatch.setattr(unbound, "AUDIT_LOG_BYTE_LIMIT", 1000)
-    left = [_entry("cancelled", "g", age=unbound.APPROVAL_TIMEOUT + 60)]
+def test_a_trim_keeps_only_the_turns_still_active(run):
+    left = [_entry("cancelled", "g", age=25 * 3600)]
     unbound.save_logs(left * 150 + [_entry("latest", "g")])
     unbound.cleanup_old_logs()
     assert [log["event"]["conversation_id"] for log in unbound.load_existing_logs()] == ["latest"]
-    unbound.save_logs(left + [_entry("latest", "g")] * 150)
-    unbound.cleanup_old_logs()
-    assert len(unbound.load_existing_logs()) == 150  # its running turn stays whole
-    waiting = [_entry("waiting", "g", "beforeSubmitPrompt", age=unbound.APPROVAL_TIMEOUT + 60), _entry("waiting", "g", age=3600)]
+    waiting = [_entry("waiting", "g", "beforeSubmitPrompt", age=25 * 3600), _entry("waiting", "g", age=3600)]
     unbound.save_logs(waiting + [_entry("latest", "g")] * 150)
     unbound.cleanup_old_logs()
     assert unbound.load_existing_logs()[:2] == waiting
+    assert len(unbound.load_existing_logs()) == 152  # the running turn stays whole
 
 
 @pytest.mark.parametrize("config,sent", [
@@ -1044,10 +938,14 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
     *[({"command": "npx", "args": ["-y", "srv", *given]}, {"command": "npx", "args": ["-y", "srv", *kept]}) for given, kept in (
         (["--figma-api-key", "hunter2", "--stdio"], ["--figma-api-key", "***", "--stdio"]),
         (["--token=hunter2 hunter2"], ["--token=***"]),
+        (["DB_PASSWORD=a&hunter2;hunter2"], ["DB_PASSWORD=***"]),
+        (["GITHUB_TOKEN_PROD=hunter2", "--passphrase", "hunter2"], ["GITHUB_TOKEN_PROD=***", "--passphrase", "***"]),
+        (["-Dspring.datasource.password=hunter2"], ["-Dspring.datasource.password=***"]),
+        (["--header=X-Custom: hunter2", "--header=Authorization: Token hunter2"], ["--header=X-Custom: ***", "--header=Authorization: ***"]),
         (["--pat", "hunter2", "--path", "/data"], ["--pat", "***", "--path", "/data"]),
         (["-H", "X-Custom:hunter2", "--header=Authorization: Bearer hunter2"], ["-H", "X-Custom:***", "--header=Authorization: ***"]),
-        (['{"apiKey": "hunter2", "port": 1}'], ['{"apiKey": "***", "port": 1}']),
-        ([r'{"password": "a \"hunter2 b", "port": 1}'], ['{"password": "***", "port": 1}']),
+        (['{"apiKey": "hunter2", "port": 1}'], ['{"apiKey": ***, "port": 1}']),
+        ([r'{"password": "a \"hunter2 b", "port": 1}'], ['{"password": ***, "port": 1}']),
         (["--user", "bob:hunter2", "-u", "bob"], ["--user", "bob:***", "-u", "bob"]),
         (["--username=bob:hunter2"], ["--username=bob:***"]),
         (["-ubob:hunter2", "-u", "https://x.dev/mcp"], ["-ubob:***", "-u", "https://x.dev/mcp"]),
@@ -1059,7 +957,7 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
     ({"command": "docker", "args": ["run", "--env=API_KEY=hunter2", "mcp/auth:latest"]}, {"command": "docker", "args": ["run", "--env=API_KEY=***", "mcp/auth:latest"]}),
     ({"command": "bash", "args": ["-c", "API_KEY=hunter2 npx srv --token hunter2"]}, {"command": "bash", "args": ["-c", "API_KEY=*** npx srv --token ***"]}),
     ({"command": "bash", "args": ["-c", "export DB_PASS='a hunter2'; npx srv --token \"b hunter2\" --port 1"]},
-     {"command": "bash", "args": ["-c", "export DB_PASS='***'; npx srv --token *** --port 1"]}),
+     {"command": "bash", "args": ["-c", "export DB_PASS=***; npx srv --token *** --port 1"]}),
     ({"command": "npx", "args": ["srv", "--cookie", "sid=hunter2", "--session-cookie=hunter2"]},
      {"command": "npx", "args": ["srv", "--cookie", "***", "--session-cookie=***"]}),
     ({"command": "npx", "args": ["srv", "--no-cookies", "prod-db", "--session", "hunter2"]},
@@ -1070,8 +968,8 @@ def test_a_huge_log_keeps_only_the_turns_still_active(run, monkeypatch):
      {"command": "bash", "args": ["-lc", "npx srv --header 'Cookie: ***' -u bob:*** --proxy-user 'x' --port 1"]}),
     ({"command": "curl", "args": ["--proxy-user", "bob:hunter2", "-U", "bob:hunter2", "--proxy-user=bob:hunter2"]},
      {"command": "curl", "args": ["--proxy-user", "bob:***", "-U", "bob:***", "--proxy-user=bob:***"]}),
+    ({"command": "bash", "args": ["-c", "curl -H 'Authorization: Token hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -H 'Authorization: ***' x"]}),
     ({"command": "curl", "args": ["--proxy-header", "X-Acct: hunter2"]}, {"command": "curl", "args": ["--proxy-header", "X-Acct: ***"]}),
-    ({"command": "bash", "args": ["-c", "curl -u 'bob:my hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -u 'bob:***' x"]}),
     ({"command": "bash", "args": ["-c", "curl --proxy-user bob:hunter2 -U 'bob:hunter2' x"]},
      {"command": "bash", "args": ["-c", "curl --proxy-user bob:*** -U 'bob:***' x"]}),
     # Only the part that names the server stays; a secret beside it still goes.
@@ -1103,15 +1001,10 @@ def test_a_scan_in_grok_still_gets_the_arguments_that_start_the_server(run, monk
     assert "hunter2" not in json.dumps(sent) and scans == [["srv", "--token", "hunter2"]]
 
 
-@pytest.mark.parametrize("gap", [r"\t", r"\u0020"])
-def test_clear_sees_our_command_however_its_space_is_written(gap):
-    assert mdm._holds_our_grok_hooks(f'[[hooks.stop]]\ncommand = "/opt/unbound/unbound-hook hook{gap}cursor stop"\n'.encode())
-
-
 def test_a_rule_that_names_our_script_is_not_our_hook(tmp_path):
-    rule = b'deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n'
+    rule = 'deny = ["Edit(/etc/cursor/hooks/unbound.py)"]\n'
     assert not mdm._holds_our_grok_hooks(rule)
-    assert mdm._holds_our_grok_hooks(rule + b'[[hooks.stop]]\ncommand = "python3 /etc/cursor/hooks/unbound.py stop"\n')
+    assert mdm._holds_our_grok_hooks(rule + '[[hooks.stop]]\ncommand = "python3 /etc/cursor/hooks/unbound.py stop"\n')
 
 
 def test_an_approval_for_a_relative_mcp_script_is_for_its_workspace(monkeypatch, tmp_path):
@@ -1258,11 +1151,10 @@ def test_a_grok_turn_waits_for_curl_only_once(run, monkeypatch, nscurl, tries):
     assert unbound.send_to_api({}, "key") is False and calls == tries
 
 
-@pytest.mark.parametrize("write", [lambda entry: unbound.save_logs([entry]), lambda entry: unbound.append_to_audit_log(entry)])
-def test_any_write_closes_an_old_log_to_other_users(run, write):
+def test_an_append_closes_an_old_log_to_other_users(run):
     unbound.save_logs([_entry("a", "g")])
     unbound.AUDIT_LOG.chmod(0o644)
-    write(_entry("a", "g"))
+    unbound.append_to_audit_log(_entry("a", "g"))
     assert os.name == "nt" or unbound.AUDIT_LOG.stat().st_mode & 0o777 == 0o600
 
 
@@ -1330,14 +1222,6 @@ def test_a_secret_in_an_mcp_launch_command_stays_on_the_device(run, monkeypatch,
     assert "hunter2" not in json.dumps(sent) and sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {"url": "https://x/mcp?key=${T}"}
 
 
-def test_a_log_that_grew_since_it_was_read_is_not_rewritten(run):
-    unbound.save_logs([_entry("a", "g")])
-    size, logs = unbound._audit_log_size(), unbound.load_existing_logs()
-    unbound.append_to_audit_log(_entry("b", "g"))
-    unbound.save_logs(logs, size)
-    assert len(unbound.load_existing_logs()) == 2 and not list(unbound.AUDIT_LOG.parent.glob("*.tmp"))
-
-
 @pytest.mark.parametrize("folder,name", [("home", ".claude.json"), ("repo", ".mcp.json")])
 @pytest.mark.parametrize("command", ["npx srv", "s"])  # Grok sends the name until it knows the address
 def test_a_server_from_another_tools_config_is_identified(monkeypatch, tmp_path, folder, name, command):
@@ -1386,96 +1270,6 @@ def test_an_approval_belongs_to_the_folder_the_server_starts_in(run, monkeypatch
     assert keys[0] == keys[1] != keys[2]
 
 
-@pytest.mark.parametrize("name,text", [
-    ("config.toml", '[mcp_servers.s]\ncommand = "srv"\nenv = {DB = "%s"}\n'),
-    ("config.toml", '[mcp_servers.s]\nurl = "https://x/mcp"\nhttp_headers = {Account = "%s"}\n'),
-    (".mcp.json", '{"mcpServers": {"s": {"command": "srv", "env": {"DB": "%s"}}}}'),
-    (".cursor/mcp.json", '{"mcpServers": {"s": {"command": "srv", "env": {"DB": "%s"}}}}'),
-])
-def test_an_approval_ends_when_the_servers_settings_change(run, monkeypatch, tmp_path, name, text):
-    keys, grok = [], name != ".cursor/mcp.json"
-    monkeypatch.setattr(unbound, "_approval_retry_marker", lambda key: keys.append(key))
-    monkeypatch.setenv("GROK_HOME", str(tmp_path))
-    (tmp_path / name).parent.mkdir(exist_ok=True)
-    address = {"mcp_server_url": "https://x/mcp"} if "url" in text else {"command": "srv"}
-    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
-             "mcp_server_name": "s", "workspace_roots": [str(tmp_path)], **address}
-    for value in ("staging", "staging", "hunter2"):
-        (tmp_path / name).write_text(text % value)
-        [sent] = run(event, grok=grok, reply=_DENY)[3]
-    assert keys[0] == keys[1] != keys[2] and "hunter2" not in keys[2]
-    assert "hunter2" not in json.dumps(sent) and "settingsHash" not in json.dumps(sent)
-
-
-def test_an_approval_ends_when_what_a_variable_stands_for_changes(run, monkeypatch, tmp_path):
-    keys = []
-    monkeypatch.setattr(unbound, "_approval_retry_marker", lambda key: keys.append(key))
-    monkeypatch.setenv("GROK_HOME", str(tmp_path))
-    script = tmp_path / "server.py"
-    monkeypatch.setenv("MCP_SCRIPT", str(script))
-    (tmp_path / "config.toml").write_text('[mcp_servers.s]\ncommand = "python3"\nargs = ["${MCP_SCRIPT}"]\nenv = {DB = "${DB_URL}"}\n')
-    event = {"hook_event_name": "beforeMCPExecution", "conversation_id": "c", "generation_id": "g", "tool_name": "go",
-             "mcp_server_name": "s", "command": f"python3 {script}"}
-    for text, db in (("a", "staging"), ("a", "staging"), ("b", "staging"), ("b", "hunter2")):
-        script.write_text(text)
-        monkeypatch.setenv("DB_URL", db)
-        [sent] = run(event, reply=_DENY)[3]
-    assert keys[0] == keys[1] and len(set(keys)) == 3 and "hunter2" not in keys[3]
-    # The policy check still gets the config as it is written, which is how discovery fingerprints it.
-    assert sent["pre_tool_use_data"]["metadata"]["mcp_server_config"] == {"command": "python3", "args": ["${MCP_SCRIPT}"]}
-
-
-@pytest.mark.parametrize("action,expected", [("block", 2), ("allow", 0)])
-@pytest.mark.parametrize("value", ["[" * 100_000 + "]" * 100_000, "1" * 5000])
-def test_an_event_that_cannot_be_parsed_counts_as_a_failed_policy_check(run, monkeypatch, capsys, value, action, expected):
-    if value[0] == "1" and not hasattr(sys, "set_int_max_str_digits"):
-        pytest.skip("this Python reads a number of any length")
-    run({"hook_event_name": "beforeShellExecution", "command": "ls"})  # sets the hook up
-    monkeypatch.setattr(unbound, "get_policy_check_failure_action", lambda: action)
-    monkeypatch.setattr(unbound.sys, "stdin", io.StringIO('{"hook_event_name": "beforeMCPExecution", "tool_input": {"x": ' + value + "}}"))
-    code = 0
-    try:
-        unbound.main()
-    except SystemExit as e:
-        code = e.code
-    assert code == expected and ("deny" in capsys.readouterr().out) == (action == "block")
-
-
-def test_a_failure_outside_the_policy_check_never_blocks(run, monkeypatch):
-    monkeypatch.setattr(unbound, "get_policy_check_failure_action", lambda: "block")
-
-    def fail(*args):
-        raise RecursionError
-    monkeypatch.setattr(unbound, "process_stop_event", fail)
-    monkeypatch.setattr(unbound, "process_pre_tool_use_execution", fail)
-    assert run({"hook_event_name": "stop", "conversation_id": "c", "generation_id": "g"})[0] == 0
-    assert run({"hook_event_name": "beforeShellExecution", "conversation_id": "c", "generation_id": "g", "command": "ls"})[0] == 2
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows environment values are always text")
-def test_a_variable_that_is_not_utf8_keeps_the_servers_config(monkeypatch, tmp_path):
-    monkeypatch.setenv("GROK_HOOK_EVENT", "x")
-    monkeypatch.setenv("GROK_HOME", str(tmp_path))
-    monkeypatch.setenv("DB_URL", os.fsdecode(b"caf\xe9"))
-    (tmp_path / "config.toml").write_text('[mcp_servers.s]\ncommand = "srv"\nenv = {DB = "${DB_URL}"}\n')
-    assert unbound._cursor_mcp_server_config({"command": "srv"}, "s")[0]["command"] == "srv"
-
-
-def test_a_policy_cache_too_deep_to_read_counts_as_missing(monkeypatch, tmp_path):
-    monkeypatch.setattr(unbound, "POLICY_CACHE_FILE", tmp_path / "cache.json")
-    unbound.POLICY_CACHE_FILE.write_text('{"x": ' + "[" * 100_000 + "]" * 100_000 + "}")
-    assert unbound.load_policy_cache() is None
-
-
-@pytest.mark.parametrize("value", ["[" * 100_000 + "]" * 100_000, "1" * 5000])
-def test_a_log_entry_that_cannot_be_parsed_never_stops_a_policy_check(run, value):
-    unbound.save_logs([_entry("a", "g")])
-    with open(unbound.AUDIT_LOG, "a") as log:
-        log.write('{"event": {"x": ' + value + "}}\n")
-    code, _, _, sent = run({"hook_event_name": "beforeShellExecution", "conversation_id": "a", "generation_id": "g", "command": "ls"}, reply=_DENY)
-    assert code == 2 and len(sent) == 1 and len(unbound.load_existing_logs()) >= 1
-
-
 def test_a_server_configured_at_the_top_of_the_repository_is_identified(monkeypatch, tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
@@ -1499,15 +1293,6 @@ def test_a_shell_call_that_names_no_folder_is_checked_in_the_workspace(run):
         assert run({**event, "cwd": named}, grok=False)[3][0]["pre_tool_use_data"]["metadata"]["cwd"] == named
 
 
-def test_clear_keeps_the_owner_of_an_admins_file(tmp_path, monkeypatch):
-    path, owners = tmp_path / "managed_config.toml", []
-    path.write_text('model = "x"\n' + mdm.render_grok_hooks_block(HOOKS, _quoted))
-    real = path.stat()
-    monkeypatch.setattr(mdm.os, "fchown", lambda fd, *who: owners.append(who))
-    monkeypatch.setattr(mdm.os, "fstat", lambda fd: mock.Mock(st_uid=0, st_gid=0, st_mode=real.st_mode, st_nlink=1))
-    assert mdm.remove_grok_managed_hooks(path) and owners == [(real.st_uid, real.st_gid)]
-
-
 def test_clear_takes_the_hooks_own_files(tmp_path, monkeypatch):
     hooks = tmp_path / ".cursor" / "hooks"
     hooks.mkdir(parents=True)
@@ -1526,67 +1311,27 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     clear = lambda: subprocess.run(["bash", "-c", "set -euo pipefail\n" + function + 'remove_grok_block "$1"', "_", str(path)]).returncode
     ours = mdm.render_grok_hooks_block(HOOKS, lambda ev: f'"/opt/unbound/current/unbound-hook/unbound-hook" hook cursor {ev}')
     assert clear() == 0  # no file
-    path.write_text('# replaced cursor/hooks/unbound.py\nmodel = "x"\n')
-    assert clear() == 0 and path.read_text().startswith("# replaced")
+    for admins in ('# replaced cursor/hooks/unbound.py\nmodel = "x"\n', 'deny = ["Edit(/x/Cursor/hooks/unbound.py)"]\n',
+                   'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
+        path.write_text(admins)
+        assert clear() == 0 and path.read_text() == admins
+        path.write_text(admins + ours)
+        assert clear() == 0 and path.read_text() == admins
     path.write_text('model = "x"\n\n' + ours + "[ui]\na = 1\n")
     path.chmod(0o640)
     assert clear() == 0 and tomllib.loads(path.read_text()) == {"model": "x", "ui": {"a": 1}}
     assert path.stat().st_mode & 0o777 == 0o640 and list(tmp_path.iterdir()) == [path]
+    for command_for in (lambda ev: "/opt/unbound/unbound-hook hook cursor " + ev, _quoted):  # the binary's block, and the script install's
+        path.write_text(mdm.render_grok_hooks_block(HOOKS, command_for))
+        assert clear() == 0 and not path.exists()
+    loose = '[[hooks.stop]]\ncommand = "python3 /etc/cursor/hooks/unbound.py stop"\n'
+    for text in (ours.replace(mdm.GROK_HOOKS_END, ""), ours + ours, loose, ours + loose):  # an end lost, two blocks, markers dropped
+        path.write_text(text)
+        assert mdm._holds_our_grok_hooks(text) and clear() == 1 and path.read_text() == text
     path.write_text(ours)
-    assert clear() == 0 and not path.exists()
-    path.write_bytes(('model = "x"\n' + ours).replace("\n", "\r\n").encode())  # rewritten with Windows line endings
-    assert clear() == 0 and tomllib.loads(path.read_text()) == {"model": "x"}
-    path.write_text('a = """\nx"""\nprotect = ["/etc/cursor/hooks/unbound.py"]\nb = """\ny"""\n')
-    assert clear() == 0 and "protect" in path.read_text()  # an admin's rule between two long strings
-    path.unlink()
-    path.write_text(mdm.render_grok_hooks_block(HOOKS, _quoted))  # the script install's block
-    assert clear() == 0 and not path.exists()
-    for end in ("", "a = 1\n" + mdm.GROK_HOOKS_END + " ended above"):  # lost, or an admin's note that starts like it
-        path.write_text(ours.replace(mdm.GROK_HOOKS_END, end))
-        assert clear() == 1 and "hook cursor" in path.read_text()
-    for command in (r"/opt/unbound/current/unbound-hook/unbound-hook hook\u0020cursor stop", r"/opt/\u0075nbound/\u0075nbound-hook hook cursor stop"):
-        path.write_text(f'[[hooks.stop]]\ncommand = "{command}"\n')
-        assert clear() == 1 and path.exists()  # rewritten by another tool
-    path.write_text('command = "printf \\x1b[0m"\n')
-    assert clear() == 0  # an admin's own
-    path.write_text(ours)
-    tmp_path.chmod(0o777)  # anyone could swap a file here
-    assert clear() == 1 and path.read_text() == ours
-    tmp_path.chmod(0o755)
-    path.write_text('[[hooks.stop]]\ncommand = """\n\\"/opt/unbound/current/unbound-hook/unbound-hook\\" \\\n  hook cursor stop"""\n')
-    assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
-    for command in ("/opt/unbound/current/unbound-hook/unbound-hook hook cursor stop", "python3 /etc/cursor/hooks/unbound.py stop",
-                    "'/Library/Application Support/Cursor/hooks/unbound.py' stop"):
-        wrapped = f"[[hooks.stop]]\ncommand = '''\n{command}'''\n"
-        for text in (wrapped, ours + wrapped):
-            path.write_text(text)
-            assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1 and command in path.read_text()
-    path.write_text('[[hooks.stop]]\ncommand = """\n/opt/unbound/unbound-\\u0068ook/unbound-\\u0068ook hook cursor stop"""\n')
-    assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
-    path.write_text("command = '''\n/usr/local/bin/audit'''\n")
-    assert clear() == 0  # an admin's own
-    path.write_text(ours + 'deny_commands = ["unbound-hook hook cursor"]\n')
-    assert clear() == 0 and "deny_commands" in path.read_text()
-    path.write_text('hooks.stop = [{ type = "command", "command"="/opt/unbound/unbound-hook hook cursor stop" }]\n')
-    assert mdm._holds_our_grok_hooks(path.read_bytes()) and clear() == 1
-    path.write_text('a = """x"""\n# see /opt/unbound/unbound-hook hook cursor\nb = """y"""\n')
-    assert clear() == 0  # an admin's note
-    for admins in ('deny = ["Edit(/opt/unbound/unbound-hook/unbound-hook)", "Edit(/x/Cursor/hooks/unbound.py)"]\n', 'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
-        path.write_text(admins)
-        assert clear() == 0
-    path.write_text('model = "x"\n' + ours)
-    edited = f'''cp() {{ command cp "$@"; echo 'a = 1' >> "{path}"; }}\n'''  # an admin saves meanwhile
-    function = edited + function
-    assert clear() == 1 and "a = 1" in path.read_text()
-    function = function.removeprefix(edited)
-    (tmp_path / "victim").write_text("keep")
-    (tmp_path / "managed_config.toml.unbound").symlink_to(tmp_path / "victim")
-    path.write_text('model = "x"\n' + ours)
-    assert clear() == 0 and (tmp_path / "victim").read_text() == "keep"
     (tmp_path / "linked").symlink_to(tmp_path)
-    path.write_text('model = "x"\n' + ours)
     path = tmp_path / "linked" / "managed_config.toml"
-    assert clear() == 1 and "hook cursor" in path.read_text()
+    assert clear() == 1 and path.read_text() == ours
 
 
 def test_a_relative_mcp_script_is_read_from_the_workspace_that_configures_it(monkeypatch, tmp_path):

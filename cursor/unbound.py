@@ -115,7 +115,6 @@ POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
 AUDIT_LOG_HARD_LIMIT = 1000  # with the unsent turns of other conversations
-AUDIT_LOG_BYTE_LIMIT = 10 * 1024 * 1024  # past this only those still active: every check reads the whole log
 
 # Ensure log directory exists
 try:
@@ -746,7 +745,7 @@ def _read_policy_cache_raw():
         with open(POLICY_CACHE_FILE, 'r', encoding='utf-8') as f:
             cache = json.loads(f.read())
         return cache if isinstance(cache, dict) else None
-    except (ValueError, RecursionError, OSError):  # bad JSON or bad bytes
+    except (ValueError, OSError):  # bad JSON or bad bytes
         return None
 
 
@@ -789,25 +788,25 @@ def _attribution_footer(trace_id=None):
     return '\n\nEnforced by Unbound'
 
 
-_gated_repo_policies = None  # what this run's repo gate read from the cache
-_fresh_repo_policies = None  # fetched by this run and different from those
+_fresh_repo_policies = None  # fetched by this run; a sandbox can keep them out of the cache
 
 
 def get_repo_policies():
     """Repo-scope policies from cache, [] if absent; a stale cache still applies."""
-    global _gated_repo_policies
     if _fresh_repo_policies is not None:
         return _fresh_repo_policies
-    policies = (_read_policy_cache_raw() or {}).get('repo_policies')
-    _gated_repo_policies = policies if isinstance(policies, list) else []
-    return _gated_repo_policies
+    cache = _read_policy_cache_raw()
+    if cache is None:
+        return []
+    policies = cache.get('repo_policies')
+    return policies if isinstance(policies, list) else []
 
 
 def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, repo_policies=None, unbound_attribution_enabled=None, nscurl_enabled=None):
     """Write policy cache to disk. None for any field preserves the prior value.
     last_synced moves only when tools_to_check is written, so a stale tool list still expires."""
     global _fresh_repo_policies
-    if isinstance(repo_policies, list) and repo_policies != _gated_repo_policies:  # another hook may have cached them since
+    if isinstance(repo_policies, list):
         _fresh_repo_policies = repo_policies
     try:
         POLICY_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -818,7 +817,7 @@ def save_policy_cache(tools_to_check=None, policy_check_failure_action=None, rep
         if policy_check_failure_action not in ('allow', 'block'):
             policy_check_failure_action = get_policy_check_failure_action()
         if not isinstance(repo_policies, list):
-            repo_policies = prior.get('repo_policies') if isinstance(prior.get('repo_policies'), list) else []
+            repo_policies = get_repo_policies()
         if not isinstance(unbound_attribution_enabled, bool):
             unbound_attribution_enabled = prior.get('unbound_attribution_enabled') is True
         if not isinstance(nscurl_enabled, bool):
@@ -894,7 +893,7 @@ def load_existing_logs():
                 if line:
                     try:
                         entry = json.loads(line)
-                    except (ValueError, RecursionError):  # also a number too long to read
+                    except ValueError:
                         continue
                     if isinstance(entry, dict) and isinstance(entry.get('event', {}), dict):
                         logs.append(entry)
@@ -905,24 +904,13 @@ def load_existing_logs():
     return logs
 
 
-def _audit_log_size():
-    try:
-        return AUDIT_LOG.stat().st_size
-    except OSError:
-        return 0
-
-
-def save_logs(logs, read_size=None):
-    """Save logs back to agent-audit.log. Swapped in whole, so another hook never reads half of it.
-    With `read_size`, leaves a log that grew since it was read alone; the next trim gets it."""
+def save_logs(logs):
+    """Save logs back to agent-audit.log. Swapped in whole, so another hook never reads half of it."""
     text = ''.join(json.dumps(log) + '\n' for log in logs)
     tmp = AUDIT_LOG.with_name(f'{AUDIT_LOG.name}.{os.getpid()}.tmp')
     try:
         tmp.touch(mode=0o600)
         tmp.write_text(text, encoding='utf-8')
-        if read_size not in (None, _audit_log_size()):
-            tmp.unlink()
-            return
         os.replace(tmp, AUDIT_LOG)
     except OSError:  # Windows refuses while another hook has the log open
         tmp.unlink(missing_ok=True)
@@ -1757,16 +1745,16 @@ def _resolve_tool_use_id(event):
 
 def process_pre_tool_use(event, api_key):
     """preToolUse entry point. The repo gate runs FIRST because _evaluate_pre_tool_use_policies short-circuits for file tools when no policy covers them."""
+    known = get_repo_policies()
     gate = _repo_gate_evaluate(event, event.get('tool_name', ''))
     if gate:
         return _repo_gate_deny_response(gate['repo'], gate.get('trace_id'))
-    return _gate_on_fresh_policies(_evaluate_pre_tool_use_policies(event, api_key), event, event.get('tool_name', ''))
+    return _gate_on_fresh_policies(known, _evaluate_pre_tool_use_policies(event, api_key), event, event.get('tool_name', ''))
 
 
-def _gate_on_fresh_policies(response, event, tool_name, command=''):
-    """Re-run the repo gate when this call, or another hook meanwhile, fetched policies the first run didn't have."""
-    gated = _gated_repo_policies
-    if response.get('permission') == 'deny' or get_repo_policies() == (gated or []):
+def _gate_on_fresh_policies(known, response, event, tool_name, command=''):
+    """Re-run the repo gate when the policy check brought in repo policies the first run didn't have."""
+    if response.get('permission') == 'deny' or get_repo_policies() == known:
         return response
     gate = _repo_gate_evaluate(event, tool_name, command)
     return _repo_gate_deny_response(gate['repo'], gate.get('trace_id')) if gate else response
@@ -3075,15 +3063,6 @@ def _attach_tool_content_hash(metadata):
 # ───────────────────────── end MCP tool risk-scoring section ─────────────────
 
 
-def _with_settings_hash(result, server):
-    """Adds a hash of the server's other settings, such as env and headers, so an approval ends when they change.
-    It covers the values behind any ${VAR}, and stays on the device."""
-    others = {k: v for k, v in server.items() if k not in result}
-    if result and others:
-        result['settingsHash'] = hashlib.sha256(_expand_env(json.dumps(others, sort_keys=True, default=str)).encode('utf-8', 'surrogatepass')).hexdigest()
-    return result
-
-
 def _read_mcp_server_config(server_name, config_path):
     """
     Read an MCP server's config (url, command, args) from a config file.
@@ -3114,7 +3093,7 @@ def _read_mcp_server_config(server_name, config_path):
             result['args'] = server['args']
         if server.get('type'):
             result['type'] = server['type']
-        return _with_settings_hash(result, server) or None
+        return result or None
     except Exception:
         return None
 
@@ -3128,7 +3107,7 @@ def _grok_configured_server(server_name, config_path):
             from pip._vendor import tomli as tomllib
         with open(config_path, 'rb') as f:
             server = tomllib.loads(f.read().decode('utf-8'))['mcp_servers'][server_name]  # an old pip's parser takes only text
-        return _with_settings_hash({k: server[k] for k in ('url', 'command', 'args', 'cwd') if server.get(k)}, server)
+        return {k: server[k] for k in ('url', 'command', 'args', 'cwd') if server.get(k)}
     except ImportError as e:
         log_error(f"MCP servers in {config_path} can't be identified: no TOML parser ({e})")
         return None
@@ -3195,38 +3174,36 @@ def _grok_mcp_server_config(event, server_name):
     return {'url': f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"}, None
 
 
-# The words the gateway masks in its own logs, except in on/off flags like `--no-cookies`. Group 1 stays, group 2 is the secret.
-_MCP_SECRET_NAME = r'(?!-?(?:no|allow|accept)-)(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential|cookie|session|(?<![a-z])(?:pat|pass|passphrase|creds?)(?![a-z])))[\w.-]+'
+# The names and token shapes the gateway masks in its own logs, plus cookies and sessions, but not on/off flags like
+# `--no-cookies`. In each pattern group 1 stays and group 2 is the secret.
+_MCP_SECRET_NAME = r'(?!-?(?:no|allow|accept)-)(?=[\w.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|cred|cookie|session|(?<![a-z])(?:pat|pass|passphrase)(?![a-z])))[\w.-]+'
+# Quoted, or one word with its scheme, or a cookie's `a=1; b=2`.
+_MCP_SECRET_VALUE = r"""("(?:\\.|[^"\\])*"|'[^']*'|(?:(?:bearer|basic|token)\s+)?[^\s"'&;]+(?:;\s*[\w.-]+=[^\s"'&;]+)*)"""
 _MCP_SECRET_FLAG_RE = re.compile(rf'--?{_MCP_SECRET_NAME}', re.I)
-_MCP_LOGIN_RE = re.compile(r'((?:--(?:proxy-)?user(?:name)?=)?[^:=\s]+:)(.+)', re.S)  # curl's `-u name:password`
-_MCP_HEADER_RE = re.compile(r'((?:--(?:proxy-)?header=)?[^:=\s]+:\s*)(.+)', re.I | re.S)
-_MCP_ASSIGNMENT_RE = re.compile(rf'((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=)(.+)', re.I | re.S)
+_MCP_PAIR_FLAG_RE = re.compile(r'-[uUH]|--[\w-]*(?:user(?:name)?|header)')  # `name:secret` follows
+_MCP_WHOLE_RE, _MCP_PAIR_RE = re.compile(r'()(.+)', re.S), re.compile(r'^([^:]+:(?!//)\s*)(.+)', re.S)
+_MCP_ASSIGNMENT_RE = re.compile(rf'^((?:--?[\w-]+=)?{_MCP_SECRET_NAME}=|--[\w-]*(?:user(?:name)?|header)=[^:]+:\s*)(.+)', re.I | re.S)
 _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     r'(://)([^/?#\s]+)(?=@)',
     r'([?&][^=&#\s]+=)([^&#\s"\']+)',
-    *(rf'(?<![\w.-])((?:{_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)|--?{_MCP_SECRET_NAME}\s)\s*{quote})((?:\\.|[^{quote}\\])+)' for quote in '"\''),
-    rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*["\']?(?:(?:bearer|basic|token)\s+)?)([^\s"\'&]+)',
-    rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)([^\s-]\S*)',
-    r'(?<![\w-])([\w-]*cookie:\s*)([^"\'\r\n]+)',
-    *(rf'(?<![\w-])((?:-u|--(?:proxy-)?user(?:name)?[=\s])\s*{quote}[^\s:="\']+:)(?!//)([^{quote}]+)' for quote in '"\''),
-    r'(?<![\w-])((?:-u|--(?:proxy-)?user(?:name)?[=\s])\s*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',  # curl's login, inside a script or joined to its flag
-    r'()(?<![\w/@.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
+    r'(?<![\w-])((?:-u|--[\w-]*user(?:name)?)[=\s]*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',
+    rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*){_MCP_SECRET_VALUE}',
+    rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)(?!-){_MCP_SECRET_VALUE}',
+    r'()(?<![\w@/.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
 
 
 def _mask_mcp_text(text, previous, same_server):
-    """One part of an MCP config without its credentials. A `${VAR}` holds none.
-    A mask that `same_server` refuses is left out; the others still apply."""
+    """One part of an MCP config without its credentials. A `${VAR}` holds none, and a mask that `same_server` refuses is left out."""
     def mask(m):
         return m[0] if re.fullmatch(r'\$\{[\w:]+\}', m[2]) else f'{m[1]}***'
-    script = re.fullmatch(r'-\w*c|/c', previous, re.I)  # the text is a shell command line, not one value
-    after_flag = _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-')
-    whole = after_flag and re.fullmatch(r'()(.*)', text, re.S) or not script and _MCP_ASSIGNMENT_RE.fullmatch(text) or (
-        (previous in ('-H', '--header', '--proxy-header') or text.startswith(('--header=', '--proxy-header='))) and _MCP_HEADER_RE.fullmatch(text)) or (
-        (previous in ('-u', '-U', '--user', '--username', '--proxy-user') or text.startswith(('--user=', '--username=', '--proxy-user='))) and _MCP_LOGIN_RE.fullmatch(text))
-    if whole and same_server(mask(whole)):
-        return mask(whole)
-    for pattern in _MCP_SECRET_RES:
+    whole = _MCP_ASSIGNMENT_RE  # the argument is one value, so all of it goes
+    if _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-'):
+        whole = _MCP_WHOLE_RE
+    elif _MCP_PAIR_FLAG_RE.fullmatch(previous):
+        whole = _MCP_PAIR_RE
+    is_script = re.fullmatch(r'-\w*c|/c', previous, re.I)
+    for pattern in _MCP_SECRET_RES if is_script else [whole, *_MCP_SECRET_RES]:
         masked = pattern.sub(mask, text)
         if masked != text and same_server(masked):
             text = masked
@@ -3269,12 +3246,13 @@ def _cursor_mcp_server_config(event, server_name):
 
 def process_pre_tool_use_execution(event, api_key, tool_name, command, mcp_server=None, mcp_tool=None):
     """beforeShellExecution / beforeMCPExecution entry point; the gate runs first and applies to the shell event only, an MCP call names no local path to resolve."""
+    known = get_repo_policies()
     gate = _repo_gate_evaluate(event, tool_name, command)
     if gate:
         return _repo_gate_deny_response(gate['repo'], gate.get('trace_id'))
     response = _evaluate_pre_tool_use_execution_policies(
         event, api_key, tool_name, command, mcp_server=mcp_server, mcp_tool=mcp_tool)
-    return _gate_on_fresh_policies(response, event, tool_name, command)
+    return _gate_on_fresh_policies(known, response, event, tool_name, command)
 
 
 def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command, mcp_server=None, mcp_tool=None):
@@ -3291,7 +3269,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
     )
 
     # Build metadata with the raw event, inject mcp fields if present
-    metadata, root, launch_state = dict(event), None, None
+    metadata, root, approved_cfg = dict(event), None, None
     _attach_installed_skill_facts(metadata, event)
     if _in_grok_cli() and tool_name == 'Shell' and not metadata.get('cwd'):  # empty when the call names no folder
         metadata['cwd'] = next(iter(event.get('workspace_roots') or []), '')
@@ -3303,15 +3281,10 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
 
         server_cfg, root = _cursor_mcp_server_config(event, mcp_server)
         if server_cfg:
-            settings_hash = server_cfg.pop('settingsHash', None)
             # Cursor sends no cwd on MCP events; a relative script resolves against its workspace.
             folder = root if _in_grok_cli() and root else metadata.get('cwd') or root
-            # Hashed from the expanded path. The config keeps its own scriptHash, which policies match on.
-            args = server_cfg.get('args')
-            launch = [_expand_env(part) if isinstance(part, str) else part
-                      for part in (server_cfg.get('command'), *(args if isinstance(args, list) else [args]))]
-            launch_state = [settings_hash, launch, _compute_script_hash(launch[0], launch[1:], folder)]
             metadata['mcp_server_config'] = _augment_script_hash(server_cfg, folder)
+            approved_cfg = dict(metadata['mcp_server_config'])  # without the tool hash, which a scan can add before the retry
 
     if mcp_tool is not None:
         metadata['mcp_tool'] = mcp_tool
@@ -3327,7 +3300,7 @@ def _evaluate_pre_tool_use_execution_policies(event, api_key, tool_name, command
         metadata['mcp_server_config'] = _mask_mcp_config(launch_cfg, mcp_server)
     approval_key = _approval_key(event, tool_name, mcp_server, server, [metadata.get('cwd'), root],
                                  command if mcp_server is None else _sorted_json(command),
-                                 launch_state)  # and its exact arguments, script and settings, which can change meanwhile
+                                 approved_cfg)
     marker_data = _approval_retry_marker(approval_key)
 
     request_body = {
@@ -10984,7 +10957,7 @@ def cleanup_old_logs():
     conversation and the turns from the last day that may not have been sent yet, up to AUDIT_LOG_HARD_LIMIT.
     """
     
-    size, logs = _audit_log_size(), load_existing_logs()
+    logs = load_existing_logs()
 
     if len(logs) <= AUDIT_LOG_TOTAL_LIMIT:
         return
@@ -10996,15 +10969,13 @@ def cleanup_old_logs():
         # A turn that stopped just now may still be waiting for its own hook to send it.
         sent = {_turn_of(log) for log in logs
                 if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}
-        # A running turn can be silent for as long as an approval may take.
-        window = APPROVAL_TIMEOUT if size > AUDIT_LOG_BYTE_LIMIT else 24 * 3600
-        unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, window)} - sent
+        unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, 24 * 3600)} - sent
         recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
         recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
         kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]
-        save_logs(kept_logs[-AUDIT_LOG_HARD_LIMIT:], size)
+        save_logs(kept_logs[-AUDIT_LOG_HARD_LIMIT:])
     elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
-        save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:], size)
+        save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])
 
 
 def process_stop_event(generation_id, api_key=None):
@@ -11444,7 +11415,6 @@ def main():
         _sync_skills_once(api_key)
         return
     
-    event = None
     try:
         # Read JSON from stdin
         input_data = sys.stdin.read().strip()
@@ -11564,10 +11534,10 @@ def main():
         # Handle interrupted requests (new generation in same conversation)
         if hook_event_name == 'beforeSubmitPrompt' and conversation_id and generation_id:
             with _audit_log_lock() as held:
-                size, logs = _audit_log_size(), load_existing_logs()
+                logs = load_existing_logs()
                 cleaned_logs = cleanup_interrupted_requests(logs, conversation_id, generation_id)
                 if held and len(cleaned_logs) < len(logs):
-                    save_logs(cleaned_logs, size)
+                    save_logs(cleaned_logs)
                 if held and _in_grok_cli():  # a cancelled turn sends no stop, so nothing else would trim it
                     cleanup_old_logs()
         
@@ -11585,13 +11555,6 @@ def main():
     except Exception as e:
         # Log errors but still output {} to not break Cursor
         log_error(f"Exception in main: {str(e)}", 'general')
-        # Too deeply nested, or a number too long, to read or send: the policy check never got it.
-        checked = not isinstance(event, dict) or event.get('hook_event_name') in ('preToolUse', 'beforeShellExecution', 'beforeMCPExecution', 'beforeReadFile')
-        unreadable = isinstance(e, (RecursionError, ValueError)) and not isinstance(e, UnicodeError)
-        if checked and unreadable and get_policy_check_failure_action() == 'block':
-            response = _gateway_unreachable_response()
-            _emit(json.dumps(response))
-            handle_deny_and_exit(response)
         try:
             print("{}", file=sys.stderr)
             print(f"Error: {redact_secrets(str(e), _cached_api_key)}", file=sys.stderr)
