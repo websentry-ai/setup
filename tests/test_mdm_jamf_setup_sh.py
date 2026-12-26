@@ -30,6 +30,8 @@ def _script(prefix: Path) -> str:
     text = (REPO / "mdm/jamf-setup.sh").read_text()
     assert text.count('PREFIX="/opt/unbound"\n') == 1
     text = text.replace('PREFIX="/opt/unbound"\n', f'PREFIX="{prefix}"\n')
+    assert text.count("/etc/grok/managed_config.toml") == 1
+    text = text.replace("/etc/grok/managed_config.toml", f"{prefix}-grok.toml")
     assert text.count("[[ $EUID -eq 0 ]]") == 1
     return text.replace("[[ $EUID -eq 0 ]]", "[[ 0 -eq 0 ]]")
 
@@ -236,3 +238,12 @@ def test_report_url_is_normalized_like_setup(sandbox, backend, expected):
     [call] = sandbox.curl_calls()
     assert f"{expected}/api/v1/automations/mdm/install-report/" in call
     assert argv[argv.index("--backend-url") + 1] == backend
+
+
+def test_a_clear_that_keeps_the_runtime_still_stops_the_daemon(tmp_path):
+    sandbox = Sandbox(tmp_path)
+    _write_exec(sandbox.bin / "launchctl", '#!/bin/bash\necho "$1" >> "$SANDBOX/launchctl.log"\n')
+    Path(f"{sandbox.prefix}-grok.toml").write_text("# >>> unbound cursor hooks\n")  # its end is missing
+    result = sandbox.run(*jamf("K", "", "", "", "clear"))
+    assert result.returncode == 1 and sandbox.prefix.exists()
+    assert "bootout" in (tmp_path / "launchctl.log").read_text()

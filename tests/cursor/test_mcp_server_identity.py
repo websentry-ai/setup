@@ -36,7 +36,7 @@ class CursorMcpIdentity(unittest.TestCase):
             patch.object(unbound, "load_policy_cache", lambda: {"tools_to_check": [], "ts": 0}),
             patch.object(unbound, "is_cache_stale", lambda c: False),
             patch.object(unbound, "get_recent_user_prompts_for_session", lambda *a, **k: []),
-            patch.object(unbound, "_is_approval_retry", lambda *a, **k: False),
+            patch.object(unbound, "_approval_retry_marker", lambda *a, **k: None),
             patch.object(unbound, "build_account_identity", lambda *a, **k: {}),
             patch.object(unbound, "report_error_to_gateway", lambda *a, **k: None),
             patch.object(unbound, "_dispatch_mcp_server_scan", lambda *a, **k: None),

@@ -6,6 +6,7 @@
 set -euo pipefail
 
 PREFIX="/opt/unbound"
+GROK_CONFIG="/etc/grok/managed_config.toml"
 PKG_ID="ai.getunbound.runtime"
 DAEMON_LABEL="ai.getunbound.discovery"
 HOOK="$PREFIX/current/unbound-hook/unbound-hook"
@@ -88,6 +89,32 @@ clear_with_binary() {
   run_with_timeout 300 "$1" clear
 }
 
+# Grok keeps running our entries after the binary they call is gone, so take them out without it.
+# Fails when they are still there, or could be, escaped. Same markers as cursor/mdm/setup.py.
+remove_grok_block() {
+  local f="$1" before rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^([^#]*[[:space:],{])?["'\'']?command["'\'']?[[:space:]]*=.*(cursor/hooks/unbound\.py|(unbound-hook|\\[uUx]).*hook.*cursor)'
+  # Ours can also be wrapped over lines by another tool, which only a TOML parser could take out.
+  local quotes="(\"{3}|'{3})"
+  has_ours() {
+    [[ -f "$f" ]] && { grep -qiE "$ours" "$f" || grep -vE '^[[:space:]]*#' "$f" | tr '\n' ' ' | grep -iE "command[\"']?[[:space:]]*=[[:space:]]*$quotes.*(cursor/hooks/unbound\.py|unbound-hook.*hook +cursor|\\\\[uUx].*hook +cursor).*$quotes" >/dev/null; }
+  }
+  has_ours || return 0
+  [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1
+  # Someone else who can write to the folder could swap the copy below for a link.
+  [[ -n "$(find "${f%/*}" -maxdepth 0 -user "$(id -u)" ! -perm -020 ! -perm -002)" ]] || return 1
+  before="$(cat "$f")" || return 1
+  rest="$(awk '/^# >>> unbound cursor hooks \(written by Unbound setup; edits here are replaced\)\r?$/{s=1;b++} !s{print} /^# <<< unbound cursor hooks\r?$/{s=0;e++} END{exit !(b==1 && e==1 && !s)}' <<<"$before")" || return 1
+  # Through a copy, so a failed write leaves the admin's file whole, and not over an edit made meanwhile.
+  tmp="$(mktemp "$f.XXXXXX")" || return 1
+  { cp -p "$f" "$tmp" && printf '%s\n' "$rest" > "$tmp" && [[ "$(cat "$f")" == "$before" ]]; } || { rm -f "$tmp"; return 1; }
+  if [[ "$rest" == *[![:space:]]* ]]; then
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+  else
+    rm -f "$tmp" "$f" || return 1
+  fi
+  ! has_ours
+}
+
 # Each slot accepts generic booleans plus only its own token.
 is_clear_token()        { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|clear|--clear) return 0;; *) return 1;; esac; }
 is_backfill_token()     { case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|backfill|--backfill) return 0;; *) return 1;; esac; }
@@ -106,6 +133,11 @@ if is_clear_token "${8:-}"; then
   fi
   launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true
   rm -f "/Library/LaunchDaemons/${DAEMON_LABEL}.plist" /etc/newsyslog.d/ai.getunbound.conf
+  # Also after a successful clear: an older binary doesn't know about this block.
+  if ! remove_grok_block "$GROK_CONFIG"; then
+    echo "Unbound's hooks may still be in $GROK_CONFIG; keeping the runtime they call" >&2
+    exit 1
+  fi
   rm -rf "$PREFIX"
   pkgutil --forget "$PKG_ID" >/dev/null 2>&1 || true
   echo "UNBOUND_CLEAR_OK"
