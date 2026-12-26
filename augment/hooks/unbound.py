@@ -3201,6 +3201,7 @@ def _git_branch(root: Optional[str]) -> Optional[str]:
 # Canonical (post-AUGMENT_TOOL_FAMILY) tool names whose input carries a file
 # path — used for per-tool-call project attribution on the Stop exchange.
 _FILE_TOOLS = {'Read', 'Write', 'Edit', 'Delete'}
+_WRITE_TOOLS = {'Write', 'Edit', 'Delete'}
 
 _WINDOWS_PATHS = os.name == 'nt'
 # C:\x, C:/x, or a \\server\share path.
@@ -10132,6 +10133,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
     cwd = event.get('cwd')
     shell_dir = cwd
     root_projects = {}
+    last_write = None
     # Every call's input, so a turn that names an ssh config makes no ssh lookups. Augment kills its Stop hook at 10 s,
     # so the lookups get 3 s of it and the turn is still built and sent.
     transfer_state = {'budget': 3.0, 'turn_text': _transfer_turn_text(
@@ -10154,6 +10156,8 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
             shaped['project'] = tool_project
             shaped['git_branch'] = tool_branch
             shaped['git_host'] = tool_host
+            if shaped.get('tool_name') in _WRITE_TOOLS and tool_project:
+                last_write = (tool_project, tool_branch, tool_host)
             if shaped.get('tool_name') == 'Bash' and isinstance(shaped.get('tool_input'), dict):
                 # A launch-process is a new process in its own cwd, relative to the workspace root; no cd carries over.
                 call_cwd = (ev.get('tool_input') or {}).get('cwd') if isinstance(ev.get('tool_input'), dict) else None
@@ -10230,6 +10234,10 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         model = _augment_model(event, session_id)
 
     turn_project, turn_host = _get_project_host(cwd)
+    turn_branch = _git_branch(cwd) if turn_project else None
+    if not turn_project and last_write:
+        # WEB-7793: cwd is not a repo, so tag the turn with the repo its last write hit.
+        turn_project, turn_branch, turn_host = last_write
     return {
         'conversation_id': session_id or 'unknown',
         'model': model,
@@ -10239,7 +10247,7 @@ def build_llm_exchange(event: Dict, post_tool_events: List[Dict], model: Optiona
         # Turn-level fallback: rows without a per-call project (the user
         # prompt row, or tool-less turns) inherit the session cwd's repo.
         'project': turn_project,
-        'git_branch': _git_branch(cwd) if turn_project else None,
+        'git_branch': turn_branch,
         'git_host': turn_host,
         'account_identity': build_account_identity(event, probe=True),
     }
