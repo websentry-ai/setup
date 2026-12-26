@@ -1903,7 +1903,7 @@ def test_a_python_era_copilot_hook_behind_a_locked_folder_is_tampered(env, monke
     # One report: why setup deferred, carrying the tamper it found (WEB-6392).
     assert _states(env, "copilot") == ["tampered"]
     [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
-    assert (report["status"], report["reason"]) == ("deferred", "hook install failed for all users")
+    assert (report["status"], report["reason"]) == ("deferred", "hook install failed for all users (read_only_folder)")
 
 
 def test_copilot_failing_for_one_of_two_users_is_deferred_not_configured(env, monkeypatch):
@@ -1913,15 +1913,164 @@ def test_copilot_failing_for_one_of_two_users_is_deferred_not_configured(env, mo
     monkeypatch.setattr(env["modules"]["copilot"], "get_all_user_homes",
                         lambda: [(ME, env["home"]), (ME, second)])
     monkeypatch.setattr(setup_cmd, "_tool_installed", lambda tool, homes: True)
-    real_install = setup_cmd._install_copilot_hooks_for_user
-    monkeypatch.setattr(setup_cmd, "_install_copilot_hooks_for_user",
-                        lambda m, u, home: False if home == second else real_install(m, u, home))
+    (second / ".copilot").write_text("")  # a file where the folder goes
 
     setup_cmd.run(["--api-key", "admin-key"])
 
     [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
     assert (report["status"], report["reason"]) == (
-        "deferred", "Installed Copilot hooks for 1 of 2 user(s) — 1 failed")
+        "deferred", "Installed Copilot hooks for 1 of 2 user(s) — 1 failed (not_a_folder)")
+
+
+# WEB-7754: a failed per-user install says why, as one fixed word after the reason the backend already stores.
+
+def _copilot_reason(env):
+    [report] = [k for a, k in env["notified"] if a[1] == "copilot"]
+    assert report["status"] == "deferred"
+    return report["reason"]
+
+
+def _forking_run_as_user(monkeypatch, m):
+    """The module's real fork-and-drop helper (fn raising: None, as on a Mac), minus the drop, which needs root."""
+    import importlib.util
+    from unbound_hook._resources import mdm_setup_source_path
+    spec = importlib.util.spec_from_file_location("_fresh_copilot_mdm", str(mdm_setup_source_path("copilot")))
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    monkeypatch.setattr(fresh, "_become_user", lambda info: None)
+    monkeypatch.setattr(m, "_run_as_user", fresh._run_as_user)
+
+
+_POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="the install forks only on POSIX")
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("blocker", [".copilot", ".copilot/hooks"])
+def test_copilot_hooks_folder_that_is_a_file_reports_not_a_folder(env, monkeypatch, blocker):
+    _forking_run_as_user(monkeypatch, env["modules"]["copilot"])
+    path = env["home"] / blocker
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    setup_cmd.run(["--api-key", "admin-key", "--tools", "copilot"])
+    assert _copilot_reason(env) == "hook install failed for all users (not_a_folder)"
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="root writes through any mode")
+def test_copilot_hooks_folder_the_user_cannot_write_reports_read_only_folder(env, monkeypatch):
+    _forking_run_as_user(monkeypatch, env["modules"]["copilot"])
+    hooks_dir = env["home"] / ".copilot" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    hooks_dir.chmod(0o555)
+    try:
+        setup_cmd.run(["--api-key", "admin-key", "--tools", "copilot"])
+    finally:
+        hooks_dir.chmod(0o755)
+    assert _copilot_reason(env) == "hook install failed for all users (read_only_folder)"
+
+
+@_POSIX_ONLY
+def test_copilot_install_denied_in_a_writable_folder_reports_permission_denied(env, monkeypatch):
+    """An ACL or a sandbox refuses the write though the mode allows it."""
+    import errno
+    _forking_run_as_user(monkeypatch, env["modules"]["copilot"])
+
+    def _denied(path, data, mode):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(setup_cmd, "_replace_user_file", _denied)
+    setup_cmd.run(["--api-key", "admin-key", "--tools", "copilot"])
+    assert _copilot_reason(env) == "hook install failed for all users (permission_denied)"
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="BSD file flags (macOS chflags uchg)")
+@pytest.mark.parametrize("locked", ["folder", "file"])
+def test_copilot_hooks_locked_with_uchg_reports_immutable_flag(env, monkeypatch, locked):
+    import stat
+    _forking_run_as_user(monkeypatch, env["modules"]["copilot"])
+    hooks_file = _copilot_file(env["home"])
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text("{}")
+    target = hooks_file.parent if locked == "folder" else hooks_file
+    try:
+        os.chflags(target, stat.UF_IMMUTABLE)
+    except OSError as e:
+        pytest.skip(f"this filesystem keeps no flags: {e}")
+    try:
+        setup_cmd.run(["--api-key", "admin-key", "--tools", "copilot"])
+    finally:
+        os.chflags(target, 0)
+    assert _copilot_reason(env) == "hook install failed for all users (immutable_flag)"
+
+
+@_POSIX_ONLY
+def test_copilot_hooks_folder_owned_by_someone_else_reports_owner_mismatch(env, monkeypatch):
+    """Only root can hand a folder to another user, so the user the check runs as is the one made to differ."""
+    import errno
+    hooks_dir = env["home"] / ".copilot" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    hooks_dir.chmod(0o555)
+    owner = os.stat(hooks_dir).st_uid
+    monkeypatch.setattr(setup_cmd.os, "geteuid", lambda: owner + 1)
+    try:
+        why = setup_cmd._install_failure(PermissionError(errno.EACCES, "Permission denied"),
+                                         hooks_dir / "unbound.json", env["home"])
+    finally:
+        hooks_dir.chmod(0o755)
+    assert why == "owner_mismatch"
+
+
+@_POSIX_ONLY
+def test_copilot_install_the_user_pauses_reports_timeout(env, monkeypatch):
+    import time
+    _forking_run_as_user(monkeypatch, env["modules"]["copilot"])
+    monkeypatch.setattr(setup_cmd, "_USER_CHECK_TIMEOUT", 0.5)
+    real_replace = setup_cmd._replace_user_file
+    monkeypatch.setattr(setup_cmd, "_replace_user_file",
+                        lambda path, data, mode: time.sleep(30) if path.name == "unbound.json"
+                        else real_replace(path, data, mode))
+    started = time.monotonic()
+    setup_cmd.run(["--api-key", "admin-key", "--tools", "copilot"])
+    assert time.monotonic() - started < 20
+    assert _copilot_reason(env) == "hook install failed for all users (timeout)"
+
+
+@_POSIX_ONLY
+def test_copilot_install_that_fails_any_other_way_reports_other(env, monkeypatch):
+    import errno
+    _forking_run_as_user(monkeypatch, env["modules"]["copilot"])
+
+    def _full(path, data, mode):
+        raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+    monkeypatch.setattr(setup_cmd, "_replace_user_file", _full)
+    setup_cmd.run(["--api-key", "admin-key", "--tools", "copilot"])
+    assert _copilot_reason(env) == "hook install failed for all users (other)"
+
+
+@_POSIX_ONLY
+def test_copilot_failure_reason_never_carries_a_path_or_user_name(env, monkeypatch):
+    """The category is all that leaves the device: no home path, user name or error text."""
+    import errno
+    _forking_run_as_user(monkeypatch, env["modules"]["copilot"])
+
+    def _denied(path, data, mode):
+        raise PermissionError(errno.EACCES, f"denied for {ME}", str(path))
+
+    monkeypatch.setattr(setup_cmd, "_replace_user_file", _denied)
+    setup_cmd.run(["--api-key", "admin-key", "--tools", "copilot"])
+    reason = _copilot_reason(env)
+    assert reason == "hook install failed for all users (permission_denied)"
+    assert str(env["home"]) not in reason and "denied for" not in reason
+
+
+@_POSIX_ONLY
+def test_antigravity_install_failure_reports_why_too(env, monkeypatch):
+    """The same per-user install helper, so the same reason text and categories."""
+    _forking_run_as_user(monkeypatch, env["modules"]["antigravity"])
+    (env["home"] / ".gemini").write_text("")
+    setup_cmd.run(["--api-key", "admin-key", "--tools", "antigravity"])
+    [report] = [k for a, k in env["notified"] if a[1] == "antigravity"]
+    assert (report["status"], report["reason"]) == ("deferred", "hook install failed for all users (not_a_folder)")
 
 
 @pytest.mark.parametrize("tool", ["claude-code", "augment_code"])
