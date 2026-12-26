@@ -339,6 +339,13 @@ jobs:
             ./.build-venv/bin/pyinstaller --noconfirm --distpath dist --workpath build \
             packaging/unbound-discovery.spec
 
+      # Before the parity gate, whose runs would otherwise write timestamp-checked bytecode that packaging then makes stale.
+      - name: Compile vendored hook modules
+        run: |
+          set -euo pipefail
+          source packaging/versions.env
+          ./packaging/scripts/compile-vendored.sh dist/unbound-hook "$PYTHON_BIN"
+
       - name: Lipo gate (every Mach-O universal2)
         run: ./packaging/scripts/lipo-gate.sh dist/unbound-hook dist/unbound-discovery
 
