@@ -12272,6 +12272,10 @@ def build_llm_exchange(events: List[Dict], stop_assistant_message: Optional[str]
             if 'content' in tool_response and 'content' in tool_input:
                 if tool_response['content'] == tool_input['content']:
                     tool_response = {k: v for k, v in tool_response.items() if k != 'content'}
+            # File tools report whole-file copies: Write/Edit's file before, NotebookEdit's notebook before and after.
+            if tool_name in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit') and isinstance(tool_response, dict):
+                tool_response = {k: v for k, v in tool_response.items()
+                                 if k not in ('originalFile', 'originalFileContents', 'original_file', 'updated_file')}
 
             # Attribute this tool call to the repo it worked in (file path /
             # Bash cwd tracking); rides on the tool_use entry so the backend

@@ -148,6 +148,24 @@ class BackfillCallRepositoryTestCase(unittest.TestCase):
                 self.assertEqual(self._marks(sessions, "big"), ["acme/web"] * 6)
                 self.assertTrue(all(len(json.dumps(s)) <= tight for s in big), [len(json.dumps(s)) for s in big])
 
+    def test_whole_file_copies_in_tool_results_never_leave_the_device(self):
+        copies = {k: "OLD-FILE" for k in ("originalFile", "originalFileContents", "original_file", "updated_file")}
+        results = [{**copies, "filePath": "a.py", "structuredPatch": []}, "Error: denied", None, ["text"]]
+        for sid, pad in (("copies", 0), ("copies-big", 2500)):  # read whole, and a slice at a time
+            path = self.home / ".claude" / "projects" / "p" / f"{sid}.jsonl"
+            _transcript(path, sid, [_call(n, self.web, "Bash", {"command": "ls"}, pad=pad) for n in range(4)])
+            with path.open("a") as f:
+                f.writelines(json.dumps({"type": "user", "sessionId": sid, "timestamp": _at(9), "toolUseResult": r,
+                                         "message": {"role": "user", "content": []}}) + "\n" for r in results)
+        for up in (setup, mdm):
+            with self.subTest(uploader=up.__name__):
+                sessions, _ = self._run(up)
+                self.assertNotIn("OLD-FILE", json.dumps(sessions))
+                for sid in ("copies", "copies-big"):
+                    self.assertEqual([e["toolUseResult"] for s in sessions if s["session_id"] == sid
+                                      for e in s["entries"] if "toolUseResult" in e],
+                                     [{"filePath": "a.py", "structuredPatch": []}, *results[1:]])
+
     def test_a_cd_carries_to_the_next_call_on_the_same_line(self):
         self._install_hook()
         for up in (setup, mdm):

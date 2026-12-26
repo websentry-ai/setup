@@ -1916,6 +1916,14 @@ def _backfill_mark_repositories(entry) -> None:
             block['unbound_project'] = project
 
 
+def _backfill_drop_file_copies(entry) -> None:
+    """Drop the whole-file copies a file tool's result carries, as the live hook does."""
+    result = entry.get('toolUseResult') if isinstance(entry, dict) else None
+    if isinstance(result, dict):
+        entry['toolUseResult'] = {k: v for k, v in result.items()
+                                  if k not in ('originalFile', 'originalFileContents', 'original_file', 'updated_file')}
+
+
 def _backfill_unmark(entries) -> bool:
     """Drop the repository marks from these lines; whether any were there."""
     dropped = False
@@ -1948,6 +1956,7 @@ def _backfill_collect_session(transcript_path: Path) -> Optional[Dict]:
                 except (json.JSONDecodeError, RecursionError):
                     continue
                 _backfill_mark_repositories(entry)
+                _backfill_drop_file_copies(entry)
                 entries.append(entry)
                 if not session_id:
                     sid = entry.get('sessionId') or entry.get('session_id')
@@ -2370,6 +2379,7 @@ def _backfill_exchanges(f, offset: int, max_bytes: int):
             continue
         # Before its size is counted, so a slice still fits with the marks it carries.
         _backfill_mark_repositories(entry)
+        _backfill_drop_file_copies(entry)
         starts = _backfill_is_exchange_start(entry)
         if starts and exchange is not None:
             exchange['end'] = at
