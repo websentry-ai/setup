@@ -70,8 +70,8 @@ APPROVAL_TIMEOUT = 4 * 60 * 60
 # Antigravity blocks the tool when a PreToolUse hook times out, so one 12s attempt
 # must finish well inside the hook timeout and still fail open.
 PRETOOL_CURL_TIMEOUT = 12
-# A check is sent once, so curl is asked too when nscurl has not answered by now.
-NSCURL_CHECK_PATIENCE = 9
+# curl is asked too when nscurl has not answered by now, early enough to wait out the gateway's ~8s classifier.
+NSCURL_CHECK_PATIENCE = 3
 
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'

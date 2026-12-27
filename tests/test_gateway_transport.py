@@ -577,6 +577,7 @@ def test_a_check_slow_on_nscurl_takes_the_first_answer_of_the_two(hook, monkeypa
     """A slow deny still counts, and curl asks again within the same time limit."""
     if not hook.checks_once:
         pytest.skip("curl gets the second attempt")
+    assert hook.module.PRETOOL_CURL_TIMEOUT - hook.module.NSCURL_CHECK_PATIENCE >= 9  # the classifier takes about 8
     monkeypatch.setattr(hook.module, "NSCURL_CHECK_PATIENCE", 0.5)
     now, limits, run = [1000.0], [], hook.module.subprocess.run
     curl_asked, over = threading.Event(), threading.Event()
