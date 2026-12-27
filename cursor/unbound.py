@@ -405,7 +405,9 @@ def _skill_sync_with_nscurl(url, api_key, payload):
     try:
         if _nscurl_usable(url):
             result = _post_with_nscurl(url, api_key, json.dumps(payload).encode(), SKILLS_SYNC_TIMEOUT_SECONDS)
-            if result and result.returncode == 0 and isinstance(json.loads(result.stdout), dict):
+            # One over the size limit goes back unparsed, and the caller refuses it.
+            if result and result.returncode == 0 and (
+                    len(result.stdout) > 4 * 1024 * 1024 or isinstance(json.loads(result.stdout), dict)):
                 return result
     except Exception:
         pass

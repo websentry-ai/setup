@@ -493,12 +493,16 @@ def test_a_skill_sync_uses_it_and_falls_back_to_curl(hook, first):
     assert os.listdir(hook.state) == ["paused"]
 
 
-def test_a_skill_plan_over_4_mb_is_refused(hook):
+def test_a_skill_plan_over_4_mb_is_refused_unparsed(hook, monkeypatch):
     if not hasattr(hook.module, "_skill_sync_with_nscurl"):
         pytest.skip("syncs no skills, or sends them as every other request")
-    hook.replies[:] = [nscurl_reply(b'{"install": [], "remove": [], "x": "' + b"y" * 4 * 1024 * 1024 + b'"}')]
+    parsed, loads = [], json.loads
+    monkeypatch.setattr(hook.module.json, "loads", lambda text, **kwargs: parsed.append(len(text)) or loads(text, **kwargs))
+    plan = b'{"install": [], "remove": [], "x": "' + b"y" * 4 * 1024 * 1024 + b'"}'
+    hook.replies[:] = [nscurl_reply(plan, headers=b"Content-Length: %d\n" % len(plan))]
     assert hook.module._request_skill_sync("key", {}) is None
     assert hook.clients() == ["nscurl"]
+    assert max(parsed, default=0) < 4 * 1024 * 1024
 
 
 @pytest.mark.parametrize("reply, clients, logged", [
