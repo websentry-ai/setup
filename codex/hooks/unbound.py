@@ -17,6 +17,7 @@ import threading
 import shutil
 import base64
 import platform
+import plistlib
 import uuid
 from urllib.parse import unquote, urlparse
 
@@ -384,6 +385,19 @@ def _curl_config_value(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
+def _skill_sync_with_nscurl(url, api_key, payload):
+    """None when curl should send it. A sync is safe to repeat, so that is after any failure."""
+    try:
+        if _nscurl_usable(url):
+            result = _post_with_nscurl(
+                url, api_key, json.dumps(payload).encode(), SKILLS_SYNC_TIMEOUT_SECONDS, key_in_file=True)
+            if result and result.returncode == 0:
+                return result
+    except Exception:
+        pass
+    return None
+
+
 def _request_skill_sync(api_key, payload):
     # Header and body go in a curl config on stdin, so the key never shows in the process list.
     config = (
@@ -391,10 +405,11 @@ def _request_skill_sync(api_key, payload):
         'header = "Content-Type: application/json"\n'
         'data-binary = ' + _curl_config_value(json.dumps(payload)) + '\n'
     )
+    url = f'{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync'
     try:
-        result = subprocess.run(
+        result = _skill_sync_with_nscurl(url, api_key, payload) or subprocess.run(
             ['curl', '-fsS', '--max-filesize', str(4 * 1024 * 1024 + 1), '-K', '-',
-             '--', f'{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync'],
+             '--', url],
             input=config.encode('utf-8'), capture_output=True,
             timeout=SKILLS_SYNC_TIMEOUT_SECONDS,
             # The sync child is detached with no console, so curl.exe would open its own window.
@@ -1091,6 +1106,25 @@ def _post_with_curl(url: str, api_key: str, body: bytes, timeout: int) -> subpro
     )
 
 
+def _nscurl_key_config(api_key: str) -> bytes:
+    """An nscurl configuration that adds the auth header. nscurl reads no header file, and its argv is world-readable.
+    The other settings are nscurl's own defaults, which a configuration without them would turn off."""
+    uid = plistlib.UID
+    return plistlib.dumps({
+        '$version': 100000, '$archiver': 'NSKeyedArchiver', '$top': {'root': uid(1)},
+        '$objects': [
+            '$null',
+            {'$class': uid(6), 'HTTPAdditionalHeaders': uid(2), 'TLSMinimumSupportedProtocol': 8,
+             'HTTPMaximumConnectionsPerHost': 6, 'timeoutIntervalForRequest': 60.0,
+             'allowsCellularAccess': True, 'allowsConstrainedNetworkAccess': True, '_allowsVirtualInterfaces': True,
+             '_allowsTLSSessionResumption': True, '_allowsTLSFallback': True, 'usesClassicLoadingMode': True},
+            {'$class': uid(5), 'NS.keys': [uid(3)], 'NS.objects': [uid(4)]},
+            'Authorization', f'Bearer {api_key}',
+            {'$classname': 'NSDictionary', '$classes': ['NSDictionary', 'NSObject']},
+            {'$classname': 'NSURLSessionConfiguration', '$classes': ['NSURLSessionConfiguration', 'NSObject']},
+        ]}, fmt=plistlib.FMT_BINARY)
+
+
 def _remove_leftover_bodies() -> None:
     """Request bodies left on disk by hooks killed mid-send; no send lasts this long."""
     for name in os.listdir(NSCURL_DIR):
@@ -1102,7 +1136,8 @@ def _remove_leftover_bodies() -> None:
             continue
 
 
-def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Optional[subprocess.CompletedProcess]:
+def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float,
+                      key_in_file: bool = False) -> Optional[subprocess.CompletedProcess]:
     """None when nothing was sent, so curl should take over at once.
     A request that may have arrived comes back with curl's own exit code, so it counts as an attempt."""
     try:
@@ -1112,7 +1147,13 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
         fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
     except OSError:
         return None
+    key_path = body_path + '-key'  # the same prefix, so a killed hook's key is removed with its body
+    auth = ["-H", f"Authorization: Bearer {api_key}"]
     try:
+        if key_in_file:
+            auth = ["--effective-configuration-read", key_path]
+            with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as key_file:
+                key_file.write(_nscurl_key_config(api_key))
         # A private file: nscurl cuts a body on stdin at 64 KB.
         with os.fdopen(fd, 'wb') as body_file:
             body_file.write(body)
@@ -1120,7 +1161,7 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
         result = subprocess.run(
             [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(max(1, round(timeout))),
              "-M", "POST", "-T", body_path,
-             "-H", f"Authorization: Bearer {api_key}",
+             *auth,
              "-H", "Content-Type: application/json",
              # As curl asks. nscurl can print nothing at all of a compressed reply that was cut off.
              "-H", "Accept-Encoding: identity", url],
@@ -1130,10 +1171,11 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
     except OSError:
         return None
     finally:
-        try:
-            os.unlink(body_path)
-        except OSError:  # never at the cost of the reply; a later send removes it
-            pass
+        for path in (key_path, body_path):
+            try:
+                os.unlink(path)
+            except OSError:  # never at the cost of the reply; a later send removes it
+                pass
 
     def outcome(code: int, stdout: bytes = b'', stderr: bytes = b'') -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess([NSCURL_PATH], code, stdout, stderr)
@@ -1143,7 +1185,8 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
     head, *rest = re.split(rb'\r?\n\r?\n', reply, maxsplit=1)
     status = re.match(rb'HTTP/\S+ (\d{3})', head)
     if not status:
-        return None if NSCURL_NEVER_SENT.search(result.stderr) else outcome(52, stderr=b'nscurl: no reply')
+        unread = b'effective configuration' in result.stderr
+        return None if unread or NSCURL_NEVER_SENT.search(result.stderr) else outcome(52, stderr=b'nscurl: no reply')
     if not status.group(1).startswith(b'2'):
         return outcome(22, stderr=b'nscurl: ' + status.group(0))
     payload = b''.join(rest)
