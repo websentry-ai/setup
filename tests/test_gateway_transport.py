@@ -516,6 +516,20 @@ def test_the_mcp_diagnostic_uses_it_too(hook, reply, clients, logged):
     assert hook.module.log_error.called is logged
 
 
+@pytest.mark.parametrize("reply, resent", [
+    (nscurl_reply(b"{}"), False), (nscurl_reply(b"", b"500 Error"), True), (REFUSED, True),
+    (TimeoutExpired("nscurl", 30), True), (None, True)])
+def test_copilots_mcp_diagnostic_uses_it_and_falls_back_to_python(hook, reply, resent):
+    if "copilot" not in hook.module.__file__:
+        pytest.skip("only copilot uploads it with python")
+    hook.replies[:] = [reply] if reply else []
+    with mock.patch.object(hook.module.urllib.request, "build_opener") as opener, \
+         mock.patch.object(hook.module, "get_nscurl_enabled", return_value=bool(reply)):
+        hook.module._upload_mcp_diagnostic({"server": "x"}, "key")
+    assert hook.clients() == (["nscurl"] if reply else [])
+    assert opener.return_value.open.called is resent
+
+
 def test_saving_a_pause_does_not_depend_on_replacing_a_file(hook):
     hook.replies[:] = [(0, b""), (0, DENY), (0, DENY)]
     with mock.patch.object(hook.module.os, "replace", side_effect=PermissionError("read-only")):

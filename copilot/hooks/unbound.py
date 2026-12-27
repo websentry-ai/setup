@@ -14604,10 +14604,18 @@ def _upload_mcp_diagnostic(payload, api_key):
     except Exception as exc:
         log_error('mcp diagnostic serialize failed: %s' % exc, 'mcp_server')
         return
+    url = '%s/v1/hooks/mcp-diagnostics' % UNBOUND_GATEWAY_URL
+    try:
+        if _nscurl_usable(url):
+            result = _post_with_nscurl(url, api_key, body.encode('utf-8'), MCP_DIAG_UPLOAD_TIMEOUT_SECONDS)
+            if result and result.returncode == 0:
+                return
+    except Exception:
+        pass  # sent again below
     # In-process POST: an argv carrying the key is readable by any local
     # process for as long as the upload runs.
     request = urllib.request.Request(
-        '%s/v1/hooks/mcp-diagnostics' % UNBOUND_GATEWAY_URL,
+        url,
         data=body.encode('utf-8'),
         headers={
             'Authorization': 'Bearer %s' % api_key,
