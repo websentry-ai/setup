@@ -522,7 +522,10 @@ def report_error_to_gateway(message, category='general', api_key=None):
         })
         # Rate-limited (1/60s) + reentrancy-guarded, so a short blocking request
         # here is acceptable and keeps the Bearer key out of /proc/<pid>/cmdline.
-        _post_json(f"{UNBOUND_GATEWAY_URL}/v1/hooks/errors", api_key, payload.encode(), 10, int(_nscurl_failed))
+        # A hung nscurl must leave the policy check after it its 12 of the 15 seconds Augment gives the hook.
+        url = f"{UNBOUND_GATEWAY_URL}/v1/hooks/errors"
+        timeout = 2 if not _nscurl_failed and _nscurl_usable(url) else 10
+        _post_json(url, api_key, payload.encode(), timeout, int(_nscurl_failed))
     except Exception:
         pass
     finally:

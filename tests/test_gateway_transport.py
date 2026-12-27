@@ -684,6 +684,25 @@ def test_an_augment_upload_leaves_curl_time_before_the_stop_hook_is_killed(hook)
     assert 4 < limits[0] <= 5 and limits[1:] == [10, 10]
 
 
+def test_an_augment_error_report_leaves_time_for_the_check_after_it(hook, monkeypatch):
+    if "augment" not in hook.module.__file__:
+        pytest.skip("only augment ends a PreToolUse hook at 15 seconds")
+    monkeypatch.setattr(hook.module, "_should_report", lambda: True)
+    limits, run = [], hook.module.subprocess.run
+
+    def timed(argv, **kwargs):
+        if not argv[0].endswith("scutil"):
+            limits.append(kwargs["timeout"])
+        return run(argv, **kwargs)
+
+    hook.replies[:] = [TimeoutExpired("nscurl", 2), (0, DENY)]
+    with mock.patch.object(hook.module.subprocess, "run", timed):
+        hook.module.report_error_to_gateway("boom", "general", "key")
+        assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert hook.clients() == ["nscurl", "curl"]
+    assert limits[0] <= 2 and limits[1] == 12
+
+
 def test_an_older_mac_sends_exactly_as_before(hook):
     hook.replies[:] = [(0, DENY)]
     with mock.patch.object(hook.module.os, "uname", return_value=mock.Mock(release="24.6.0"), create=True):
