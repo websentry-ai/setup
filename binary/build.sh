@@ -38,6 +38,7 @@ print("hidden-import drift check OK")
 EOF
 
 "$PYTHON" -m PyInstaller unbound-hook.spec --noconfirm
+../packaging/scripts/compile-vendored.sh dist/unbound-hook "$PYTHON"
 
 echo "--- verifying universal2 on every Mach-O ---"
 bad=0
