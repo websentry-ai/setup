@@ -13,7 +13,10 @@ import hashlib
 import re
 import shlex
 import tempfile
+import threading
 import platform
+import plistlib
+import queue
 import shutil
 import uuid
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
@@ -67,6 +70,20 @@ APPROVAL_TIMEOUT = 4 * 60 * 60
 # Antigravity blocks the tool when a PreToolUse hook times out, so one 12s attempt
 # must finish well inside the hook timeout and still fail open.
 PRETOOL_CURL_TIMEOUT = 12
+# curl is asked too when nscurl has not answered by now, early enough to wait out the gateway's ~8s classifier.
+NSCURL_CHECK_PATIENCE = 3
+
+# Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
+NSCURL_PATH = '/usr/bin/nscurl'
+PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
+CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
+# Holds each request body while nscurl reads it, and `paused`, whose age says how long to stay on curl.
+NSCURL_DIR = os.path.expanduser('~/.unbound/nscurl')
+NSCURL_PAUSE_SECONDS = 24 * 3600
+# DNS, refused, offline and TLS failures, and --fast-connect-timeout giving up: the request never left.
+NSCURL_NEVER_SENT = re.compile(
+    rb'NSURLErrorDomain Code=-(?:1003|1004|1006|1009|1022|120[0-6])\b|_kCFStreamErrorCodeKey=-2106\b')
+_nscurl_failed = False
 
 DISCOVERY_DEBOUNCE_SECONDS = 24 * 3600
 DISCOVERY_STALE_LOCK_SECONDS = 15 * 60
@@ -494,18 +511,9 @@ def report_error_to_gateway(message, category='general', api_key=None):
             'hook_source': 'antigravity',
             'hook_sha': _hook_sha(),
         })
-        # Auth header off-argv via the 0600 temp file; body off-argv via stdin.
-        # Rate-limited (1/60s) + reentrancy-guarded, so a short blocking curl
+        # Rate-limited (1/60s) + reentrancy-guarded, so a short blocking request
         # here is acceptable and keeps the Bearer key out of /proc/<pid>/cmdline.
-        curl_with_auth(
-            [f"Authorization: Bearer {api_key}"],
-            ["-fsSL", "-X", "POST",
-             "-H", "Content-Type: application/json",
-             "--data-binary", "@-",
-             f"{UNBOUND_GATEWAY_URL}/v1/hooks/errors"],
-            input=payload.encode(),
-            timeout=10,
-        )
+        _post_json(f"{UNBOUND_GATEWAY_URL}/v1/hooks/errors", api_key, payload.encode(), 10, int(_nscurl_failed))
     except Exception:
         pass
     finally:
@@ -584,6 +592,11 @@ def get_unbound_attribution_enabled() -> bool:
     return cache.get('unbound_attribution_enabled') is True
 
 
+def get_nscurl_enabled() -> bool:
+    """Whether the gateway lets this org's Macs send with nscurl, defaulting to off. Ignores TTL."""
+    return (_read_policy_cache_raw() or {}).get('nscurl_enabled') is True
+
+
 def _attribution_footer(trace_id: Optional[str] = None) -> str:
     """Footer closing a block shown to the user; no ID when no gateway saw the decision."""
     if trace_id:
@@ -608,7 +621,7 @@ def get_repo_policies() -> List[Dict]:
     return policies if isinstance(policies, list) else []
 
 
-def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_failure_action: Optional[str] = None, repo_policies: Optional[List[Dict]] = None, unbound_attribution_enabled: Optional[bool] = None):
+def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_failure_action: Optional[str] = None, repo_policies: Optional[List[Dict]] = None, unbound_attribution_enabled: Optional[bool] = None, nscurl_enabled: Optional[bool] = None):
     """Write policy cache to disk. None for any field preserves the prior value.
     last_synced moves only when tools_to_check is written, so a stale tool list still expires."""
     try:
@@ -623,11 +636,14 @@ def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_f
             repo_policies = get_repo_policies()
         if not isinstance(unbound_attribution_enabled, bool):
             unbound_attribution_enabled = prior.get('unbound_attribution_enabled') is True
+        if not isinstance(nscurl_enabled, bool):
+            nscurl_enabled = prior.get('nscurl_enabled') is True
         cache = {
             'tools_to_check': tools_to_check,
             'policy_check_failure_action': policy_check_failure_action,
             'repo_policies': repo_policies,
             'unbound_attribution_enabled': unbound_attribution_enabled,
+            'nscurl_enabled': nscurl_enabled,
         }
         last_synced = _utc_now_z() if tools_refreshed else prior.get('last_synced')
         if last_synced:
@@ -647,12 +663,15 @@ def _cache_policies_from_response(api_response: Optional[Dict]):
         or 'policy_check_failure_action' in api_response
         or 'repo_policies' in api_response
         or 'unbound_attribution_enabled' in api_response
+        or 'nscurl_enabled' in api_response
     ):
         save_policy_cache(
             tools_to_check=api_response.get('tools_to_check'),
             policy_check_failure_action=api_response.get('policy_check_failure_action'),
             repo_policies=api_response.get('repo_policies'),
             unbound_attribution_enabled=api_response.get('unbound_attribution_enabled'),
+            # Every refresh carries repo_policies; one without the switch, from an older gateway, means off.
+            nscurl_enabled=api_response.get('nscurl_enabled', False if 'repo_policies' in api_response else None),
         )
 
 
@@ -896,42 +915,305 @@ def extract_command_for_pretool(event: Dict) -> str:
     return tool_name
 
 
+def _system_proxy_configured() -> bool:
+    """Whether macOS settings name a proxy, which nscurl follows and curl does not; true when unknown."""
+    try:
+        result = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, timeout=2)
+    except Exception:
+        return True
+    return result.returncode != 0 or bool(re.search(
+        rb'\b(HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable) : 1\b',
+        result.stdout))
+
+
+def _nscurl_paused() -> bool:
+    try:
+        return abs(time.time() - os.stat(os.path.join(NSCURL_DIR, 'paused')).st_mtime) < NSCURL_PAUSE_SECONDS
+    except OSError:
+        return False
+
+
+def _pause_nscurl() -> None:
+    """curl worked where nscurl did not, so this Mac stays on curl for a day instead of paying for it every call."""
+    global _nscurl_failed
+    _nscurl_failed = False
+    try:
+        os.utime(os.path.join(NSCURL_DIR, 'paused'))
+    except OSError:
+        pass
+
+
+def _check_pause_can_be_saved() -> None:
+    """Raises OSError unless `paused` is a file this hook can write to, which is all that saving a pause needs."""
+    path = os.path.join(NSCURL_DIR, 'paused')
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        os.utime(path, (0, 0))  # just made, so not a pause yet
+    except FileExistsError:
+        descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK)  # keeps its age, so a pause another hook just saved stands
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError('the pause is not a regular file')
+        finally:
+            os.close(descriptor)
+
+
+def _nscurl_usable(url: str) -> bool:
+    # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
+    try:
+        if os.path.isdir(NSCURL_DIR):
+            _remove_leftover_bodies()  # here, so a Mac now on curl is cleaned too
+        return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
+                and get_nscurl_enabled() and url.startswith('https://') and not _nscurl_paused()
+                and os.access(NSCURL_PATH, os.X_OK)
+                and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
+                and _transfer_curlrc({}) is None
+                and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
+                and not _system_proxy_configured())
+    except Exception:
+        return False
+
+
+def _post_with_curl(url: str, api_key: str, body: bytes, timeout: float) -> subprocess.CompletedProcess:
+    # Auth header off-argv (0600 temp file); body off-argv (stdin).
+    result = curl_with_auth(
+        [f"Authorization: Bearer {api_key}"],
+        ["-fsSL", "-X", "POST",
+         "-H", "Content-Type: application/json",
+         "--data-binary", "@-", url],
+        input=body,
+        timeout=timeout,
+    )
+    return result or subprocess.CompletedProcess(["curl"], 26, b'', b'could not write auth header file')
+
+
+def _nscurl_key_config(api_key: str) -> bytes:
+    """An nscurl configuration that adds the auth header. nscurl reads no header file, and its argv is world-readable.
+    The other settings are nscurl's own defaults, which a configuration without them would turn off."""
+    uid = plistlib.UID
+    return plistlib.dumps({
+        '$version': 100000, '$archiver': 'NSKeyedArchiver', '$top': {'root': uid(1)},
+        '$objects': [
+            '$null',
+            {'$class': uid(6), 'HTTPAdditionalHeaders': uid(2), 'TLSMinimumSupportedProtocol': 8,
+             'HTTPMaximumConnectionsPerHost': 6, 'timeoutIntervalForRequest': 60.0,
+             'allowsCellularAccess': True, 'allowsConstrainedNetworkAccess': True, '_allowsVirtualInterfaces': True,
+             '_allowsTLSSessionResumption': True, '_allowsTLSFallback': True, 'usesClassicLoadingMode': True},
+            {'$class': uid(5), 'NS.keys': [uid(3)], 'NS.objects': [uid(4)]},
+            'Authorization', f'Bearer {api_key}',
+            {'$classname': 'NSDictionary', '$classes': ['NSDictionary', 'NSObject']},
+            {'$classname': 'NSURLSessionConfiguration', '$classes': ['NSURLSessionConfiguration', 'NSObject']},
+        ]}, fmt=plistlib.FMT_BINARY)
+
+
+def _remove_leftover_bodies() -> None:
+    """Request bodies left on disk by hooks killed mid-send; no send lasts this long."""
+    for name in os.listdir(NSCURL_DIR):
+        path = os.path.join(NSCURL_DIR, name)
+        try:
+            if name.startswith('body-') and time.time() - os.lstat(path).st_mtime > 120:
+                os.unlink(path)
+        except OSError:  # another hook finished with it first
+            continue
+
+
+def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Optional[subprocess.CompletedProcess]:
+    """None when nothing was sent, so curl should take over at once.
+    A request that may have arrived comes back with curl's own exit code, so it counts as an attempt."""
+    try:
+        os.makedirs(NSCURL_DIR, mode=0o700, exist_ok=True)
+        _check_pause_can_be_saved()
+        fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
+    except OSError:
+        return None
+    key_path = body_path + '-key'  # the same prefix, so a killed hook's key is removed with its body
+    try:
+        with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as key_file:
+            key_file.write(_nscurl_key_config(api_key))
+        # A private file: nscurl cuts a body on stdin at 64 KB.
+        with os.fdopen(fd, 'wb') as body_file:
+            body_file.write(body)
+        # A redirect counts as a failed attempt: curl follows it, and drops the token when the host changes.
+        result = subprocess.run(
+            [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(max(1, round(timeout))),
+             "-M", "POST", "-T", body_path,
+             "--effective-configuration-read", key_path,
+             "-H", "Content-Type: application/json",
+             # As curl asks. nscurl can print nothing at all of a compressed reply that was cut off.
+             "-H", "Accept-Encoding: identity", url],
+            capture_output=True,
+            timeout=timeout
+        )
+    except OSError:
+        return None
+    finally:
+        for path in (key_path, body_path):
+            try:
+                os.unlink(path)
+            except OSError:  # never at the cost of the reply; a later send removes it
+                pass
+
+    def outcome(code: int, stdout: bytes = b'', stderr: bytes = b'') -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([NSCURL_PATH], code, stdout, stderr)
+
+    # nscurl exits 0 on every failure, so its output decides the return code.
+    reply = re.sub(rb'\A(?:HTTP/\S+ 1\d\d.*?\r?\n\r?\n)+', b'', result.stdout, flags=re.DOTALL)
+    head, *rest = re.split(rb'\r?\n\r?\n', reply, maxsplit=1)
+    status = re.match(rb'HTTP/\S+ (\d{3})', head)
+    if not status:
+        unread = b'effective configuration' in result.stderr
+        return None if unread or NSCURL_NEVER_SENT.search(result.stderr) else outcome(52, stderr=b'nscurl: no reply')
+    if not status.group(1).startswith(b'2'):
+        return outcome(22, stderr=b'nscurl: ' + status.group(0))
+    payload = b''.join(rest)
+    # nscurl still prints the 200 of a reply it lost part or all of; curl fails that with 18.
+    length = re.search(rb'(?im)^content-length:[ \t]*(\d+)', head)
+    if length and not re.search(rb'(?im)^content-encoding:', head):
+        cut_off = len(payload) < int(length.group(1))
+    elif not payload.strip():
+        cut_off = bool(payload) or b'content-encoding:' in head.lower()
+    else:
+        cut_off = False
+        if payload.lstrip()[:1] in (b'{', b'['):
+            # It says nothing about a chunked reply cut between chunks, and half a deny must not read as an allow.
+            try:
+                json.loads(payload.decode('utf-8'))
+            except ValueError:
+                cut_off = True
+    if cut_off or b'Load failed with error' in result.stderr:
+        return outcome(18, stderr=b'nscurl: incomplete reply')
+    return outcome(0, payload, result.stderr)
+
+
+def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int) -> subprocess.CompletedProcess:
+    """nscurl for the first attempt where usable, curl for every retry and whenever nscurl sent nothing.
+    A request that may have arrived is never sent more often than with curl alone."""
+    global _nscurl_failed
+    deadline = time.monotonic() + timeout
+    if attempt == 0 and _nscurl_usable(url):
+        _nscurl_failed = True
+        result = _post_with_nscurl(url, api_key, body, deadline - time.monotonic())
+        if result is not None:
+            # A busy or failing gateway says nothing against nscurl.
+            _nscurl_failed = result.returncode != 0 and not re.search(rb' (408|429|5\d\d)\Z', result.stderr)
+            return result
+        # curl still gets this attempt, within the same time limit.
+        timeout = deadline - time.monotonic()
+        if timeout < 1:
+            raise subprocess.TimeoutExpired(NSCURL_PATH, timeout)
+    result = _post_with_curl(url, api_key, body, timeout)
+    if _nscurl_failed and result.returncode == 0:
+        _pause_nscurl()
+    return result
+
+
+def _post_in_background(curl: List[str], api_key: str, body: bytes) -> None:
+    """Never waited on. A forked child tries nscurl where usable; everywhere else `curl` runs exactly as given."""
+    child = None
+    try:
+        # A fork beside another thread can deadlock, and once nscurl has failed only curl may still get through.
+        if (sys.platform == 'darwin' and get_nscurl_enabled() and not _nscurl_failed
+                and threading.active_count() == 1):
+            child = os.fork()
+    except Exception:
+        pass
+    if child is None:
+        proc = subprocess.Popen(curl, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.stdin.write(body)
+        proc.stdin.close()
+    if child != 0:
+        return
+    try:
+        os.setsid()
+        # The tool reads the hook's output until every copy of it is closed.
+        null = os.open(os.devnull, os.O_RDWR)
+        for stream in range(3):
+            os.dup2(null, stream)
+        os.closerange(3, 256)
+        # Its curl, unlike the one given, keeps the key off the argv.
+        try:
+            sent = _post_json(curl[-1], api_key, body, 10, 0).returncode == 0
+        except subprocess.TimeoutExpired:
+            sent = False
+        if _nscurl_failed and not sent:  # better reported twice than lost
+            _post_json(curl[-1], api_key, body, 10, 1)
+    finally:
+        os._exit(0)
+
+
 def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
     """Send request to /v1/hooks/pretool endpoint."""
     if not api_key:
         return {}
 
     url = f"{UNBOUND_GATEWAY_URL}/v1/hooks/pretool"
-    data = json.dumps(request_body)
+    data = json.dumps(request_body).encode()
 
     # Single attempt: a per-call timeout that covers the gateway's ~8s classifier
     # and retries cannot both fit inside the hook timeout, and gateway latency
     # (not transient blips) is what fails this path. On error/timeout, fall open.
-    try:
-        # Auth header off-argv (0600 temp file); body off-argv (stdin).
-        result = curl_with_auth(
-            [f"Authorization: Bearer {api_key}"],
-            ["-fsSL", "-X", "POST",
-             "-H", "Content-Type: application/json",
-             "--data-binary", "@-", url],
-            input=data.encode(),
-            timeout=PRETOOL_CURL_TIMEOUT,
-        )
-        if result is None:
-            return {}
+    deadline = time.monotonic() + PRETOOL_CURL_TIMEOUT
+    results = queue.Queue()
+    finished = {}
 
-        # rc==0 means curl got an HTTP 2xx (-f fails on 4xx/5xx). Parse the body
-        # if present, otherwise return {} (an empty 2xx is a non-blocking allow).
-        if result.returncode == 0 and result.stdout:
+    def send(attempt: int, timeout: float) -> None:
+        result = None
+        try:
+            if attempt == 0:
+                result = _post_json(url, api_key, data, timeout, attempt)
+            else:
+                result = _post_with_curl(url, api_key, data, timeout)
+        except Exception as e:
+            # Local log only: the gateway error-report is itself a (rate-limited)
+            # blocking curl, so a second network wait here could outlast the hook
+            # timeout, and Antigravity blocks a timed-out tool.
+            log_error(f"Hook API error: {str(e)}", 'api_call', report_to_gateway=False)
+        finished[attempt] = result
+        # Whichever ends last knows whether nscurl failed or was only slower than curl.
+        curl = finished.get(1)
+        if 0 in finished and curl is not None and curl.returncode == 0 and _nscurl_failed:
+            _pause_nscurl()
+        results.put(result)
+
+    def start(*args) -> threading.Thread:
+        thread = threading.Thread(target=send, args=args)
+        thread.start()
+        return thread
+
+    # Straight to curl when nscurl already failed an error report in this run.
+    curl_asked = _nscurl_failed or sys.platform != 'darwin' or not get_nscurl_enabled()
+    threads = [] if curl_asked else [start(0, PRETOOL_CURL_TIMEOUT)]
+    if curl_asked:
+        finished[0] = None
+        send(1, PRETOOL_CURL_TIMEOUT)
+    waiting = 1
+    while waiting:
+        result = None
+        try:
+            result = results.get(timeout=None if curl_asked else NSCURL_CHECK_PATIENCE)
+            waiting -= 1
+        except queue.Empty:
+            pass
+        if not waiting:
+            for thread in threads:  # a background report forks only when no other thread is left
+                thread.join()
+        # rc==0 means an HTTP 2xx. Parse the body if present, otherwise
+        # return {} (an empty 2xx is a non-blocking allow).
+        if result is not None and result.returncode == 0:
             try:
-                return json.loads(result.stdout.decode('utf-8'))
+                return json.loads(result.stdout.decode('utf-8')) if result.stdout else {}
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return {}
-    except Exception as e:
-        # Local log only: the gateway error-report is itself a (rate-limited)
-        # blocking curl, so a second network wait here could outlast the hook
-        # timeout, and Antigravity blocks a timed-out tool.
-        log_error(f"Hook API error: {str(e)}", 'api_call', report_to_gateway=False)
+        # curl is asked too only when nscurl alone failed or is slow, which would let the call through.
+        timeout = deadline - time.monotonic()
+        if (not curl_asked and _nscurl_failed and timeout >= 1
+                and (result is None or result.args[0] == NSCURL_PATH)):
+            threads.append(start(1, timeout))
+            waiting += 1
+        curl_asked = True
+
+    if _nscurl_failed and deadline - time.monotonic() < 1:
+        _pause_nscurl()  # nscurl used up the time limit; the next check must not wait on it again
 
     return {}
 
@@ -963,16 +1245,8 @@ def poll_approval_status(api_key: str, policy_ids: list, application_id: str, re
         time.sleep(_next_poll_interval(time.monotonic() - start))
         for attempt in range(3):
             try:
-                # Auth header off-argv (0600 temp file); body off-argv (stdin).
-                result = curl_with_auth(
-                    [f"Authorization: Bearer {api_key}"],
-                    ["-fsSL", "-X", "POST",
-                     "-H", "Content-Type: application/json",
-                     "--data-binary", "@-", url],
-                    input=body.encode(),
-                    timeout=10,
-                )
-                if result is not None and result.returncode == 0 and result.stdout:
+                result = _post_json(url, api_key, body.encode(), 10, attempt)
+                if result.returncode == 0 and result.stdout:
                     resp = json.loads(result.stdout.decode('utf-8'))
                     decision = resp.get('decision', 'pending')
                     if decision == 'allow':
@@ -3561,17 +3835,12 @@ def _repo_gate_incident_ordinal():
 
 def _repo_gate_post(body, api_key):
     """Never waited on, so the blocking path stays free of synchronous work."""
-    # Same argv header as every hook's _repo_gate_post: curl_with_auth blocks, so it cannot back a fire-and-forget call.
-    proc = subprocess.Popen(
+    _post_in_background(
         ['curl', '-fsSL', '--max-time', '10', '-X', 'POST',
          '-H', 'Authorization: Bearer %s' % api_key,
          '-H', 'Content-Type: application/json',
          '--data-binary', '@-',
-         '%s/v1/hooks/pretool' % UNBOUND_GATEWAY_URL],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proc.stdin.write(body.encode())
-    proc.stdin.close()
+         '%s/v1/hooks/pretool' % UNBOUND_GATEWAY_URL], api_key, body.encode())
 
 
 def _repo_gate_report(gate, block_policies, context):
@@ -8041,18 +8310,8 @@ def send_to_api(exchange: Dict, api_key: str) -> bool:
 
     for attempt in range(3):
         try:
-            # Auth header off-argv (0600 temp file); body off-argv (stdin).
-            result = curl_with_auth(
-                [f"Authorization: Bearer {api_key}"],
-                ["-fsSL", "-X", "POST",
-                 "-H", "Content-Type: application/json",
-                 "--data-binary", "@-", url],
-                input=data.encode(),
-                timeout=10,
-            )
-            if result is None:
-                log_error("API request failed: could not write auth header file", 'api_call')
-            elif result.returncode == 0:
+            result = _post_json(url, api_key, data.encode(), 10, attempt)
+            if result.returncode == 0:
                 return True
             else:
                 error_msg = result.stderr.decode('utf-8', errors='ignore').strip() if result.stderr else "Unknown error"
@@ -8884,16 +9143,31 @@ def _apply_skill_lifecycle_actions(api_response, api_key):
         log_error(f"skill lifecycle action failed: {exc}", 'skill_injection')
 
 
+def _skill_sync_with_nscurl(url, api_key, payload):
+    """None when curl should send it. A sync is safe to repeat, so that is after any failure."""
+    try:
+        if _nscurl_usable(url):
+            result = _post_with_nscurl(url, api_key, json.dumps(payload).encode(), SKILLS_SYNC_TIMEOUT_SECONDS)
+            # One over the size limit goes back unparsed, and the caller refuses it.
+            if result and result.returncode == 0 and (
+                    len(result.stdout) > SKILLS_SYNC_MAX_BYTES or isinstance(json.loads(result.stdout), dict)):
+                return result
+    except Exception:
+        pass
+    return None
+
+
 def _request_skill_sync(api_key, payload):
     """POST the installed-skill report; returns the install/remove plan or None."""
+    url = f"{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync"
     try:
-        result = curl_with_auth(
+        result = _skill_sync_with_nscurl(url, api_key, payload) or curl_with_auth(
             [f"Authorization: Bearer {api_key}"],
             ["-sS", "--max-redirs", "0", "-X", "POST",
              "-H", "Content-Type: application/json",
              "--max-time", str(SKILLS_SYNC_TIMEOUT_SECONDS),
              "--data-binary", "@-", "-w", "\n%{http_code}",
-             "--", f"{UNBOUND_GATEWAY_URL}/v1/hooks/skills/sync"],
+             "--", url],
             input=json.dumps(payload).encode('utf-8'),
             timeout=SKILLS_SYNC_TIMEOUT_SECONDS + 5,
         )
@@ -8903,6 +9177,8 @@ def _request_skill_sync(api_key, payload):
     if result is None or result.returncode != 0:
         return None
     body, _, status = (result.stdout or b'').rpartition(b'\n')
+    if result.args[:1] == [NSCURL_PATH]:
+        body, status = result.stdout, b'200'
     if status.strip() != b'200' or not body or len(body) > SKILLS_SYNC_MAX_BYTES:
         return None
     try:
