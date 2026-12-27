@@ -10513,7 +10513,9 @@ def send_to_api(exchange: Dict, api_key: str) -> bool:
 
     for attempt in range(3):
         try:
-            result = _post_json(url, api_key, data.encode(), 10, attempt)
+            # Augment ends a Stop hook at 10 seconds, so nscurl leaves curl half of them.
+            timeout = 5 if attempt == 0 and _nscurl_usable(url) else 10
+            result = _post_json(url, api_key, data.encode(), timeout, attempt)
             if result.returncode == 0:
                 return True
             else:

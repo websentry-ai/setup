@@ -666,6 +666,20 @@ def test_the_approval_poll_and_upload_use_it_too(hook):
     assert hook.clients() == ["nscurl", "nscurl"]
 
 
+def test_an_augment_upload_leaves_curl_time_before_the_stop_hook_is_killed(hook, monkeypatch):
+    if "augment" not in hook.module.__file__:
+        pytest.skip("only augment ends a Stop hook at 10 seconds")
+    limits, run = [], hook.module.subprocess.run
+    monkeypatch.setattr(hook.module.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(hook.module.subprocess, "run", lambda argv, **kwargs: (
+        argv[0].endswith("scutil") or limits.append(kwargs["timeout"])) and None or run(argv, **kwargs))
+    hook.replies[:] = [TimeoutExpired("nscurl", 5), (0, b""), (0, b"")]
+    assert hook.module.send_to_api({"a": 1}, "key") is True
+    assert hook.module.send_to_api({"a": 1}, "key") is True  # paused by now, so curl keeps the whole limit
+    assert hook.clients() == ["nscurl", "curl", "curl"]
+    assert 4 < limits[0] <= 5 and limits[1:] == [10, 10]
+
+
 def test_an_older_mac_sends_exactly_as_before(hook):
     hook.replies[:] = [(0, DENY)]
     with mock.patch.object(hook.module.os, "uname", return_value=mock.Mock(release="24.6.0"), create=True):
