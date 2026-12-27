@@ -42,7 +42,9 @@ HIDDEN = [
     "base64", "collections", "contextlib", "ctypes", "datetime", "fcntl", "hashlib", "json", "ntpath",
     "pathlib", "pickle", "platform", "plistlib", "pwd", "re", "shutil", "socket",
     "shlex", "sqlite3", "stat", "struct", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
-    "urllib", "urllib.request", "urllib.error", "importlib.util",
+    "urllib", "urllib.request", "urllib.error", "importlib", "importlib.util",
+    "bisect", "configparser", "fnmatch", "getpass", "glob", "inspect", "io", "ipaddress", "itertools",
+    "posixpath", "random", "select", "signal", "threading", "types", "unicodedata",
     # json's C parser. Nuitka does not follow json's guarded `from _json import`, and
     # json silently falls back to a pure-Python parser about 8x slower on transcripts.
     "_json",

