@@ -88,7 +88,8 @@ def hook(request, monkeypatch, tmp_path):
 @pytest.mark.parametrize("tool", TOOLS[1:])
 @pytest.mark.parametrize("name", ["_system_proxy_configured", "_nscurl_usable", "_post_with_curl",
                                   "_post_with_nscurl", "_remove_leftover_bodies", "_post_json",
-                                  "_nscurl_paused", "_pause_nscurl", "_check_pause_can_be_saved"])
+                                  "_nscurl_paused", "_pause_nscurl", "_check_pause_can_be_saved",
+                                  "_post_in_background"])
 def test_every_hook_carries_the_same_transport(tool, name):
     source = inspect.getsource(getattr(tool_module(tool), name))
     if tool in KEY_OFF_ARGV and name in ("_post_with_curl", "_post_with_nscurl"):
@@ -350,6 +351,57 @@ printf '{head}'; cat '{reply}'
     assert prompt(nscurl_enabled=True) == ["curl"]
     assert prompt(repo_policies=[]) == ["nscurl"]  # a refresh from a gateway rolled back to before the switch
     assert prompt() == ["curl"]
+
+
+REPO_REPORT = "hook._repo_gate_post('{}', 'key')"
+ERROR_REPORT = "hook._should_report = lambda: True; hook.report_error_to_gateway('boom', 'general', 'key')"
+NEVER_SENT = "echo 'Error Domain=NSURLErrorDomain Code=-1004' >&2"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-ins are shell scripts")
+@pytest.mark.parametrize("tool", TOOLS)
+@pytest.mark.parametrize("report, nscurl, expected", [
+    (REPO_REPORT, "printf 'HTTP/1.1 200 OK\\n\\n'", ["nscurl"]),
+    (ERROR_REPORT, "printf 'HTTP/1.1 200 OK\\n\\n'", ["nscurl"]),
+    (REPO_REPORT, NEVER_SENT, ["nscurl", "curl"]),
+    (REPO_REPORT, "printf 'HTTP/1.1 500 Error\\n\\n'", ["nscurl"]),
+    ("hook._nscurl_failed = True; " + REPO_REPORT, ":", ["curl"]),
+    ("hook.get_nscurl_enabled = lambda: False; " + REPO_REPORT, ":", ["curl"])])
+def test_a_background_report_never_holds_the_hook_and_is_sent_once(tmp_path, tool, report, nscurl, expected):
+    log, release, state = tmp_path / "log", tmp_path / "release", tmp_path / ".unbound" / "nscurl"
+    log.touch()
+    (tmp_path / "bin").mkdir()
+    for name, reply in (("nscurl", nscurl), ("curl", ":")):
+        client = tmp_path / "bin" / name
+        client.write_text(f"#!/bin/sh\nuntil [ -e '{release}' ]; do sleep 0.05; done\necho {name} >> '{log}'\n{reply}\n")
+        client.chmod(0o755)
+    hook_file = Path(__file__).resolve().parent.parent / tool / "unbound.py"
+    code = ONE_HOOK.split("sys.exit")[0] + report + "\nprint('answered')\n"
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "UNBOUND_GATEWAY_URL": URL}
+    try:
+        # Returns only once the hook has exited and nothing still holds its output open.
+        run = subprocess.run([sys.executable, "-c", code, str(hook_file), str(tmp_path / "bin" / "nscurl")],
+                             env=env, capture_output=True, text=True, timeout=30)
+        assert (run.stdout, run.stderr, run.returncode, log.read_text()) == ("answered\n", "", 0, "")
+    finally:
+        release.touch()
+    deadline = time.time() + 15
+    while time.time() < deadline and (log.read_text().split() != expected or list(state.glob("body-*"))):
+        time.sleep(0.05)
+    time.sleep(0.3)
+    assert log.read_text().split() == expected
+    assert not list(state.glob("body-*"))
+
+
+@pytest.mark.parametrize("reply, clients, logged", [
+    (nscurl_reply(b""), ["nscurl"], False), (nscurl_reply(b"", b"500 Error"), ["nscurl"], True)])
+def test_the_mcp_diagnostic_uses_it_too(hook, reply, clients, logged):
+    if "claude-code" not in hook.module.__file__:
+        pytest.skip("only claude-code uploads it with curl")
+    hook.replies[:] = [reply]
+    hook.module._upload_mcp_diagnostic({"server": "x"}, "key")
+    assert hook.clients() == clients
+    assert hook.module.log_error.called is logged
 
 
 def test_saving_a_pause_does_not_depend_on_replacing_a_file(hook):
