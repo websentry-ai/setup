@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -109,9 +110,6 @@ KEY_FILE = [
 """),
     ("        return None if NSCURL_NEVER_SENT",
      "        unread = b'effective configuration' in result.stderr\n        return None if unread or NSCURL_NEVER_SENT")]
-CHECK_LIMIT = [("    key_path = ", """    if url.endswith('/v1/hooks/pretool'):
-        timeout = min(timeout, NSCURL_CHECK_TIMEOUT)
-    key_path = """)]
 KEY_FILE_FOR_SYNC_ONLY = [
     ("timeout: float)", "timeout: float,\n                      key_in_file: bool = False)"),
     ("    try:\n        with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as key_file:\n"
@@ -130,7 +128,7 @@ KEY_OFF_CHILD = [("""        if _nscurl_usable(curl[-1]):
         _post_json(curl[-1], api_key, body, 10, 0)
 """)]
 DIFFERENCES = {(tool, name): pairs for tools, name, pairs in [
-    (KEY_OFF_ARGV, "_post_with_nscurl", KEY_FILE + CHECK_LIMIT), (KEY_OFF_ARGV, "_post_in_background", KEY_OFF_CHILD),
+    (KEY_OFF_ARGV, "_post_with_nscurl", KEY_FILE), (KEY_OFF_ARGV, "_post_in_background", KEY_OFF_CHILD),
     (["codex/hooks", "cursor", "copilot/hooks"], "_post_with_nscurl", KEY_FILE + KEY_FILE_FOR_SYNC_ONLY),
 ] for tool in tools}
 
@@ -576,26 +574,44 @@ def test_a_request_that_never_left_keeps_every_curl_attempt(hook, first):
         assert (answer, hook.clients()) == ({"decision": "deny"}, ["nscurl", "curl", "curl"])
 
 
-def test_a_policy_check_nscurl_hangs_on_pauses_it_where_the_check_is_sent_once(hook):
-    """nscurl stops early enough for curl to bring the answer back within the same time limit."""
+@pytest.mark.parametrize("nscurl, curl, answer", [
+    ("hangs", (0, DENY), {"decision": "deny"}), (nscurl_reply(), "hangs", {"decision": "deny"}),
+    (nscurl_reply(), (7, b""), {"decision": "deny"}), ("hangs", "hangs", {})])
+def test_a_check_slow_on_nscurl_takes_the_first_answer_of_the_two(hook, monkeypatch, nscurl, curl, answer):
+    """A slow deny still counts, and curl asks again within the same time limit."""
     if not hook.checks_once:
         pytest.skip("curl gets the second attempt")
+    monkeypatch.setattr(hook.module, "NSCURL_CHECK_PATIENCE", 0.5)
     now, limits, run = [1000.0], [], hook.module.subprocess.run
+    curl_asked, over = threading.Event(), threading.Event()
 
-    def hang(argv, **kwargs):
+    def slow(argv, **kwargs):
+        if argv[0].endswith("scutil"):
+            return run(argv, **kwargs)
+        limits.append(kwargs["timeout"])
         if argv[0] == hook.module.NSCURL_PATH:
-            now[0] += kwargs["timeout"]
-        if not argv[0].endswith("scutil"):
-            limits.append(kwargs["timeout"])
+            now[0] = 1009.0
+            curl_asked.wait(10)
+            over.wait(0.3)  # a curl that fails is heard first
+        else:
+            curl_asked.set()
+        if (nscurl if argv[0] == hook.module.NSCURL_PATH else curl) == "hangs":
+            over.wait(1)
+            now[0] = 1012.0
+            raise TimeoutExpired(argv[0], kwargs["timeout"])
         return run(argv, **kwargs)
 
-    hook.replies[:] = [TimeoutExpired("nscurl", 9), (0, DENY), (0, DENY)]
+    hook.replies[:] = [reply for reply in (curl, nscurl) if reply != "hangs"]
     with mock.patch.object(hook.module.time, "monotonic", lambda: now[0]), \
-         mock.patch.object(hook.module.subprocess, "run", hang):
-        for _ in range(2):
-            assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert hook.clients() == ["nscurl", "curl", "curl"]
-    assert limits == [9, 3, 12]
+         mock.patch.object(hook.module.subprocess, "run", slow):
+        before = set(threading.enumerate())
+        assert hook.module.send_to_hook_api({"a": 1}, "key") == answer
+        over.set()
+        for thread in set(threading.enumerate()) - before:
+            thread.join()
+    assert limits == [12, 3]
+    assert hook.module._nscurl_paused() is (nscurl == "hangs")  # a slow gateway says nothing against nscurl
+    assert os.listdir(hook.state) == ["paused"]
 
 
 def test_a_check_nscurl_never_sent_leaves_curl_the_rest_of_the_time_limit(hook):
@@ -613,7 +629,7 @@ def test_a_check_nscurl_never_sent_leaves_curl_the_rest_of_the_time_limit(hook):
     with mock.patch.object(hook.module.time, "monotonic", lambda: now[0]), \
          mock.patch.object(hook.module.subprocess, "run", refuse):
         assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert limits == [9, 9]
+    assert limits == [12, 9]
 
 
 @pytest.mark.parametrize("error", [b"Can't read effective configuration from path 'x'",

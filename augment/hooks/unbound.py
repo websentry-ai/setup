@@ -16,6 +16,7 @@ import tempfile
 import threading
 import platform
 import plistlib
+import queue
 import shutil
 import uuid
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
@@ -79,8 +80,8 @@ APPROVAL_TIMEOUT = 4 * 60 * 60
 # the old 3x4s gave each attempt less time than the gateway needs, so the
 # classifier path always timed out.
 PRETOOL_CURL_TIMEOUT = 12
-# A check is sent once, so nscurl leaves curl time to answer when it hangs.
-NSCURL_CHECK_TIMEOUT = 9
+# A check is sent once, so curl is asked too when nscurl has not answered by now.
+NSCURL_CHECK_PATIENCE = 9
 
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'
@@ -1036,8 +1037,6 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
         fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
     except OSError:
         return None
-    if url.endswith('/v1/hooks/pretool'):
-        timeout = min(timeout, NSCURL_CHECK_TIMEOUT)
     key_path = body_path + '-key'  # the same prefix, so a killed hook's key is removed with its body
     try:
         with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as key_file:
@@ -1154,36 +1153,62 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
         return {}
 
     url = f"{UNBOUND_GATEWAY_URL}/v1/hooks/pretool"
-    data = json.dumps(request_body)
+    data = json.dumps(request_body).encode()
 
     # Single attempt: a per-call timeout that covers the gateway's ~8s classifier
     # and retries cannot both fit under Augment's 15s hook cap, and gateway latency
     # (not transient blips) is what fails this path. On error/timeout, fall open.
-    timeout = PRETOOL_CURL_TIMEOUT
-    deadline = time.monotonic() + timeout
-    # Straight to curl when nscurl already failed an error report in this run.
-    for attempt in range(int(_nscurl_failed), 2):
+    deadline = time.monotonic() + PRETOOL_CURL_TIMEOUT
+    results = queue.Queue()
+
+    def send(attempt: int, timeout: float) -> None:
         result = None
         try:
-            result = _post_json(url, api_key, data.encode(), timeout, attempt)
-            # rc==0 means an HTTP 2xx. Parse the body if present, otherwise
-            # return {} (an empty 2xx is a non-blocking allow).
-            if result.returncode == 0:
-                try:
-                    return json.loads(result.stdout.decode('utf-8')) if result.stdout else {}
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    return {}
+            result = _post_json(url, api_key, data, timeout, attempt)
         except Exception as e:
             # Local log only: the gateway error-report is itself a (rate-limited)
             # blocking curl, so a second network wait here could push past Augment's
             # 15s PreToolUse cap and turn fail-open into a hard kill.
             log_error(f"Hook API error: {str(e)}", 'api_call', report_to_gateway=False)
-        # curl gets a second attempt only for a check nscurl alone failed, which would let the call through.
-        timeout = deadline - time.monotonic()
-        if not _nscurl_failed or timeout < 1 or (result is not None and result.args[0] != NSCURL_PATH):
-            break
+        results.put(result)
 
-    if _nscurl_failed and timeout < 1:
+    def start(*args) -> threading.Thread:
+        thread = threading.Thread(target=send, args=args)
+        thread.start()
+        return thread
+
+    # Straight to curl when nscurl already failed an error report in this run.
+    curl_asked = _nscurl_failed or sys.platform != 'darwin' or not get_nscurl_enabled()
+    threads = [] if curl_asked else [start(0, PRETOOL_CURL_TIMEOUT)]
+    if curl_asked:
+        send(1, PRETOOL_CURL_TIMEOUT)
+    waiting = 1
+    while waiting:
+        result = None
+        try:
+            result = results.get(timeout=None if curl_asked else NSCURL_CHECK_PATIENCE)
+            waiting -= 1
+        except queue.Empty:
+            pass
+        if not waiting:
+            for thread in threads:  # a background report forks only when no other thread is left
+                thread.join()
+        # rc==0 means an HTTP 2xx. Parse the body if present, otherwise
+        # return {} (an empty 2xx is a non-blocking allow).
+        if result is not None and result.returncode == 0:
+            try:
+                return json.loads(result.stdout.decode('utf-8')) if result.stdout else {}
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return {}
+        # curl is asked too only when nscurl alone failed or is slow, which would let the call through.
+        timeout = deadline - time.monotonic()
+        if (not curl_asked and _nscurl_failed and timeout >= 1
+                and (result is None or result.args[0] == NSCURL_PATH)):
+            threads.append(start(1, timeout))
+            waiting += 1
+        curl_asked = True
+
+    if _nscurl_failed and deadline - time.monotonic() < 1:
         _pause_nscurl()  # nscurl used up the time limit; the next check must not wait on it again
 
     return {}
