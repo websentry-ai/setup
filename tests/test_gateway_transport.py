@@ -49,7 +49,7 @@ def hook(request, monkeypatch, tmp_path):
         if argv[0].endswith("scutil"):
             return module.subprocess.CompletedProcess(argv, 0, b"", b"")
         client = "nscurl" if argv[0] == module.NSCURL_PATH else "curl"
-        if request.param in KEY_OFF_ARGV:
+        if request.param in KEY_OFF_ARGV or client == "nscurl" and request.param != TOOLS[0]:
             assert "Bearer" not in " ".join(argv)
         if "--effective-configuration-read" in argv:
             path = argv[argv.index("--effective-configuration-read") + 1]
@@ -110,16 +110,6 @@ KEY_FILE = [
 """),
     ("        return None if NSCURL_NEVER_SENT",
      "        unread = b'effective configuration' in result.stderr\n        return None if unread or NSCURL_NEVER_SENT")]
-KEY_FILE_FOR_SYNC_ONLY = [
-    ("timeout: float)", "timeout: float,\n                      key_in_file: bool = False)"),
-    ("    try:\n        with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as key_file:\n"
-     "            key_file.write(", """    auth = ["-H", f"Authorization: Bearer {api_key}"]
-    try:
-        if key_in_file:
-            auth = ["--effective-configuration-read", key_path]
-            with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as key_file:
-                key_file.write("""),
-    ('             "--effective-configuration-read", key_path,', "             *auth,")]
 KEY_OFF_CHILD = [("""        if _nscurl_usable(curl[-1]):
             _post_json(curl[-1], api_key, body, 10, 0)
         else:
@@ -128,8 +118,7 @@ KEY_OFF_CHILD = [("""        if _nscurl_usable(curl[-1]):
         _post_json(curl[-1], api_key, body, 10, 0)
 """)]
 DIFFERENCES = {(tool, name): pairs for tools, name, pairs in [
-    (KEY_OFF_ARGV, "_post_with_nscurl", KEY_FILE), (KEY_OFF_ARGV, "_post_in_background", KEY_OFF_CHILD),
-    (["codex/hooks", "cursor", "copilot/hooks"], "_post_with_nscurl", KEY_FILE + KEY_FILE_FOR_SYNC_ONLY),
+    (TOOLS[1:], "_post_with_nscurl", KEY_FILE), (KEY_OFF_ARGV, "_post_in_background", KEY_OFF_CHILD),
 ] for tool in tools}
 
 
@@ -205,10 +194,12 @@ def test_the_body_is_private_and_the_temp_folder_is_never_listed(hook):
          mock.patch.object(hook.module.os, "listdir", side_effect=listdir) as listed:
         hook.module.send_to_hook_api({"a": 1}, "key")
     assert modes == [(str(hook.state), 0o600, 0o700)]
-    assert [call.args[0] for call in listed.call_args_list] == [str(hook.state)]
+    assert {call.args[0] for call in listed.call_args_list} <= {str(hook.state)}
 
 
-def test_a_body_left_by_a_killed_hook_is_removed_by_the_next_send(hook, monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_body_left_by_a_killed_hook_is_removed_by_the_next_send(hook, monkeypatch, enabled):
+    monkeypatch.setattr(hook.module, "get_nscurl_enabled", lambda: enabled)
     hook.state.mkdir(parents=True)
     old = time.time() - 600
     for name, age in (("body-finished", old), ("body-killed", old), ("body-sending", None), ("other", old)):
@@ -224,9 +215,9 @@ def test_a_body_left_by_a_killed_hook_is_removed_by_the_next_send(hook, monkeypa
 
     monkeypatch.setattr(hook.module.os, "listdir", lambda path: sorted(listdir(path)))
     monkeypatch.setattr(hook.module.os, "unlink", taken_first)
-    hook.replies[:] = [nscurl_reply()]
-    assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert sorted(listdir(hook.state)) == ["body-finished", "body-sending", "other", "paused"]
+    hook.replies[:] = [nscurl_reply(b"") if enabled else (0, b"")]
+    assert hook.module.send_to_api({"a": 1}, "key") is True
+    assert sorted(listdir(hook.state)) == ["body-finished", "body-sending", "other"] + ["paused"] * enabled
 
 
 @pytest.mark.parametrize("first", [
@@ -487,6 +478,7 @@ PLAN = b'{"install": [], "remove": ["old"]}'
 @pytest.mark.parametrize("first", [
     None, REFUSED, TimeoutExpired("nscurl", 10), PermissionError("blocked"), (0, b""), nscurl_reply(b""),
     nscurl_reply(b"", b"401 No"), nscurl_reply(b"", b"302 Found"), nscurl_reply(b'{"install": ['),
+    nscurl_reply(b"<html>"), nscurl_reply(b"[]"),
     (255, b"", b"Can't deserialize effective configuration from path 'x', no error")])
 def test_a_skill_sync_uses_it_and_falls_back_to_curl(hook, first):
     if not hasattr(hook.module, "_skill_sync_with_nscurl"):

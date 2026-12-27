@@ -1188,6 +1188,8 @@ def _check_pause_can_be_saved() -> None:
 def _nscurl_usable(url: str) -> bool:
     # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
     try:
+        if os.path.isdir(NSCURL_DIR):
+            _remove_leftover_bodies()  # here, so a Mac now on curl is cleaned too
         return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
                 and get_nscurl_enabled() and url.startswith('https://') and not _nscurl_paused()
                 and os.access(NSCURL_PATH, os.X_OK)
@@ -1227,7 +1229,6 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
     A request that may have arrived comes back with curl's own exit code, so it counts as an attempt."""
     try:
         os.makedirs(NSCURL_DIR, mode=0o700, exist_ok=True)
-        _remove_leftover_bodies()
         _check_pause_can_be_saved()
         fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
     except OSError:
