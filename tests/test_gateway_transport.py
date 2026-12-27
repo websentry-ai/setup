@@ -487,8 +487,8 @@ PLAN = b'{"install": [], "remove": ["old"]}'
 
 
 @pytest.mark.parametrize("first", [
-    None, REFUSED, TimeoutExpired("nscurl", 10), PermissionError("blocked"), (0, b""), nscurl_reply(b"", b"401 No"),
-    nscurl_reply(b"", b"302 Found"), nscurl_reply(b'{"install": ['),
+    None, REFUSED, TimeoutExpired("nscurl", 10), PermissionError("blocked"), (0, b""), nscurl_reply(b""),
+    nscurl_reply(b"", b"401 No"), nscurl_reply(b"", b"302 Found"), nscurl_reply(b'{"install": ['),
     (255, b"", b"Can't deserialize effective configuration from path 'x', no error")])
 def test_a_skill_sync_uses_it_and_falls_back_to_curl(hook, first):
     if not hasattr(hook.module, "_skill_sync_with_nscurl"):

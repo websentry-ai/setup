@@ -9107,7 +9107,7 @@ def _skill_sync_with_nscurl(url, api_key, payload):
     try:
         if _nscurl_usable(url):
             result = _post_with_nscurl(url, api_key, json.dumps(payload).encode(), SKILLS_SYNC_TIMEOUT_SECONDS)
-            if result and result.returncode == 0:
+            if result and result.returncode == 0 and result.stdout:
                 return result
     except Exception:
         pass
