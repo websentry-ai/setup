@@ -572,7 +572,8 @@ def test_a_request_that_never_left_keeps_every_curl_attempt(hook, first):
 
 @pytest.mark.parametrize("nscurl, curl, answer", [
     ("hangs", (0, DENY), {"decision": "deny"}), (nscurl_reply(), "hangs", {"decision": "deny"}),
-    (nscurl_reply(), (7, b""), {"decision": "deny"}), ("hangs", "hangs", {})])
+    (nscurl_reply(), (7, b""), {"decision": "deny"}), ("hangs", "hangs", {}),
+    (nscurl_reply(), (0, DENY), {"decision": "deny"})])
 def test_a_check_slow_on_nscurl_takes_the_first_answer_of_the_two(hook, monkeypatch, nscurl, curl, answer):
     """A slow deny still counts, and curl asks again within the same time limit."""
     if not hook.checks_once:

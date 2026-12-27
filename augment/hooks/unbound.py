@@ -1164,16 +1164,25 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
     # (not transient blips) is what fails this path. On error/timeout, fall open.
     deadline = time.monotonic() + PRETOOL_CURL_TIMEOUT
     results = queue.Queue()
+    finished = {}
 
     def send(attempt: int, timeout: float) -> None:
         result = None
         try:
-            result = _post_json(url, api_key, data, timeout, attempt)
+            if attempt == 0:
+                result = _post_json(url, api_key, data, timeout, attempt)
+            else:
+                result = _post_with_curl(url, api_key, data, timeout)
         except Exception as e:
             # Local log only: the gateway error-report is itself a (rate-limited)
             # blocking curl, so a second network wait here could push past Augment's
             # 15s PreToolUse cap and turn fail-open into a hard kill.
             log_error(f"Hook API error: {str(e)}", 'api_call', report_to_gateway=False)
+        finished[attempt] = result
+        # Whichever ends last knows whether nscurl failed or was only slower than curl.
+        curl = finished.get(1)
+        if 0 in finished and curl is not None and curl.returncode == 0 and _nscurl_failed:
+            _pause_nscurl()
         results.put(result)
 
     def start(*args) -> threading.Thread:
@@ -1185,6 +1194,7 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
     curl_asked = _nscurl_failed or sys.platform != 'darwin' or not get_nscurl_enabled()
     threads = [] if curl_asked else [start(0, PRETOOL_CURL_TIMEOUT)]
     if curl_asked:
+        finished[0] = None
         send(1, PRETOOL_CURL_TIMEOUT)
     waiting = 1
     while waiting:
