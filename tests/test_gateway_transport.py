@@ -20,7 +20,9 @@ import pytest
 
 from tests.conftest import tool_module
 
-TOOLS = ["claude-code/hooks", "codex/hooks", "cursor", "copilot/hooks"]
+# These keep the key off every command line and send a policy check once, all their time limit allows.
+KEY_OFF_ARGV = ["antigravity/hooks", "augment/hooks"]
+TOOLS = ["claude-code/hooks", "codex/hooks", "cursor", "copilot/hooks"] + KEY_OFF_ARGV
 URL = "https://gateway.example"
 DENY = b'{"decision": "deny"}'
 ALLOW = b'{"decision": "allow"}'
@@ -46,6 +48,13 @@ def hook(request, monkeypatch, tmp_path):
         if argv[0].endswith("scutil"):
             return module.subprocess.CompletedProcess(argv, 0, b"", b"")
         client = "nscurl" if argv[0] == module.NSCURL_PATH else "curl"
+        if request.param in KEY_OFF_ARGV:
+            assert "Bearer" not in " ".join(argv)
+        if "--effective-configuration-read" in argv:
+            path = argv[argv.index("--effective-configuration-read") + 1]
+            assert os.stat(path).st_mode & 0o077 == 0 or os.name == "nt"
+            with open(path, "rb") as handle:
+                assert b"Bearer key" in handle.read()
         if client == "nscurl":
             with open(argv[argv.index("-T") + 1], "rb") as handle:
                 body = handle.read()
@@ -72,6 +81,7 @@ def hook(request, monkeypatch, tmp_path):
          mock.patch.object(module.time, "sleep"), \
          mock.patch.object(module.subprocess, "run", run):
         yield SimpleNamespace(module=module, calls=calls, replies=replies, state=state,
+                              checks_once=request.param in KEY_OFF_ARGV,
                               clients=lambda: [client for client, _, _ in calls])
 
 
@@ -81,6 +91,8 @@ def hook(request, monkeypatch, tmp_path):
                                   "_nscurl_paused", "_pause_nscurl", "_check_pause_can_be_saved"])
 def test_every_hook_carries_the_same_transport(tool, name):
     source = inspect.getsource(getattr(tool_module(tool), name))
+    if tool in KEY_OFF_ARGV and name in ("_post_with_curl", "_post_with_nscurl"):
+        pytest.skip("sends the key from a private file")
     if tool == "copilot/hooks":  # its cloud sandbox stays on `curl -q`
         source = source.replace("not RUNNING_CLOUD and ", "").replace('_curl_base() + ["-fsSL"', '["curl", "-fsSL"')
     assert source == inspect.getsource(getattr(tool_module(TOOLS[0]), name))
@@ -168,6 +180,10 @@ def test_a_body_left_by_a_killed_hook_is_removed_by_the_next_send(hook, monkeypa
     nscurl_reply(b"", error=LOST), nscurl_reply(b"", headers=b"Content-Length: 19\n")])
 def test_a_failed_or_cut_off_nscurl_reply_goes_to_curl(hook, first):
     hook.replies[:] = [first, (0, DENY)]
+    if hook.checks_once and b"500 Error" in first[1]:  # the gateway's own failure, final as it is with curl
+        assert hook.module.send_to_hook_api({"a": 1}, "key") == {}
+        assert hook.clients() == ["nscurl"]
+        return
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl", "curl"]
 
@@ -183,18 +199,20 @@ def test_a_mac_where_nscurl_fails_pays_for_it_once(hook, failure):
 
 
 def test_a_gateway_outage_does_not_pause_nscurl(hook):
-    hook.replies[:] = [REFUSED, (7, b""), (7, b""), nscurl_reply()]
+    curls = 1 if hook.checks_once else 2
+    hook.replies[:] = [REFUSED] + [(7, b"")] * curls + [nscurl_reply()]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {}
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert hook.clients() == ["nscurl", "curl", "curl", "nscurl"]
+    assert hook.clients() == ["nscurl"] + ["curl"] * curls + ["nscurl"]
 
 
 @pytest.mark.parametrize("status", [b"500 Error", b"503 Busy", b"429 Slow Down", b"408 Timeout"])
 def test_a_busy_gateway_does_not_pause_nscurl(hook, status):
-    hook.replies[:] = [nscurl_reply(b"", status), (0, DENY), nscurl_reply()]
-    for _ in range(2):
-        assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert hook.clients() == ["nscurl", "curl", "nscurl"]
+    curl = [] if hook.checks_once else [(0, DENY)]
+    hook.replies[:] = [nscurl_reply(b"", status)] + curl + [nscurl_reply()]
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == ({"decision": "deny"} if curl else {})
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert hook.clients() == ["nscurl"] + ["curl"] * len(curl) + ["nscurl"]
 
 
 def test_a_pause_lasts_a_day_and_a_new_failure_starts_another(hook):
@@ -213,7 +231,14 @@ def test_without_a_place_to_save_a_pause_nscurl_is_never_started(hook, monkeypat
         monkeypatch.setattr(hook.module, "NSCURL_DIR", folder)
         hook.calls.clear()
         hook.replies[:] = [(0, DENY)] * 2
-        with mock.patch.object(hook.module.tempfile, "mkstemp", side_effect=PermissionError("read-only")):
+        mkstemp = hook.module.tempfile.mkstemp
+
+        def read_only(*args, dir=None, **kwargs):
+            if dir == folder:
+                raise PermissionError("read-only")
+            return mkstemp(*args, dir=dir, **kwargs)
+
+        with mock.patch.object(hook.module.tempfile, "mkstemp", read_only):
             for _ in range(2):
                 assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
         assert hook.clients() == ["curl", "curl"]
@@ -301,8 +326,13 @@ printf '{head}'; cat '{reply}'
     hook_file = Path(__file__).resolve().parent.parent / tool / "unbound.py"
     env = {"HOME": str(tmp_path), "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
            "UNBOUND_GATEWAY_URL": URL, "UNBOUND_DEVICE_TOKEN": "key"}
-    event = json.dumps({"hook_event_name": PROMPT_EVENTS.get(tool, "UserPromptSubmit"), "session_id": "s",
-                        "conversation_id": "s", "generation_id": "g", "prompt": "hello", "cwd": str(tmp_path)})
+    event = {"hook_event_name": PROMPT_EVENTS.get(tool, "UserPromptSubmit"), "session_id": "s",
+             "conversation_id": "s", "generation_id": "g", "prompt": "hello", "cwd": str(tmp_path)}
+    if tool == "antigravity/hooks":
+        event = {"hookEventName": "PreInvocation", "conversationId": "s", "invocationNum": 0, "lastUserInput": "hello"}
+    if tool == "augment/hooks":  # it has no prompt hook
+        event.update(hook_event_name="PreToolUse", tool_name="launch-process", tool_input={"command": "ls"})
+    event = json.dumps(event)
 
     def prompt(**switch):
         log.write_text("")
@@ -360,6 +390,8 @@ def test_a_request_that_may_have_arrived_is_sent_no_more_often_than_on_staging(h
     """And when curl fails too, the answer is what it is today."""
     hook.replies[:] = [first] + [(7, b"")] * 5
     assert send(hook.module) == failed
+    if attempts == 2 and hook.checks_once and not isinstance(first, TimeoutExpired) and b"500 Error" in first[1]:
+        attempts = 1  # a lost reply is the one case sent twice where a check is otherwise sent once
     assert hook.clients() == ["nscurl"] + ["curl"] * (attempts - 1)
     assert not hook.module._nscurl_paused()
 
@@ -367,8 +399,40 @@ def test_a_request_that_may_have_arrived_is_sent_no_more_often_than_on_staging(h
 @pytest.mark.parametrize("first", [REFUSED, PermissionError("blocked"), (0, b"", b"_kCFStreamErrorCodeKey=-2106")])
 def test_a_request_that_never_left_keeps_every_curl_attempt(hook, first):
     hook.replies[:] = [first, (7, b""), (0, DENY)]
+    answer = hook.module.send_to_hook_api({"a": 1}, "key")
+    if hook.checks_once:
+        assert (answer, hook.clients()) == ({}, ["nscurl", "curl"])
+    else:
+        assert (answer, hook.clients()) == ({"decision": "deny"}, ["nscurl", "curl", "curl"])
+
+
+def test_a_policy_check_nscurl_hangs_on_pauses_it_where_the_check_is_sent_once(hook):
+    """No time is left for curl, so without the pause every later check would hang and let its call through."""
+    if not hook.checks_once:
+        pytest.skip("curl gets the second attempt")
+    now = [1000.0]
+
+    def hang(argv, **kwargs):
+        if argv[0].endswith("scutil"):
+            return hook.module.subprocess.CompletedProcess(argv, 0, b"", b"")
+        now[0] += kwargs["timeout"]
+        raise TimeoutExpired(argv, kwargs["timeout"])
+
+    with mock.patch.object(hook.module.time, "monotonic", lambda: now[0]), \
+         mock.patch.object(hook.module.subprocess, "run", hang):
+        assert hook.module.send_to_hook_api({"a": 1}, "key") == {}
+    assert now[0] - 1000 <= hook.module.PRETOOL_CURL_TIMEOUT
+    hook.replies[:] = [(0, DENY)]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert hook.clients() == ["nscurl", "curl", "curl"]
+    assert hook.clients() == ["curl"]
+
+
+@pytest.mark.parametrize("error", [b"Can't read effective configuration from path 'x'",
+                                   b"Can't deserialize effective configuration from path 'x', no error"])
+def test_a_key_file_nscurl_cannot_read_sends_with_curl(hook, error):
+    hook.replies[:] = [(255, b"", error), (0, DENY)]
+    assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert hook.clients() == ["nscurl", "curl"]
 
 
 @pytest.mark.parametrize("body", [b'{"decision":}', b"{", b"[1,"])
@@ -405,6 +469,13 @@ def test_an_older_mac_sends_exactly_as_before(hook):
     hook.replies[:] = [(0, DENY)]
     with mock.patch.object(hook.module.os, "uname", return_value=mock.Mock(release="24.6.0"), create=True):
         assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    if hook.checks_once:
+        (client, argv, body), = hook.calls
+        at = next(i for i, arg in enumerate(argv) if arg.startswith("@/"))  # the auth header's private file
+        assert (client, argv[:at - 1] + argv[at + 1:], body) == (
+            "curl", ["curl", "-fsSL", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-",
+                     URL + "/v1/hooks/pretool"], b'{"a": 1}')
+        return
     assert hook.calls == [("curl", ["curl", "-fsSL", "-X", "POST", "-H", "Authorization: Bearer key",
                                     "-H", "Content-Type: application/json", "--data-binary", "@-",
                                     URL + "/v1/hooks/pretool"], b'{"a": 1}')]
