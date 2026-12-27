@@ -1333,7 +1333,12 @@ def _post_in_background(curl: List[str], api_key: str, body: bytes) -> None:
             os.dup2(null, stream)
         os.closerange(3, 256)
         if _nscurl_usable(curl[-1]):
-            _post_json(curl[-1], api_key, body, 10, 0)
+            try:
+                sent = _post_json(curl[-1], api_key, body, 10, 0).returncode == 0
+            except subprocess.TimeoutExpired:
+                sent = False
+            if _nscurl_failed and not sent:  # better reported twice than lost
+                _post_json(curl[-1], api_key, body, 10, 1)
         else:
             subprocess.run(curl, input=body)
     finally:

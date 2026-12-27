@@ -111,11 +111,21 @@ KEY_FILE = [
     ("        return None if NSCURL_NEVER_SENT",
      "        unread = b'effective configuration' in result.stderr\n        return None if unread or NSCURL_NEVER_SENT")]
 KEY_OFF_CHILD = [("""        if _nscurl_usable(curl[-1]):
-            _post_json(curl[-1], api_key, body, 10, 0)
+            try:
+                sent = _post_json(curl[-1], api_key, body, 10, 0).returncode == 0
+            except subprocess.TimeoutExpired:
+                sent = False
+            if _nscurl_failed and not sent:  # better reported twice than lost
+                _post_json(curl[-1], api_key, body, 10, 1)
         else:
             subprocess.run(curl, input=body)
 """, """        # Its curl, unlike the one given, keeps the key off the argv.
-        _post_json(curl[-1], api_key, body, 10, 0)
+        try:
+            sent = _post_json(curl[-1], api_key, body, 10, 0).returncode == 0
+        except subprocess.TimeoutExpired:
+            sent = False
+        if _nscurl_failed and not sent:  # better reported twice than lost
+            _post_json(curl[-1], api_key, body, 10, 1)
 """)]
 DIFFERENCES = {(tool, name): pairs for tools, name, pairs in [
     (TOOLS[1:], "_post_with_nscurl", KEY_FILE), (KEY_OFF_ARGV, "_post_in_background", KEY_OFF_CHILD),
@@ -405,6 +415,12 @@ printf '{head}'; cat '{reply}'
 
 REPO_REPORT = "hook._repo_gate_post('{}', 'key')"
 ERROR_REPORT = "hook._should_report = lambda: True; hook.report_error_to_gateway('boom', 'general', 'key')"
+NSCURL_HANGS = """send = hook._post_with_nscurl
+def hang(*args):
+    send(*args)
+    raise hook.subprocess.TimeoutExpired("nscurl", 10)
+hook._post_with_nscurl = hang
+"""
 NEVER_SENT = "echo 'Error Domain=NSURLErrorDomain Code=-1004' >&2"
 
 
@@ -414,10 +430,13 @@ NEVER_SENT = "echo 'Error Domain=NSURLErrorDomain Code=-1004' >&2"
     (REPO_REPORT, "printf 'HTTP/1.1 200 OK\\n\\n'", ["nscurl"]),
     (ERROR_REPORT, "printf 'HTTP/1.1 200 OK\\n\\n'", ["nscurl"]),
     (REPO_REPORT, NEVER_SENT, ["nscurl", "curl"]),
+    (REPO_REPORT, ":", ["nscurl", "curl"]),
+    (REPO_REPORT, "printf 'HTTP/1.1 307 Moved\\n\\n'", ["nscurl", "curl"]),
+    (NSCURL_HANGS + REPO_REPORT, ":", ["nscurl", "curl"]),
     (REPO_REPORT, "printf 'HTTP/1.1 500 Error\\n\\n'", ["nscurl"]),
     ("hook._nscurl_failed = True; " + REPO_REPORT, ":", ["curl"]),
     ("hook.get_nscurl_enabled = lambda: False; " + REPO_REPORT, ":", ["curl"])])
-def test_a_background_report_never_holds_the_hook_and_is_sent_once(tmp_path, tool, report, nscurl, expected):
+def test_a_background_report_never_holds_the_hook_and_is_not_lost(tmp_path, tool, report, nscurl, expected):
     if tool in KEY_OFF_ARGV and report == ERROR_REPORT:
         pytest.skip("waits for its error report")
     log, release, state = tmp_path / "log", tmp_path / "release", tmp_path / ".unbound" / "nscurl"
@@ -444,6 +463,8 @@ def test_a_background_report_never_holds_the_hook_and_is_sent_once(tmp_path, too
     time.sleep(0.3)
     assert log.read_text().split() == expected
     assert not list(state.glob("body-*"))
+    paused = state / "paused"
+    assert (paused.exists() and time.time() - paused.stat().st_mtime < 60) is (expected == ["nscurl", "curl"])
     if tool in KEY_OFF_ARGV and "nscurl" in expected:
         assert "Bearer" not in (tmp_path / "argv").read_text()
 
