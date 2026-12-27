@@ -80,7 +80,7 @@ APPROVAL_TIMEOUT = 4 * 60 * 60
 # classifier path always timed out.
 PRETOOL_CURL_TIMEOUT = 12
 # A check is sent once, so nscurl leaves curl time to answer when it hangs.
-NSCURL_CHECK_TIMEOUT = 8
+NSCURL_CHECK_TIMEOUT = 9
 
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'

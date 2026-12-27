@@ -589,13 +589,13 @@ def test_a_policy_check_nscurl_hangs_on_pauses_it_where_the_check_is_sent_once(h
             limits.append(kwargs["timeout"])
         return run(argv, **kwargs)
 
-    hook.replies[:] = [TimeoutExpired("nscurl", 8), (0, DENY), (0, DENY)]
+    hook.replies[:] = [TimeoutExpired("nscurl", 9), (0, DENY), (0, DENY)]
     with mock.patch.object(hook.module.time, "monotonic", lambda: now[0]), \
          mock.patch.object(hook.module.subprocess, "run", hang):
         for _ in range(2):
             assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl", "curl", "curl"]
-    assert limits == [8, 4, 12]
+    assert limits == [9, 3, 12]
 
 
 def test_a_check_nscurl_never_sent_leaves_curl_the_rest_of_the_time_limit(hook):
@@ -613,7 +613,7 @@ def test_a_check_nscurl_never_sent_leaves_curl_the_rest_of_the_time_limit(hook):
     with mock.patch.object(hook.module.time, "monotonic", lambda: now[0]), \
          mock.patch.object(hook.module.subprocess, "run", refuse):
         assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert limits == [8, 9]
+    assert limits == [9, 9]
 
 
 @pytest.mark.parametrize("error", [b"Can't read effective configuration from path 'x'",
