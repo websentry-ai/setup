@@ -105,7 +105,7 @@ class TestSetupDoesNotDependOnCursorBeingInstalled(unittest.TestCase):
              patch.object(MDM, "download_file", side_effect=fake_download), \
              patch.object(MDM.platform, "system", return_value="Windows"), \
              patch.object(MDM, "find_cursor_exe", return_value=None):
-            success, _ = MDM.setup_hooks()
+            success, *_ = MDM.setup_hooks()
 
         self.assertTrue(success)
         self.assertTrue((enterprise / "hooks.json").is_file())

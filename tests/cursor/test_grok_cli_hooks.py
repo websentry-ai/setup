@@ -154,7 +154,7 @@ def test_mdm_setup_hooks_writes_grok_entries_for_the_enterprise_script(tmp_path,
         return True
     monkeypatch.setattr(mdm, "download_file", fake_download)
 
-    ok, _ = mdm.setup_hooks()
+    ok, *_ = mdm.setup_hooks()
     assert ok
     parsed = _entries(grok.read_text())
     script = enterprise / "hooks" / "unbound.py"

@@ -1069,7 +1069,9 @@ REQUIRED_HOOK_EVENTS = ("preToolUse", "beforeShellExecution", "beforeMCPExecutio
 APPROVAL_HOOK_EVENTS, APPROVAL_WAIT_SECONDS = ("preToolUse", "beforeShellExecution", "beforeMCPExecution"), 4 * 60 * 60
 
 
-def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
+def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool, str]:
+    """Returns (ok, hooks_changed, why it failed)."""
+    failed = "Failed to setup hooks"
     enterprise_dir = get_enterprise_hooks_dir()
     hooks_dir = enterprise_dir / "hooks"
     hooks_json = enterprise_dir / "hooks.json"
@@ -1093,7 +1095,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     print("\n📥 Downloading hooks configuration...")
     if not download_file(HOOKS_URL, temp_hooks_json):
-        return False, False
+        return False, False, failed
 
     try:  # a bad download must not replace a working file
         cursor_hooks = json.loads(temp_hooks_json.read_text(encoding="utf-8"))["hooks"]
@@ -1106,7 +1108,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
             raise ValueError("a policy check would time out before a Slack approval can arrive")
     except Exception as e:
         print(f"⚠️  Could not install hooks.json: {e}")
-        return False, False
+        return False, False, failed
 
     # Windows: rewrite bare `.py` commands to an explicit Python launcher call.
     if platform.system().lower() == "windows":
@@ -1121,7 +1123,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         temp_hooks_json.replace(hooks_json)
     except Exception as e:
         debug_print(f"Failed to handle hooks.json: {e}")
-        return False, False
+        return False, False, failed
     print("✅ hooks.json downloaded")
     # The rename above swaps in a new root-owned file, so no old owner or symlink survives here.
     # Always reset its mode: it picks the command every Cursor user runs.
@@ -1132,7 +1134,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     print("📥 Downloading unbound.py script...")
     if not download_file(SCRIPT_URL, script_path, gateway_url):
-        return False, hooks_changed
+        return False, hooks_changed, failed
     print("✅ unbound.py downloaded")
 
     try:
@@ -1149,9 +1151,9 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     if not write_grok_managed_hooks(cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {shlex.quote(event)}"):
         if hooks_changed:  # Cursor's hooks are in place; a later run sees hooks.json unchanged and wouldn't restart
             restart_cursor()
-        return False, hooks_changed
+        return False, hooks_changed, "grok managed_config.toml write failed"
 
-    return True, hooks_changed
+    return True, hooks_changed, ""
 
 
 def find_cursor_exe() -> Optional[str]:
@@ -2843,10 +2845,10 @@ def main():
 
     # Setup hooks
     debug_print("Setting up hooks...")
-    hooks_success, hooks_changed = setup_hooks(gateway_url=gateway_url)
+    hooks_success, hooks_changed, hooks_error = setup_hooks(gateway_url=gateway_url)
     if not hooks_success:
-        print("\n❌ Failed to setup hooks")
-        report("deferred", "Failed to setup hooks")
+        print(f"\n❌ {hooks_error}")
+        report("deferred", hooks_error)
         return False
     debug_print("Hooks setup complete")
 
