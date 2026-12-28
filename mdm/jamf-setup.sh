@@ -1,6 +1,6 @@
 #!/bin/bash
-# Unbound setup for a pkg deployed from your own Jamf. Downloads nothing; its only
-# network call is the install report POST to your backend. Run it After the pkg.
+# Unbound setup for a pkg deployed from your own Jamf. Downloads nothing; it only
+# calls your backend, for the install report. Run it After the pkg.
 # Parameters: $4 api key, $5 "include-browser-extension" for older runtimes only (an old discovery key is ignored), $6 backend url, $7 gateway url,
 # $8 clear, $9 backfill, $10 skip-managed-settings, $11 frontend url.
 set -euo pipefail
@@ -29,6 +29,78 @@ normalize_url() {
   printf '%s' "$v"
 }
 
+# macOS's nscurl negotiates post-quantum key exchange and its curl does not.
+NSCURL="/usr/bin/nscurl"
+
+# Same rules as _nscurl_usable in each tool's setup.py, which explains them.
+# shellcheck disable=SC2329  # invoked from the EXIT trap
+nscurl_usable() {
+  local major dir file newest="" proxies on=' : 1'
+  major="$(sw_vers -productVersion | cut -d. -f1)"
+  [[ -x "$NSCURL" && "$major" -ge 26 ]] || return 1
+  [[ -z "${https_proxy:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]] || return 1
+  [[ -z "${CURL_CA_BUNDLE:-}${SSL_CERT_FILE:-}${SSL_CERT_DIR:-}" ]] || return 1
+  for dir in "${CURL_HOME:-}" "${XDG_CONFIG_HOME:-}" "${HOME:-}" ~root; do
+    [[ ! -f "$dir/.curlrc" && ! -f "$dir/curlrc" && ! -f "$dir/.config/curlrc" ]] || return 1
+  done
+  for file in /Users/*/{.claude/hooks,.codex/hooks,.copilot/hooks,.cursor/hooks,.gemini/antigravity-hooks,.augment/hooks}/.policy_cache.json; do
+    [[ -f "$file" && "$file" != /Users/Shared/* ]] || continue
+    [[ -n "$newest" && ! "$file" -nt "$newest" ]] || newest="$file"
+  done
+  [[ -n "$newest" && -z "$(find "${newest%/.*/*/*}/.unbound/nscurl/paused" -mmin -1440 2>/dev/null)" ]] || return 1
+  [[ "$(run_with_timeout 5 plutil -extract nscurl_enabled raw -o - "$newest" 2>/dev/null)" == true ]] || return 1
+  proxies="$(run_with_timeout 2 scutil --proxy 2>/dev/null)" || return 1
+  [[ ! "$proxies" =~ (HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable)$on ]]
+}
+
+# shellcheck disable=SC2329  # invoked from the EXIT trap
+run_nscurl() {
+  run_with_timeout "$1" "$NSCURL" -i --ignore-location --fast-connect-timeout -m "$@" 2>&1
+}
+
+# Prints the report's HTTP status, 000 without one. Fails when curl should send it, never once it may have arrived.
+# shellcheck disable=SC2329  # invoked from the EXIT trap
+nscurl_report() {
+  local url="$1" body="$2" config reply answered='HTTP/[0-9.]+ ([2-5][0-9][0-9])'
+  local never_sent='NSURLErrorDomain Code=-(1003|1004|1006|1009|1022|120[0-6])[^0-9]|_kCFStreamErrorCodeKey=-2106'
+  [[ "$url" == https://* ]] && nscurl_usable || return 1
+  # A network can drop nscurl's larger handshake without a word, so the report waits for one reply first.
+  [[ "$(run_nscurl 12 "${url%"${url#https://*/}"}")" =~ $answered ]] || return 1
+  # Any local user can read arguments, so the key goes in a configuration. The rest of it is nscurl's own defaults.
+  config="$(printf '{"$version": 100000, "$archiver": "NSKeyedArchiver", "$top": {"root": {"CF$UID": 1}}, "$objects": ["$null",
+    {"$class": {"CF$UID": 3}, "HTTPAdditionalHeaders": {"CF$UID": 2}, "TLSMinimumSupportedProtocol": 8,
+     "HTTPMaximumConnectionsPerHost": 6, "timeoutIntervalForRequest": 60.0, "allowsCellularAccess": true,
+     "allowsConstrainedNetworkAccess": true, "_allowsVirtualInterfaces": true, "_allowsTLSSessionResumption": true,
+     "_allowsTLSFallback": true, "usesClassicLoadingMode": true},
+    {"$class": {"CF$UID": 4}, "NS.keys": [{"CF$UID": 5}], "NS.objects": [{"CF$UID": 6}]},
+    {"$classname": "NSURLSessionConfiguration", "$classes": ["NSURLSessionConfiguration", "NSObject"]},
+    {"$classname": "NSDictionary", "$classes": ["NSDictionary", "NSObject"]},
+    "X-API-KEY", "%s"]}' "$(json_escape "$API_KEY")" | plutil -convert xml1 -o - -)" || return 1
+  # bash has already deleted the files behind 3 and 4 when nscurl reads them. Without room for them, curl needs none.
+  exec 3<<<"$config" 4<<<"$body" || return 1
+  reply="$(run_nscurl 10 -M POST -H 'Content-Type: application/json' -H 'Accept-Encoding: identity' \
+    --effective-configuration-read /dev/fd/3 -T /dev/fd/4 "$url")" || true
+  if [[ "$reply" =~ $answered ]]; then
+    [[ "${BASH_REMATCH[1]}" != [34]?? ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    [[ ! "$reply" =~ $never_sent ]] || return 1
+    printf 000
+  fi
+}
+
+# Prints the HTTP status of the install report POST.
+# shellcheck disable=SC2329  # invoked from the EXIT trap
+post_report() {
+  local url
+  url="$(normalize_url "$BACKEND_URL")/api/v1/automations/mdm/install-report/"
+  nscurl_report "$url" "$1" 2>/dev/null && return
+  printf 'X-API-KEY: %s\n' "$API_KEY" | curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "$url" \
+    -H 'Content-Type: application/json' \
+    -H @- \
+    -d "$1" 2>/dev/null
+}
+
 # shellcheck disable=SC2329  # invoked from the EXIT trap
 report() {
   local serial version body http_code
@@ -38,11 +110,7 @@ report() {
     "$(json_escape "$serial")" "$(json_escape "$CURRENT_STEP")" "$1" \
     "$(json_escape "$version")" "$(json_escape "$(hostname)")" \
     "$(json_escape "$(sw_vers -productVersion)")" "$(date +%s)")"
-  http_code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
-    -X POST "$(normalize_url "$BACKEND_URL")/api/v1/automations/mdm/install-report/" \
-    -H 'Content-Type: application/json' \
-    -H "X-API-KEY: ${API_KEY}" \
-    -d "$body" 2>/dev/null)" || http_code="000"
+  http_code="$(post_report "$body")" || http_code="000"
   case "$http_code" in
     2??) ;;
     *) echo "::install-report POST failed: HTTP ${http_code} (step=${CURRENT_STEP})" >&2 ;;
