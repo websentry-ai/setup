@@ -3,10 +3,12 @@ in MDM policies and crons. Every form of it must parse and be ignored — and it
 must never reach the per-tool MDM scripts, which reject unknown arguments."""
 
 import os
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 
-from tests.conftest import load_module
+from tests.conftest import REPO, load_module
 
 onboard = load_module("mdm/onboard.py")
 
@@ -116,6 +118,43 @@ def test_device_identity_matches_the_per_tool_mdm_scripts():
     must resolve the same one or the backend mints a second owner for one machine."""
     per_tool = load_module("claude-code/hooks/mdm/setup.py")
     assert onboard.get_device_identifier() == per_tool.get_device_identifier()
+
+
+@pytest.mark.parametrize("nscurl_says, clients", [
+    (b'HTTP/1.1 200 OK\r\n\r\n{"api_key": "OWNER-KEY"}', ["nscurl"]),
+    (b"HTTP/1.1 403 Forbidden\r\n\r\n", ["nscurl", "curl"]), (b"", ["nscurl", "curl"]), (None, ["curl"])])
+def test_the_owner_key_lookup_tries_nscurl_first(monkeypatch, nscurl_says, clients):
+    """With the sender of the real Claude Code installer; None is that installer failing to download."""
+    ran = []
+
+    def fetch_script(url):
+        assert url.startswith(onboard._RAW_SETUP) and nscurl_says is not None
+        return (REPO / url[len(onboard._RAW_SETUP) + 1:]).read_bytes()
+
+    def run(cmd, **kwargs):
+        ran.append(os.path.basename(cmd[0]))
+        assert "ADMIN-KEY" not in " ".join(cmd)
+        if ran[-1] == "nscurl":
+            return subprocess.CompletedProcess(cmd, 0, nscurl_says, b"")
+        return subprocess.CompletedProcess(cmd, 0, '{"api_key": "OWNER-KEY"}\n200', "")
+
+    monkeypatch.setenv("_UNBOUND_SETUP_NSCURL", "1")
+    monkeypatch.setattr(onboard, "fetch_script", fetch_script)
+    monkeypatch.setattr(onboard, "get_device_identifier", lambda: "SERIAL")
+    monkeypatch.setattr(onboard.sys, "platform", "darwin")
+    monkeypatch.setattr(onboard.os, "uname", lambda: SimpleNamespace(release="25.0.0"), raising=False)
+    monkeypatch.setattr(onboard.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(onboard.subprocess, "run", run)
+    assert onboard.fetch_device_owner_key("ADMIN-KEY", "https://b") == "OWNER-KEY"
+    assert ran == clients
+
+
+@pytest.mark.parametrize("platform, release", [("linux", "6.1.0"), ("win32", ""), ("darwin", "24.6.0")])
+def test_the_owner_key_lookup_downloads_no_sender_where_there_is_no_nscurl(monkeypatch, platform, release):
+    monkeypatch.setattr(onboard, "fetch_script", lambda url: pytest.fail("downloaded"))
+    monkeypatch.setattr(onboard.sys, "platform", platform)
+    monkeypatch.setattr(onboard.os, "uname", lambda: SimpleNamespace(release=release), raising=False)
+    assert onboard._nscurl_answer("https://b/", "ADMIN-KEY") is None
 
 
 def test_unresolvable_owner_skips_discovery_without_failing_the_enrollment(monkeypatch, capsys):

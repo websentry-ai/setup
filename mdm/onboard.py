@@ -98,6 +98,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import types
 import urllib.parse
 from pathlib import Path
 
@@ -462,6 +463,18 @@ def get_device_identifier():
     return None
 
 
+def _nscurl_answer(url: str, admin_api_key: str):
+    """(HTTP status, reply) through the Claude Code installer's post-quantum sender, or None when curl should ask."""
+    if sys.platform != "darwin" or int(os.uname().release.split(".")[0]) < 25:
+        return None
+    try:
+        installer = types.ModuleType("claude_code_setup")
+        exec(compile(fetch_script(TOOLS[0][1]), TOOLS[0][1], "exec"), installer.__dict__)
+        return installer._nscurl_first(url, "GET", {"Authorization": f"Bearer {admin_api_key}"}, None, 30)[0]
+    except Exception:
+        return None
+
+
 def fetch_device_owner_key(admin_api_key: str, backend_url: str):
     """Resolves the API key of the user this device belongs to, from its hardware
     serial. This is what replaces the org discovery key: the scan authenticates as
@@ -491,8 +504,10 @@ def fetch_device_owner_key(admin_api_key: str, backend_url: str):
            "--retry", "7", "--retry-max-time", "180", "--retry-connrefused",
            "-H", "@-", "--", url]
     try:
-        result = subprocess.run(cmd, input=f"Authorization: Bearer {admin_api_key}\n",
-                                capture_output=True, text=True, timeout=300)
+        answer = _nscurl_answer(url, admin_api_key)
+        result = subprocess.CompletedProcess(
+            [], 0, f"{answer[1].decode('utf-8')}\n{answer[0]}") if answer else subprocess.run(
+            cmd, input=f"Authorization: Bearer {admin_api_key}\n", capture_output=True, text=True, timeout=300)
     except Exception as e:
         print(f"❌ [Discovery] device-owner key lookup failed: {e}", file=sys.stderr)
         return None
