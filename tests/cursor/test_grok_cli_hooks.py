@@ -971,6 +971,8 @@ def test_a_trim_keeps_only_the_turns_still_active(run):
     ({"command": "curl", "args": ["--proxy-user", "bob:hunter2", "-U", "bob:hunter2", "--proxy-user=bob:hunter2"]},
      {"command": "curl", "args": ["--proxy-user", "bob:***", "-U", "bob:***", "--proxy-user=bob:***"]}),
     ({"command": "bash", "args": ["-c", "curl -H 'Authorization: Token hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -H 'Authorization: ***' x"]}),
+    ({"command": "bash", "args": ["-c", "curl -H 'Authorization:Bearer hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -H 'Authorization:***' x"]}),
+    ({"command": "bash", "args": ["-c", "run auth:8080 token:/srv/x"]}, {"command": "bash", "args": ["-c", "run auth:8080 token:/srv/x"]}),
     # Policies match on hosts and paths, so these stay.
     *((cfg, cfg) for cfg in (
         {"command": "npx", "args": ["srv", "-H", "localhost", "/data", "--headers", "true", "/data", "--headers", "auth.json", "/data", "--no-headers", "C:/x.csv", "-DHost:80"]},

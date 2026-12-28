@@ -3262,7 +3262,7 @@ _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     r'(://)([^/?#\s]+)(?=@)',
     r'([?&][^=&#\s]+=)([^&#\s"\']+)',
     r'(?<![\w-])((?:-u|--[\w-]*user(?:name)?)[=\s]*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',
-    rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*){_MCP_SECRET_VALUE}',
+    rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:(?=\s|(?:bearer|basic|token)\s))\s*){_MCP_SECRET_VALUE}',
     rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)(?!-){_MCP_SECRET_VALUE}',
     r'()(?<![\w@/.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
