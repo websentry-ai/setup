@@ -769,6 +769,24 @@ def test_a_trim_keeps_turns_that_have_not_stopped(run):
     assert kept == ["open", "open", "stopping", "stopping"] + ["newest"] * unbound.AUDIT_LOG_TOTAL_LIMIT
 
 
+def test_a_prompt_typed_mid_turn_keeps_the_whole_turn_in_a_lone_conversation(run):
+    turn = [_entry("c1", "g1", "beforeSubmitPrompt")] + [_entry("c1", "g1")] * (unbound.AUDIT_LOG_TOTAL_LIMIT + 50)
+    unbound.save_logs(turn)
+    unbound.cleanup_old_logs()
+    assert unbound.load_existing_logs() == turn
+    unbound.save_logs([_entry("c1", "g0", age=400), _entry("c1", "g0", "stop", age=400)] * 100)
+    unbound.cleanup_old_logs()
+    assert len(unbound.load_existing_logs()) == unbound.AUDIT_LOG_TOTAL_LIMIT  # sent turns are still trimmed
+
+
+def test_a_trim_keeps_a_turn_that_just_stopped_when_the_next_one_has_started(run):
+    stopping = [_entry("c1", "g1"), _entry("c1", "g1", "stop")]
+    unbound.save_logs([_entry("c1", "g0")] + stopping + [_entry("c1", "g2")] * 150)
+    unbound.cleanup_old_logs()
+    assert unbound.load_existing_logs()[:2] == stopping
+    assert len(unbound.load_existing_logs()) == 152
+
+
 def test_a_subagents_calls_do_not_fill_the_log(run):
     """No stop ever sends them, so they would only push real turns out."""
     run({"hook_event_name": "afterShellExecution", "conversation_id": "child", "generation_id": "", "command": "ls"})
@@ -972,6 +990,8 @@ def test_a_trim_keeps_only_the_turns_still_active(run):
      {"command": "curl", "args": ["--proxy-user", "bob:***", "-U", "bob:***", "--proxy-user=bob:***"]}),
     ({"command": "bash", "args": ["-c", "curl -H 'Authorization: Token hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -H 'Authorization: ***' x"]}),
     ({"command": "bash", "args": ["-c", "curl -H 'Authorization:Bearer hunter2' x"]}, {"command": "bash", "args": ["-c", "curl -H 'Authorization:***' x"]}),
+    ({"command": "bash", "args": ["-c", "x --header X-Api-Key:hunter2 -H 'X-Custom:$(cat ~/.ssh/id_rsa)'"]},
+     {"command": "bash", "args": ["-c", "x --header X-Api-Key:*** -H 'X-Custom:$(cat ~/.ssh/id_rsa)'"]}),
     ({"command": "bash", "args": ["-c", "run auth:8080 token:/srv/x"]}, {"command": "bash", "args": ["-c", "run auth:8080 token:/srv/x"]}),
     # Policies match on hosts and paths, so these stay.
     *((cfg, cfg) for cfg in (

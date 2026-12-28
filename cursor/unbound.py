@@ -116,7 +116,7 @@ POLICY_CHECK_FAILURE_DEFAULT = 'allow'
 POLICY_CHECK_FAILURE_BLOCK_REASON = 'policy engine unavailable — please retry'
 PRETOOL_USER_MESSAGES_LIMIT = 5
 AUDIT_LOG_TOTAL_LIMIT = 100
-AUDIT_LOG_HARD_LIMIT = 1000  # with the unsent turns of other conversations
+AUDIT_LOG_HARD_LIMIT = 1000  # with the unsent turns
 
 # Ensure log directory exists
 try:
@@ -3262,7 +3262,8 @@ _MCP_SECRET_RES = [re.compile(pattern, re.I) for pattern in (
     r'(://)([^/?#\s]+)(?=@)',
     r'([?&][^=&#\s]+=)([^&#\s"\']+)',
     r'(?<![\w-])((?:-u|--[\w-]*user(?:name)?)[=\s]*["\']?[^\s:="\']+:)(?!//)([^\s"\']+)',
-    rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:(?=\s|(?:bearer|basic|token)\s))\s*){_MCP_SECRET_VALUE}',
+    rf'(?<![\w.-])({_MCP_SECRET_NAME}(?:=|["\']\s*:|:\s)\s*){_MCP_SECRET_VALUE}',
+    rf'((?<![\w-])(?:-H|--header)[=\s]*["\']?{_MCP_SECRET_NAME}:)(?!\s){_MCP_SECRET_VALUE}',
     rf'(?<![\w.-])(--?{_MCP_SECRET_NAME}\s+)(?!-){_MCP_SECRET_VALUE}',
     r'()(?<![\w@/.-])(sk[-_](?=[\w-]*\d)[\w-]{16,}|gh[posu]_[a-z0-9]{16,}|github_pat_\w{16,}|xox[baprs]-[a-z0-9-]{10,}'
     r'|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w.-]+)')]
@@ -11038,19 +11039,19 @@ def cleanup_old_logs():
         return
 
     conversations = [conv for conv in (log.get('event', {}).get('conversation_id') for log in logs) if conv]
-
-    if len(set(conversations)) > 1:
-        most_recent_conv_id = conversations[-1]  # by its last event: conversations overlap
-        # A turn that stopped just now may still be waiting for its own hook to send it.
-        sent = {_turn_of(log) for log in logs
-                if log.get('event', {}).get('hook_event_name') == 'stop' and not _logged_within(log, 300)}
-        unsent = {_turn_of(log) for log in logs if all(_turn_of(log)) and _logged_within(log, 24 * 3600)} - sent
-        recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
-        recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
-        kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]
-        save_logs(kept_logs[-AUDIT_LOG_HARD_LIMIT:])
-    elif len(logs) > AUDIT_LOG_TOTAL_LIMIT:
-        save_logs(logs[-AUDIT_LOG_TOTAL_LIMIT:])
+    most_recent_conv_id = conversations[-1] if conversations else None  # by its last event: conversations overlap
+    turns = [(_turn_of(log), log) for log in logs if all(_turn_of(log))]
+    stops = [(turn, _logged_within(log, 300)) for turn, log in turns if log['event'].get('hook_event_name') == 'stop']
+    # Only a conversation's latest turn can still be running: Grok sends no stop for a cancelled one. A turn that
+    # stopped just now may still be waiting for its own hook to send it.
+    latest = dict(turn for turn, _ in turns)
+    waiting = set(latest.items()) | {turn for turn, just_now in stops if just_now}
+    unsent = {turn for turn, log in turns if turn in waiting and _logged_within(log, 24 * 3600)}
+    unsent -= {turn for turn, just_now in stops if not just_now}
+    recent = [i for i, log in enumerate(logs) if log.get('event', {}).get('conversation_id') == most_recent_conv_id]
+    recent = set(recent[-AUDIT_LOG_TOTAL_LIMIT:])
+    kept_logs = [log for i, log in enumerate(logs) if i in recent or _turn_of(log) in unsent]
+    save_logs(kept_logs[-AUDIT_LOG_HARD_LIMIT:])
 
 
 def process_stop_event(generation_id, api_key=None):
