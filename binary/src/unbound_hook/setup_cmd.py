@@ -116,7 +116,7 @@ def _parse_args(argv):
 REPORT_TIMEOUT_SECONDS = 5
 
 
-def _post_json(url, body, headers, timeout=REPORT_TIMEOUT_SECONDS):
+def _post_json(url, body, headers, timeout=REPORT_TIMEOUT_SECONDS, once=False):
     """POST a JSON body (the system trust store, as every call here uses).
     Returns (http status, response bytes); status 0 when nothing came back. Never raises.
     The headers carry keys, and any local user can read a process's argv, so they go to
@@ -126,7 +126,7 @@ def _post_json(url, body, headers, timeout=REPORT_TIMEOUT_SECONDS):
         headers = {"Content-Type": "application/json", **headers}
         data = json.dumps(body).encode("utf-8")
         answer, timeout = load_mdm_setup_module("claude-code")._nscurl_first(
-            url, "POST", headers, data, timeout, once=True)
+            url, "POST", headers, data, timeout, once)
         if answer:
             return answer
         fd, header_file = tempfile.mkstemp(prefix=".unbound-headers.")
@@ -420,7 +420,7 @@ def _post_hook_errors(url, api_key, hook_source, hook_sha, batch, secrets=()) ->
                "message": _redact_hook_error(entry["message"], (api_key, *secrets))}
               for entry in batch]
     code, answer = _post_json(url, {"errors": errors, "hook_source": hook_source, "hook_sha": hook_sha},
-                              {"Authorization": f"Bearer {api_key}"})
+                              {"Authorization": f"Bearer {api_key}"}, once=True)
     if code <= 0 or code >= 500:
         return "down"
     try:

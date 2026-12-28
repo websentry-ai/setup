@@ -12,6 +12,7 @@ import re
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +66,16 @@ def _run(backend, *extra):
 
 def _run_reports(backend):
     return [r for r in backend.requests if r["path"] == "/api/v1/automations/mdm/install-report/"]
+
+
+def test_curl_may_repeat_a_run_report_but_never_hook_errors(monkeypatch):
+    once = []
+    sender = SimpleNamespace(_nscurl_first=lambda *args: once.append(args[-1]) or ((200, b"{}"), 0))
+    monkeypatch.setattr(setup_cmd, "load_mdm_setup_module", lambda tool: sender)
+    opts = {"backend_url": "https://backend.example", "api_key": "key", "skip_managed_settings": False}
+    setup_cmd._send_run_report(opts, "serial", "start", dict)
+    setup_cmd._post_hook_errors("https://gateway.example/v1/hooks/errors", "key", "claude-code", "sha", [{"message": "m"}])
+    assert once == [False, True]
 
 
 # --- Step 2: start and end reports -------------------------------------------
