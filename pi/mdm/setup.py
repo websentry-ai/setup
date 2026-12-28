@@ -68,7 +68,9 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 import random
+import re
 import select
 import shutil
 import signal
@@ -81,7 +83,7 @@ import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 try:
     import pwd
@@ -938,6 +940,152 @@ def detect_install_state(user_homes) -> str:
 # --- the per-application key --------------------------------------------------------------
 
 
+NSCURL_PATH = "/usr/bin/nscurl"
+# "1" while this run may use nscurl, "" once it may not. In env, so every tool's module and later fork shares it.
+NSCURL_ENV = "_UNBOUND_SETUP_NSCURL"
+# Errors nscurl prints only when no connection was made, so nothing was sent.
+NSCURL_NEVER_SENT = re.compile(
+    rb"NSURLErrorDomain Code=-(?:1003|1004|1006|1009|1022|120[0-6])\b|_kCFStreamErrorCodeKey=-2106\b")
+
+
+def _saved_nscurl_switch(home) -> Tuple[float, bool]:
+    """(when, the org's nscurl switch) as a hook under this home last saved it; setup itself is never told it.
+    Off for the day after a hook found that nscurl does not work here."""
+    saved = [(0.0, False)]
+    for hooks_dir in (".claude/hooks", ".codex/hooks", ".copilot/hooks", ".cursor/hooks",
+                      ".gemini/antigravity-hooks", ".augment/hooks"):
+        try:
+            fd = os.open(os.path.join(home, hooks_dir, ".policy_cache.json"), os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                saved.append((os.fstat(fd).st_mtime, json.loads(f.read(1 << 24)).get("nscurl_enabled") is True))
+        except (OSError, ValueError, AttributeError):
+            continue
+    when, switch = max(saved)
+    try:
+        paused = os.stat(os.path.join(home, ".unbound/nscurl/paused")).st_mtime
+    except OSError:
+        paused = 0
+    return when, switch and abs(time.time() - paused) >= 24 * 3600
+
+
+def _nscurl_switch_on() -> bool:
+    """The latest answer any home on this Mac holds, each read as its own user."""
+    return max((tuple(_run_as_user(username, _saved_nscurl_switch, home, _timeout=5) or (0.0, False))
+                for username, home in get_all_user_homes()), default=(0.0, False))[1]
+
+
+def _nscurl_usable() -> bool:
+    """nscurl ignores curl's own proxy, certificate and config settings, so a Mac with any of them stays on curl."""
+    if sys.platform != "darwin" or int(os.uname().release.split(".")[0]) < 25 or not os.access(NSCURL_PATH, os.X_OK):
+        return False
+    if any(os.environ.get(name) for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
+                                             "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")):
+        return False
+    import pwd
+    folders = {os.environ.get(name) for name in ("CURL_HOME", "XDG_CONFIG_HOME", "HOME")} - {None, ""}
+    folders.add(pwd.getpwuid(os.geteuid()).pw_dir)  # curl looks here too, whatever HOME says
+    if any(os.path.isfile(os.path.join(folder, name))
+           for folder in folders for name in (".curlrc", "curlrc", ".config/curlrc")):
+        return False
+    if not _nscurl_switch_on():
+        return False
+    proxies = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, timeout=2)
+    return proxies.returncode == 0 and not re.search(
+        rb"\b(HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable) : 1\b",
+        proxies.stdout)
+
+
+def _nscurl_config(headers: Dict[str, str]) -> bytes:
+    """An nscurl configuration that adds these headers: nscurl reads no header file, and any local user can read its
+    arguments. The other settings are nscurl's own defaults, which a configuration without them would turn off."""
+    uid = plistlib.UID
+    strings = [*headers, *headers.values()]
+    refs = [uid(5 + i) for i in range(len(strings))]
+    return plistlib.dumps({
+        "$version": 100000, "$archiver": "NSKeyedArchiver", "$top": {"root": uid(1)},
+        "$objects": [
+            "$null",
+            {"$class": uid(3), "HTTPAdditionalHeaders": uid(2), "TLSMinimumSupportedProtocol": 8,
+             "HTTPMaximumConnectionsPerHost": 6, "timeoutIntervalForRequest": 60.0,
+             "allowsCellularAccess": True, "allowsConstrainedNetworkAccess": True, "_allowsVirtualInterfaces": True,
+             "_allowsTLSSessionResumption": True, "_allowsTLSFallback": True, "usesClassicLoadingMode": True},
+            {"$class": uid(4), "NS.keys": refs[:len(headers)], "NS.objects": refs[len(headers):]},
+            {"$classname": "NSURLSessionConfiguration", "$classes": ["NSURLSessionConfiguration", "NSObject"]},
+            {"$classname": "NSDictionary", "$classes": ["NSDictionary", "NSObject"]},
+            *strings,
+        ]}, fmt=plistlib.FMT_BINARY)
+
+
+def _run_nscurl(url: str, method: str, headers: Dict[str, str], body: Optional[bytes],
+                seconds: int) -> subprocess.CompletedProcess:
+    secret = {name: value for name, value in headers.items() if name in ("Authorization", "X-API-KEY")}
+    # Already deleted when nscurl reads them, so a killed run leaves no key or chat on disk.
+    with tempfile.TemporaryFile() as config, tempfile.TemporaryFile() as upload:
+        for file, data in ((config, _nscurl_config(secret)), (upload, body or b"")):
+            file.write(data)
+            file.seek(0)
+        args = [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(seconds), "-M", method,
+                "--effective-configuration-read", f"/dev/fd/{config.fileno()}",
+                "-H", "Accept-Encoding: identity"]  # as curl asks; a compressed reply cut short can print nothing
+        if body is not None:
+            args += ["-T", f"/dev/fd/{upload.fileno()}"]
+        for name in headers.keys() - secret.keys():
+            # Named, so the server's logs tell nscurl's requests from curl's.
+            args += ["-H", f"{name}: {headers[name]}{' nscurl' if name == 'User-Agent' else ''}"]
+        return subprocess.run(args + [url], capture_output=True, timeout=seconds,
+                              pass_fds=(config.fileno(), upload.fileno()))
+
+
+def _nscurl_reply(result: subprocess.CompletedProcess) -> Optional[Tuple[int, bytes]]:
+    """(HTTP status, reply), or None without a whole one: nscurl exits 0 whatever happened."""
+    reply = re.sub(rb"\A(?:HTTP/\S+ 1\d\d.*?\r?\n\r?\n)+", b"", result.stdout, flags=re.DOTALL)
+    head, *rest = re.split(rb"\r?\n\r?\n", reply, maxsplit=1)
+    status, payload = re.match(rb"HTTP/\S+ (\d{3})", head), b"".join(rest)
+    if not status or b"Load failed with error" in result.stderr:
+        return None
+    # nscurl still prints the 200 of a reply it lost part of.
+    if status.group(1).startswith(b"2"):
+        length = re.search(rb"(?im)^content-length:[ \t]*(\d+)", head)
+        if length and len(payload) != int(length.group(1)):
+            return None
+        if not length:
+            json.loads(payload.decode("utf-8"))
+    return int(status.group(1)), payload
+
+
+def _nscurl_first(url: str, method: str, headers: Dict[str, str], body: Optional[bytes], seconds: int,
+                  once: bool = False) -> Tuple[Optional[Tuple[int, bytes]], int]:
+    """(nscurl's answer, or None when curl should send it; the seconds curl then has). macOS's nscurl negotiates
+    post-quantum key exchange and its curl does not. `once` is for a message the server must not get twice: curl
+    does not repeat one that may have arrived, and its answer is then nscurl's error, or status 0 without one."""
+    if not url.startswith("https://"):
+        return None, seconds
+    if NSCURL_ENV not in os.environ:
+        os.environ[NSCURL_ENV] = ""
+        try:
+            # Outside any message's time limit: a network can drop nscurl's larger handshake without a word.
+            if _nscurl_usable() and _run_nscurl("/".join(url.split("/", 3)[:3]) + "/", "GET", {}, None,
+                                                12).stdout.startswith(b"HTTP/"):
+                os.environ[NSCURL_ENV] = "1"
+        except Exception:
+            pass
+    if not os.environ[NSCURL_ENV]:
+        return None, seconds
+    started, reply, never_sent = time.monotonic(), None, False
+    try:
+        result = _run_nscurl(url, method, headers, body, seconds)
+        never_sent = bool(NSCURL_NEVER_SENT.search(result.stderr))
+        reply = _nscurl_reply(result)
+    except Exception:  # not logged: it can carry the upload link
+        pass
+    if not reply:
+        os.environ[NSCURL_ENV] = ""  # the rest of the run is curl's
+    status = reply[0] if reply else 0
+    if 200 <= status < 300 or once and not never_sent and not 300 <= status < 500:
+        return reply or (0, b""), 0
+    return None, max(1, int(seconds - (time.monotonic() - started)))
+
+
 def fetch_api_key_from_mdm(base_url: str, app_name: Optional[str], auth_api_key: str,
                            device_id: str) -> Optional[str]:
     """Exchange the admin key for this org's pi application key. None on any failure.
@@ -957,8 +1105,10 @@ def fetch_api_key_from_mdm(base_url: str, app_name: Optional[str], auth_api_key:
     try:
         # Jitter first: a fleet-wide push otherwise has every device retrying in lockstep.
         time.sleep(random.uniform(0, MDM_RETRY_JITTER_SECONDS))
+        answer, _ = _nscurl_first(url, "GET", {"Authorization": f"Bearer {auth_api_key}"}, None, 30)
         # The PRIVILEGED admin key goes off-argv, via curl_with_auth's 0600 header file.
-        result = curl_with_auth(
+        result = subprocess.CompletedProcess(
+            [], 0, f"{answer[1].decode('utf-8')}\n{answer[0]}") if answer else curl_with_auth(
             [f"Authorization: Bearer {auth_api_key}"],
             ["-fsSL", "-w", "\n%{http_code}",
              "--max-time", "30", "--retry", "7", "--retry-max-time", "180",
@@ -1585,19 +1735,23 @@ def _removal_home_config(home):
 
 
 def _removal_post(url: str, body: dict, api_key: str) -> int:
-    """POST body with curl; the HTTP status, 0 when none came back. Never raises. The key goes in a 0600
+    """POST body; the HTTP status, 0 when none came back. Never raises. The key goes in a 0600
     header file, since any local user can read a process's arguments."""
     header_file = None
     try:
+        data = json.dumps(body).encode("utf-8")
+        answer, seconds = _nscurl_first(url, "POST", {"Content-Type": "application/json", "X-API-KEY": api_key}, data,
+                                        REMOVAL_EVENT_SECONDS)
+        if answer:
+            return answer[0]
         fd, header_file = tempfile.mkstemp(prefix=".unbound-removal.")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(f"Content-Type: application/json\nX-API-KEY: {api_key}\n")
         host = url.split("://", 1)[-1].split("/", 1)[0].rsplit("@", 1)[-1].split(":", 1)[0]
         proto = "=http,https" if host in ("localhost", "127.0.0.1") else "=https"  # the key is in the header
-        cmd = ["curl", "-q", "-sS", "--proto", proto, "-m", str(REMOVAL_EVENT_SECONDS),
+        cmd = ["curl", "-q", "-sS", "--proto", proto, "-m", str(seconds),
                "-X", "POST", "-w", "\n%{http_code}", "-H", f"@{header_file}", "--data-binary", "@-", "--", url]
-        result = subprocess.run(cmd, input=json.dumps(body).encode("utf-8"),
-                                capture_output=True, timeout=REMOVAL_EVENT_SECONDS + 3)
+        result = subprocess.run(cmd, input=data, capture_output=True, timeout=seconds + 3)
         return int((result.stdout or b"").rpartition(b"\n")[2].strip() or 0)
     except Exception:
         return 0
@@ -1943,6 +2097,10 @@ def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = DEFAU
         if removal is not None:
             body["removal"] = removal  # the receipt an earlier MDM clear left
         data = json.dumps(body)
+        answer, seconds = _nscurl_first(url, "POST", {"X-API-KEY": api_key, "Content-Type": "application/json"},
+                                        data.encode(), 10, once=True)
+        if answer:
+            return True if 200 <= answer[0] < 300 else None
         # X-API-KEY off-argv via a 0600 temp header file; body off-argv via stdin.
         result = curl_with_auth(
             [f"X-API-KEY: {api_key}"],
@@ -1950,7 +2108,7 @@ def notify_setup_complete(api_key: str, tool_type: str, backend_url: str = DEFAU
              "-H", "Content-Type: application/json",
              "--data-binary", "@-", url],
             input=data.encode(),
-            timeout=10,
+            timeout=seconds,
         )
         if result is None or getattr(result, "returncode", 1) != 0:
             debug_print("Setup completion notification did not land")
