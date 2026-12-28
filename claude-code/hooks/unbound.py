@@ -207,17 +207,14 @@ def report_error_to_gateway(message, category='general', api_key=None, extra=Non
             'hook_source': 'claude-code',
             'hook_sha': _hook_sha(),
         })
-        proc = subprocess.Popen(
+        _post_in_background(
             ["curl", "-fsSL", "-X", "POST",
              "-H", f"Authorization: Bearer {api_key}",
              "-H", "Content-Type: application/json",
              "--data-binary", "@-",
              f"{UNBOUND_GATEWAY_URL}/v1/hooks/errors"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            api_key, payload.encode(),
         )
-        proc.stdin.write(payload.encode())
-        proc.stdin.close()
     except Exception:
         pass
     finally:
@@ -1191,6 +1188,8 @@ def _check_pause_can_be_saved() -> None:
 def _nscurl_usable(url: str) -> bool:
     # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
     try:
+        if os.path.isdir(NSCURL_DIR):
+            _remove_leftover_bodies()  # here, so a Mac now on curl is cleaned too
         return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
                 and get_nscurl_enabled() and url.startswith('https://') and not _nscurl_paused()
                 and os.access(NSCURL_PATH, os.X_OK)
@@ -1230,7 +1229,6 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
     A request that may have arrived comes back with curl's own exit code, so it counts as an attempt."""
     try:
         os.makedirs(NSCURL_DIR, mode=0o700, exist_ok=True)
-        _remove_leftover_bodies()
         _check_pause_can_be_saved()
         fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
     except OSError:
@@ -1309,6 +1307,42 @@ def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int
     if _nscurl_failed and result.returncode == 0:
         _pause_nscurl()
     return result
+
+
+def _post_in_background(curl: List[str], api_key: str, body: bytes) -> None:
+    """Never waited on. A forked child tries nscurl where usable; everywhere else `curl` runs exactly as given."""
+    child = None
+    try:
+        # A fork beside another thread can deadlock, and once nscurl has failed only curl may still get through.
+        if (sys.platform == 'darwin' and get_nscurl_enabled() and not _nscurl_failed
+                and threading.active_count() == 1):
+            child = os.fork()
+    except Exception:
+        pass
+    if child is None:
+        proc = subprocess.Popen(curl, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.stdin.write(body)
+        proc.stdin.close()
+    if child != 0:
+        return
+    try:
+        os.setsid()
+        # The tool reads the hook's output until every copy of it is closed.
+        null = os.open(os.devnull, os.O_RDWR)
+        for stream in range(3):
+            os.dup2(null, stream)
+        os.closerange(3, 256)
+        if _nscurl_usable(curl[-1]):
+            try:
+                sent = _post_json(curl[-1], api_key, body, 10, 0).returncode == 0
+            except subprocess.TimeoutExpired:
+                sent = False
+            if _nscurl_failed and not sent:  # better reported twice than lost
+                _post_json(curl[-1], api_key, body, 10, 1)
+        else:
+            subprocess.run(curl, input=body)
+    finally:
+        os._exit(0)
 
 
 def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
@@ -5615,16 +5649,13 @@ def _repo_gate_incident_ordinal():
 
 def _repo_gate_post(body: str, api_key: str):
     """Never waited on, so the blocking path stays free of synchronous work."""
-    proc = subprocess.Popen(
+    _post_in_background(
         ['curl', '-fsSL', '--max-time', '10', '-X', 'POST',
          '-H', 'Authorization: Bearer %s' % api_key,
          '-H', 'Content-Type: application/json',
          '--data-binary', '@-',
          '%s/v1/hooks/pretool' % UNBOUND_GATEWAY_URL],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proc.stdin.write(body.encode())
-    proc.stdin.close()
+        api_key, body.encode())
 
 
 def _repo_gate_report(gate: Optional[Dict], block_policies: List[Dict], context: Dict):
@@ -13495,14 +13526,19 @@ def _upload_mcp_diagnostic(payload, api_key):
     except Exception as exc:
         log_error('mcp diagnostic serialize failed: %s' % exc, 'mcp_server')
         return
+    url = '%s/v1/hooks/mcp-diagnostics' % UNBOUND_GATEWAY_URL
     proc = None
     try:
+        if _nscurl_usable(url):
+            result = _post_json(url, api_key, body.encode(), 30, 0)
+            if result.returncode:
+                log_error('mcp diagnostic upload: exit %s' % result.returncode, 'mcp_server')
+            return
         proc = subprocess.Popen(
             ['curl', '-fsSL', '--max-time', '30', '-X', 'POST',
              '-H', 'Authorization: Bearer %s' % api_key,
              '-H', 'Content-Type: application/json',
-             '--data-binary', '@-',
-             '%s/v1/hooks/mcp-diagnostics' % UNBOUND_GATEWAY_URL],
+             '--data-binary', '@-', url],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         proc.communicate(body.encode(), timeout=35)
         # curl -f exits non-zero on HTTP/transfer errors without raising.
