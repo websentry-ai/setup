@@ -889,6 +889,21 @@ def test_a_mac_nscurl_does_not_suit_gives_curl_the_whole_time(setup, monkeypatch
 
 
 @MACOS_ONLY
+@pytest.mark.parametrize("setup, homes, client", [
+    *[(path, ["new"], "nscurl") for path in SETUPS], *[(path, [], "nscurl") for path in SETUPS if "mdm" in path],
+    *[(path, ["new", "off"], "curl") for path in SETUPS if "mdm" in path]], indirect=["setup"])
+def test_setup_uses_nscurl_until_a_hook_saves_the_switch(setup, monkeypatch, homes, client):
+    (setup.home / "off").mkdir()
+    (setup.home / ".claude").rename(setup.home / "off" / ".claude")
+    (setup.home / "off/.claude/hooks/.policy_cache.json").write_text('{"nscurl_enabled": false}')
+    if setup.managed:
+        monkeypatch.setattr(setup.module, "get_all_user_homes", lambda: [("someone", setup.home / name) for name in homes])
+    setup.replies[:] = [ACCEPTED if client == "nscurl" else _curl_reply()]
+    setup.module.notify_setup_complete("secret-key", "tool", backend_url=URL)
+    assert setup.clients() == [client]
+
+
+@MACOS_ONLY
 @pytest.mark.parametrize("setup", UPLOADERS, indirect=True)
 @pytest.mark.parametrize("status, reply", [
     (200, nscurl_reply(b"", headers=b"Content-Length: 0\n")), (204, nscurl_reply(b"", status=b"204 No Content"))])
@@ -936,7 +951,7 @@ def test_curl_only_has_the_time_nscurl_left_an_upload(setup, monkeypatch, method
 @MACOS_ONLY
 def test_setup_follows_the_switch_the_last_hook_saved(tmp_path):
     read = load_module(SETUPS[0])._saved_nscurl_switch
-    assert read(tmp_path) == (0.0, False)
+    assert read(tmp_path) == (0.0, True)
     for age, folder, saved in ((2, ".claude/hooks", '{"nscurl_enabled": true}'), (1, ".codex/hooks", "{}"),
                                (0, ".cursor/hooks", "not json")):
         (tmp_path / folder).mkdir(parents=True)

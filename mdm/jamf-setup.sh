@@ -47,8 +47,8 @@ nscurl_usable() {
     [[ -f "$file" && "$file" != /Users/Shared/* ]] || continue
     [[ -n "$newest" && ! "$file" -nt "$newest" ]] || newest="$file"
   done
-  [[ -n "$newest" && -z "$(find "${newest%/.*/*/*}/.unbound/nscurl/paused" -mmin -1440 2>/dev/null)" ]] || return 1
-  [[ "$(run_with_timeout 5 plutil -extract nscurl_enabled raw -o - "$newest" 2>/dev/null)" == true ]] || return 1
+  [[ -z "$newest" || -z "$(find "${newest%/.*/*/*}/.unbound/nscurl/paused" -mmin -1440 2>/dev/null)" ]] || return 1
+  [[ -z "$newest" || "$(run_with_timeout 5 plutil -extract nscurl_enabled raw -o - "$newest" 2>/dev/null)" == true ]] || return 1
   proxies="$(run_with_timeout 2 scutil --proxy 2>/dev/null)" || return 1
   [[ ! "$proxies" =~ (HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable)$on ]]
 }

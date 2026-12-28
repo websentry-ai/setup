@@ -313,7 +313,7 @@ def test_the_report_still_goes_out_when_bash_can_write_no_temporary_file(mac):
     assert (mac.root / "curl-stdin.log").read_text() == 'X-API-KEY: K"&1\n'
 
 
-@pytest.mark.parametrize("reason", ["no reply", "old macOS", "curlrc", "proxy", "paused", "off", "newer hook says off", "pipe"])
+@pytest.mark.parametrize("reason", ["no reply", "old macOS", "curlrc", "proxy", "paused", "off", "newer hook says off"])
 def test_curl_sends_the_report_where_nscurl_does_not_suit(mac, reason):
     cache = mac.home / ".claude/hooks/.policy_cache.json"
     if reason == "no reply":
@@ -329,11 +329,17 @@ def test_curl_sends_the_report_where_nscurl_does_not_suit(mac, reason):
         (mac.home / ".unbound/nscurl/paused").write_text("")
     elif reason == "off":
         cache.write_text('{"nscurl_enabled": false}')
-    elif reason == "newer hook says off":
+    else:
         (mac.home / ".codex/hooks").mkdir(parents=True)
         (mac.home / ".codex/hooks/.policy_cache.json").write_text("{}")
         os.utime(cache, (1000, 1000))
-    else:
-        cache.unlink()
-        os.mkfifo(cache)
     assert mac.senders() == (["curl"], "")
+
+
+@pytest.mark.parametrize("cache", ["none", "pipe"])
+def test_the_report_goes_out_over_nscurl_until_a_hook_saves_the_switch(mac, cache):
+    path = mac.home / ".claude/hooks/.policy_cache.json"
+    path.unlink()
+    if cache == "pipe":
+        os.mkfifo(path)
+    assert mac.senders() == (["nscurl"], "")
