@@ -493,8 +493,8 @@ NSCURL_NEVER_SENT = re.compile(
 
 def _saved_nscurl_switch(home) -> Tuple[float, bool]:
     """(when, the org's nscurl switch) as a hook under this home last saved it; setup itself is never told it.
-    Off for the day after a hook found that nscurl does not work here."""
-    saved = [(0.0, False)]
+    On until a hook has, and off for the day after one found that nscurl does not work here."""
+    saved = [(0.0, True)]
     for hooks_dir in (".claude/hooks", ".codex/hooks", ".copilot/hooks", ".cursor/hooks",
                       ".gemini/antigravity-hooks", ".augment/hooks"):
         try:
@@ -514,7 +514,7 @@ def _saved_nscurl_switch(home) -> Tuple[float, bool]:
 def _nscurl_switch_on() -> bool:
     """The latest answer any home on this Mac holds, each read as its own user."""
     return max((tuple(_run_as_user(username, _saved_nscurl_switch, home, _timeout=5) or (0.0, False))
-                for username, home in get_all_user_homes()), default=(0.0, False))[1]
+                for username, home in get_all_user_homes()), default=(0.0, True))[1]
 
 
 def _nscurl_usable() -> bool:

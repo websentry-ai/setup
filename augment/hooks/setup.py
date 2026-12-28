@@ -1007,8 +1007,8 @@ NSCURL_NEVER_SENT = re.compile(
 
 def _saved_nscurl_switch(home) -> Tuple[float, bool]:
     """(when, the org's nscurl switch) as a hook under this home last saved it; setup itself is never told it.
-    Off for the day after a hook found that nscurl does not work here."""
-    saved = [(0.0, False)]
+    On until a hook has, and off for the day after one found that nscurl does not work here."""
+    saved = [(0.0, True)]
     for hooks_dir in (".claude/hooks", ".codex/hooks", ".copilot/hooks", ".cursor/hooks",
                       ".gemini/antigravity-hooks", ".augment/hooks"):
         try:
