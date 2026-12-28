@@ -19,7 +19,7 @@ from unittest import mock
 
 import pytest
 
-from tests.conftest import tool_module
+from tests.conftest import load_module, tool_module
 
 # These keep the key off every command line and send a policy check once, all their time limit allows.
 KEY_OFF_ARGV = ["antigravity/hooks", "augment/hooks"]
@@ -763,3 +763,189 @@ def test_the_copilot_cloud_sandbox_keeps_its_own_curl(hook, monkeypatch):
     hook.replies[:] = [(0, DENY)]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.calls[0][1][:2] == ["curl", "-q"]
+
+
+# --- The setup scripts: one nscurl attempt, then curl --------------------------------------------------
+
+SETUPS = [f"{tool}/{script}" for tool in [*TOOLS, "pi"] for script in ("setup.py", "mdm/setup.py")]
+UPLOADERS = [path for path in SETUPS if path.startswith(("claude-code", "codex", "copilot"))]
+ACCEPTED = nscurl_reply(b'{"api_key": "device-key"}')
+MACOS_ONLY = pytest.mark.skipif(os.name == "nt", reason="nscurl is macOS only")
+
+
+@pytest.fixture
+def setup(request, monkeypatch, tmp_path):
+    """A setup script on an eligible Mac with the switch saved on, its client processes faked from `replies`."""
+    module = load_module(request.param)
+    calls, replies, probes = [], [], [nscurl_reply(b"<html>", status=b"404 Not Found")]
+    proxies = [b""]
+
+    def run(argv, **kwargs):
+        if argv[0].endswith("scutil"):
+            return subprocess.CompletedProcess(argv, 0, proxies[0], b"")
+        client, files = "curl", {}
+        if argv[0] == module.NSCURL_PATH:
+            client = "nscurl"
+            assert "secret-key" not in " ".join(argv)
+            files = {flag: os.pread(int(argv[argv.index(flag) + 1].rsplit("/", 1)[1]), 1 << 20, 0)
+                     for flag in ("-T", "--effective-configuration-read") if flag in argv}
+        probe = client == "nscurl" and argv[-1] == URL + "/"
+        if not probe:
+            calls.append(SimpleNamespace(client=client, argv=argv, files=files, timeout=kwargs["timeout"]))
+        reply = (probes if probe else replies).pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        code, out, *error = reply
+        return subprocess.CompletedProcess(argv, code, out.decode() if kwargs.get("text") else out, b"".join(error))
+
+    hooks = tmp_path / ".claude" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / ".policy_cache.json").write_text('{"nscurl_enabled": true}')
+    for name in (module.NSCURL_ENV, "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "CURL_CA_BUNDLE",
+                 "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path)))
+    if "mdm" in request.param:
+        monkeypatch.setattr(module, "get_all_user_homes", lambda: [("someone", tmp_path), ("unreadable", tmp_path)])
+        # Pi's answers come back as JSON, so a tuple arrives as a list.
+        monkeypatch.setattr(module, "_run_as_user", lambda username, fn, *args, _timeout=None:
+                            list(fn(*args)) if username == "someone" else None)
+    monkeypatch.setattr(module, "NSCURL_PATH", sys.executable)
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module.os, "uname", lambda: SimpleNamespace(release="25.0.0"))
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    return SimpleNamespace(module=module, calls=calls, replies=replies, probes=probes, proxies=proxies, home=tmp_path,
+                           managed="mdm" in request.param, clients=lambda: [call.client for call in calls])
+
+
+def _curl_reply(body=b"ok", status=b"200"):
+    return 0, body + b"\n" + status
+
+
+@pytest.mark.parametrize("path", SETUPS[1:])
+def test_every_setup_script_carries_the_same_sender(path):
+    names = ["_saved_nscurl_switch", "_nscurl_usable", "_nscurl_config", "_run_nscurl", "_nscurl_reply", "_nscurl_first"]
+    names += ["_nscurl_switch_on"] if "mdm" in path else []
+    for name in names:
+        assert inspect.getsource(getattr(load_module(path), name)) == \
+            inspect.getsource(getattr(load_module(SETUPS[1]), name)), name
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", SETUPS, indirect=True)
+def test_setup_messages_go_out_once_over_nscurl_with_the_key_hidden(setup):
+    module = setup.module
+    sends = [lambda: module.notify_setup_complete("secret-key", "tool", backend_url=URL)]
+    if setup.managed:
+        sends += [lambda: module._removal_post(URL, {}, "secret-key") == 200,
+                  lambda: module.fetch_api_key_from_mdm(URL, "app", "secret-key", "serial") == "device-key"]
+        if hasattr(module, "_post_hook_json"):
+            sends += [lambda: module._post_hook_json(URL, {}, {"Authorization": "Bearer secret-key"})[0] == 200]
+    setup.replies[:] = [ACCEPTED] * len(sends)
+    assert all(send() is not False for send in sends)
+    assert setup.clients() == ["nscurl"] * len(sends)
+    assert all(b"secret-key" in call.files["--effective-configuration-read"] for call in setup.calls)
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", SETUPS, indirect=True)
+@pytest.mark.parametrize("failure, clients", [
+    (TimeoutExpired("nscurl", 10), ["nscurl"]), (nscurl_reply(status=b"502 Bad Gateway"), ["nscurl"]),
+    (nscurl_reply(b"part", headers=b"Content-Length: 9\n"), ["nscurl"]),
+    (nscurl_reply(b"<html>", status=b"403 Forbidden"), ["nscurl", "curl"]), (REFUSED, ["nscurl", "curl"])])
+def test_setup_complete_is_never_repeated_once_it_may_have_arrived(setup, failure, clients):
+    """The backend reads a second fresh install as tampering."""
+    setup.replies[:] = [failure, _curl_reply()]
+    done = setup.module.notify_setup_complete("secret-key", "tool", backend_url=URL)
+    assert setup.clients() == clients
+    assert not setup.managed or bool(done) is (len(clients) == 2)
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", SETUPS, indirect=True)
+@pytest.mark.parametrize("reason", ["silent network", "refused", "proxy", "proxy setting", "curlrc", "old macOS", "paused", "off"])
+def test_a_mac_nscurl_does_not_suit_gives_curl_the_whole_time(setup, monkeypatch, reason):
+    module, paused = setup.module, setup.home / ".unbound" / "nscurl" / "paused"
+    if reason in ("silent network", "refused"):
+        setup.probes[:] = [TimeoutExpired("nscurl", 12) if reason == "silent network" else REFUSED]
+    elif reason == "proxy":
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy")
+    elif reason == "proxy setting":
+        setup.proxies[:] = [b"  HTTPSEnable : 1\n"]
+    elif reason == "curlrc":
+        (setup.home / ".curlrc").write_text("")
+    elif reason == "old macOS":
+        monkeypatch.setattr(module.os, "uname", lambda: SimpleNamespace(release="24.6.0"))
+    elif reason == "paused":
+        paused.parent.mkdir(parents=True)
+        paused.write_text("")
+    else:
+        (setup.home / ".claude/hooks/.policy_cache.json").write_text('{"nscurl_enabled": false}')
+    setup.replies[:] = [_curl_reply()]
+    module.notify_setup_complete("secret-key", "tool", backend_url=URL)
+    assert setup.clients() == ["curl"] and setup.calls[0].timeout in (10, 13)
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", UPLOADERS, indirect=True)
+@pytest.mark.parametrize("status, reply", [
+    (200, nscurl_reply(b"", headers=b"Content-Length: 0\n")), (204, nscurl_reply(b"", status=b"204 No Content"))])
+def test_a_chat_upload_uses_nscurl_and_reads_back_its_reply(setup, status, reply):
+    setup.replies[:] = [reply]
+    assert setup.module._backfill_http_request(URL, "PUT", {"User-Agent": "Unbound"}, b"chats", 300) == (status, b"")
+    assert setup.calls[0].files["-T"] == b"chats"
+    assert "User-Agent: Unbound nscurl" in setup.calls[0].argv
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", UPLOADERS, indirect=True)
+@pytest.mark.parametrize("status", [b"302 Found", b"403 Forbidden", b"503 Service Unavailable"])
+def test_curl_repeats_an_upload_nscurl_was_refused(setup, status):
+    setup.replies[:] = [nscurl_reply(b"<html>", status=status), _curl_reply(), ACCEPTED]
+    send = lambda: setup.module._backfill_http_request(URL, "POST", {}, b"{}", 30)[0]
+    assert [send(), send()] == [200, 200]
+    assert setup.clients() == ["nscurl", "curl", "nscurl"]
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", UPLOADERS, indirect=True)
+@pytest.mark.parametrize("failure", [
+    REFUSED, nscurl_reply(b"part", headers=b"Content-Length: 9\n"), nscurl_reply(b'{"cut": '),
+    nscurl_reply(b"{}", error=LOST), TimeoutExpired("nscurl", 30), OSError("no nscurl")])
+def test_curl_takes_over_the_run_once_nscurl_gets_no_whole_reply(setup, failure):
+    setup.replies[:] = [failure, _curl_reply(), _curl_reply()]
+    send = lambda: setup.module._backfill_http_request(URL, "POST", {"Authorization": "Bearer secret-key"}, b"{}", 30)
+    assert [send(), send()] == [(200, b"ok")] * 2
+    assert setup.clients() == ["nscurl", "curl", "curl"]
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", UPLOADERS, indirect=True)
+@pytest.mark.parametrize("method, limits", [("PUT", ("240", 260)), ("POST", ("300", 1160))])
+def test_curl_only_has_the_time_nscurl_left_an_upload(setup, monkeypatch, method, limits):
+    clock = iter([0.0] + [60.0] * 9)
+    monkeypatch.setattr(setup.module.time, "monotonic", lambda: next(clock))
+    setup.replies[:] = [REFUSED, _curl_reply()]
+    setup.module._backfill_http_request(URL, method, {}, b"chats", 300)
+    curl = setup.calls[1]
+    assert (curl.argv[curl.argv.index("--max-time") + 1], curl.timeout) == limits
+
+
+@MACOS_ONLY
+def test_setup_follows_the_switch_the_last_hook_saved(tmp_path):
+    read = load_module(SETUPS[0])._saved_nscurl_switch
+    assert read(tmp_path) == (0.0, False)
+    for age, folder, saved in ((2, ".claude/hooks", '{"nscurl_enabled": true}'), (1, ".codex/hooks", "{}"),
+                               (0, ".cursor/hooks", "not json")):
+        (tmp_path / folder).mkdir(parents=True)
+        cache = tmp_path / folder / ".policy_cache.json"
+        cache.write_text(saved)
+        os.utime(cache, (1000 - age, 1000 - age))
+    assert read(tmp_path) == (999.0, False)
+    os.utime(tmp_path / ".claude/hooks/.policy_cache.json", (2000, 2000))
+    assert read(tmp_path) == (2000.0, True)
+    os.unlink(tmp_path / ".cursor/hooks/.policy_cache.json")
+    os.mkfifo(tmp_path / ".cursor/hooks/.policy_cache.json")
+    assert read(tmp_path) == (2000.0, True)
