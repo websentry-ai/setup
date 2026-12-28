@@ -68,6 +68,7 @@ def _removals_stay_in_the_sandbox(tmp_path_factory, monkeypatch):
     """Each test gets its own receipt folder and none of the clear's removal variables."""
     for name in ("UNBOUND_CLEAR_SOURCE", "UNBOUND_CLEAR_COMMAND", "UNBOUND_REMOVAL_ID", "UNBOUND_REMOVAL_OFFLINE"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("_UNBOUND_SETUP_NSCURL", "")  # a Mac with nscurl on, or nothing saved, would really send
     removals = tmp_path_factory.mktemp("removals")
     for module in list(_CACHE.values()):
         if hasattr(module, "REMOVALS_DIR"):

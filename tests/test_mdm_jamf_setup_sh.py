@@ -5,11 +5,14 @@ private copy of the script has PREFIX and the root check rewritten.
 
 import json
 import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from tests import test_mdm_onboard_sh
 from tests.conftest import REPO
 from tests.test_mdm_onboard_sh import (
     BASELINE_ARGV,
@@ -148,7 +151,7 @@ def test_success_downloads_nothing_and_reports_once(sandbox):
     assert report["serial_number"] == "TESTSERIAL"
     [call] = sandbox.curl_calls()
     assert "https://backend.getunbound.ai/api/v1/automations/mdm/install-report/" in call
-    assert "X-API-KEY: K" in call
+    assert "K" not in " ".join(call) and (sandbox.root / "curl-stdin.log").read_text() == "X-API-KEY: K\n"
 
 
 def test_missing_runtime_fails_and_reports_the_step(sandbox):
@@ -236,3 +239,107 @@ def test_report_url_is_normalized_like_setup(sandbox, backend, expected):
     [call] = sandbox.curl_calls()
     assert f"{expected}/api/v1/automations/mdm/install-report/" in call
     assert argv[argv.index("--backend-url") + 1] == backend
+
+
+# --- The install report over nscurl, in both scripts ---------------------------------------------------
+
+def test_both_scripts_carry_the_same_report_sender():
+    senders = [re.search(r'^# macOS\'s nscurl.*?^post_report\(\) \{.*?^\}', (REPO / path).read_text(), re.S | re.M)[0]
+               for path in ("mdm/jamf-setup.sh", "mdm/onboard.sh.tmpl")]
+    assert senders[0] == senders[1]
+
+
+NSCURL_STUB = """#!/bin/bash
+printf '%s\\0' "$@" >> "$SANDBOX/nscurl.log"; printf '\\n' >> "$SANDBOX/nscurl.log"
+[[ "${@: -1}" == */install-report/ ]] || { cat "$SANDBOX/probe"; exit 0; }
+cat /dev/fd/3 > "$SANDBOX/config"; cat /dev/fd/4 > "$SANDBOX/upload"
+cat "$SANDBOX/reply"
+"""
+REFUSED = "Error Domain=NSURLErrorDomain Code=-1004 "
+
+
+@pytest.fixture(params=[Sandbox, test_mdm_onboard_sh.Sandbox], ids=["jamf-setup", "onboard"])
+def mac(request, tmp_path):
+    """Either script on a Mac nscurl suits, with the organization's switch saved on."""
+    if sys.platform != "darwin":
+        pytest.skip("nscurl is macOS only")
+    box = request.param(tmp_path)
+    _write_exec(box.bin / "sw_vers", "#!/bin/bash\necho 26.0\n")
+    _write_exec(box.bin / "scutil", '#!/bin/bash\ncat "$SANDBOX/proxies"\n')
+    _write_exec(box.bin / "nscurl", NSCURL_STUB)
+    text = box.script.read_text()
+    assert text.count('NSCURL="/usr/bin/nscurl"') == 1 and text.count("/Users/") == 2
+    box.script.write_text(text.replace("/usr/bin/nscurl", str(box.bin / "nscurl")).replace("/Users/", f"{tmp_path}/Users/"))
+    box.home = tmp_path / "Users" / "some one"
+    (box.home / ".claude/hooks").mkdir(parents=True)
+    (box.home / ".claude/hooks/.policy_cache.json").write_text('{"other": null, "nscurl_enabled": true}')
+    for name, content in (("proxies", ""), ("probe", "HTTP/1.1 404 Not Found\r\n\r\n"), ("reply", "HTTP/1.1 200 OK\r\n\r\n{}")):
+        (tmp_path / name).write_text(content)
+    # macOS scans a new script on its first run, which on a busy Mac outlasts the 2 seconds scutil gets.
+    subprocess.run([box.bin / "scutil"], env={"SANDBOX": str(tmp_path)}, check=True)
+
+    def senders():
+        result = box.run(*jamf('K"&1'))
+        assert result.returncode == 0, result.stderr
+        return [client for client in ("nscurl", "curl")
+                for call in box._records(f"{client}.log") if "-X" in call or "-M" in call], result.stderr
+    box.senders = senders
+    return box
+
+
+def test_the_report_goes_out_over_nscurl_with_the_key_hidden(mac):
+    assert mac.senders() == (["nscurl"], "")
+    assert 'K"&1' not in (mac.root / "nscurl.log").read_text()
+    assert "<string>K\"&amp;1</string>" in (mac.root / "config").read_text()
+    assert json.loads((mac.root / "upload").read_text())["exit_code"] == 0
+
+
+@pytest.mark.parametrize("reply, senders", [
+    ("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 OK\r\n\r\n", ["nscurl"]),
+    ("HTTP/1.1 403 Forbidden\r\n\r\n", ["nscurl", "curl"]), ("HTTP/1.1 502 Bad Gateway\r\n\r\n", ["nscurl", "curl"]),
+    (REFUSED, ["nscurl", "curl"]), ("Error Domain=NSURLErrorDomain Code=-1005 ", ["nscurl", "curl"]), ("", ["nscurl", "curl"])])
+def test_curl_sends_the_report_unless_nscurl_got_a_yes(mac, reply, senders):
+    (mac.root / "reply").write_text(reply)
+    assert mac.senders() == (senders, "")
+
+
+def test_the_report_still_goes_out_when_bash_can_write_no_temporary_file(mac):
+    """As on a full disk, which is one of the failures the report is for."""
+    inner = mac.root / "inner.sh"
+    mac.script.rename(inner)
+    mac.script.write_text("exec /usr/bin/sandbox-exec -p '(version 1)(allow default)"
+                          f"(deny file-write* (regex #\"/sh-thd\"))' /bin/bash '{inner}' \"$@\"\n")
+    assert mac.senders() == (["curl"], "")
+    assert (mac.root / "curl-stdin.log").read_text() == 'X-API-KEY: K"&1\n'
+
+
+@pytest.mark.parametrize("reason", ["no reply", "old macOS", "curlrc", "proxy", "paused", "off", "newer hook says off"])
+def test_curl_sends_the_report_where_nscurl_does_not_suit(mac, reason):
+    cache = mac.home / ".claude/hooks/.policy_cache.json"
+    if reason == "no reply":
+        (mac.root / "probe").write_text(REFUSED)
+    elif reason == "old macOS":
+        _write_exec(mac.bin / "sw_vers", "#!/bin/bash\necho 15.6\n")
+    elif reason == "curlrc":
+        (mac.root / ".curlrc").write_text("")
+    elif reason == "proxy":
+        (mac.root / "proxies").write_text("  ProxyAutoConfigEnable : 1\n")
+    elif reason == "paused":
+        (mac.home / ".unbound/nscurl").mkdir(parents=True)
+        (mac.home / ".unbound/nscurl/paused").write_text("")
+    elif reason == "off":
+        cache.write_text('{"nscurl_enabled": false}')
+    else:
+        (mac.home / ".codex/hooks").mkdir(parents=True)
+        (mac.home / ".codex/hooks/.policy_cache.json").write_text("{}")
+        os.utime(cache, (1000, 1000))
+    assert mac.senders() == (["curl"], "")
+
+
+@pytest.mark.parametrize("cache", ["none", "pipe"])
+def test_the_report_goes_out_over_nscurl_until_a_hook_saves_the_switch(mac, cache):
+    path = mac.home / ".claude/hooks/.policy_cache.json"
+    path.unlink()
+    if cache == "pipe":
+        os.mkfifo(path)
+    assert mac.senders() == (["nscurl"], "")

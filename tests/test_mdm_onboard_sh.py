@@ -57,6 +57,7 @@ STUBS = {
     # Records every call; creates the -o target so the download path has a pkg.
     "curl": (
         'printf \'%s\\0\' "$@" >> "$SANDBOX/curl.log"; printf \'\\n\' >> "$SANDBOX/curl.log"\n'
+        '[[ " $* " == *" @- "* ]] && cat >> "$SANDBOX/curl-stdin.log"\n'
         'out="" code=0\n'
         'while [[ $# -gt 0 ]]; do\n'
         '  case "$1" in -o) out="$2"; shift 2 ;; -w) code=1; shift 2 ;; *) shift ;; esac\n'
