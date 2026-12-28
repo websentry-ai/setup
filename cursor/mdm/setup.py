@@ -959,13 +959,20 @@ def _strip_grok_hooks_block(text: str) -> str:
     return "".join(lines[:start] + lines[end + 1:])
 
 
-def _replace_text(path: Path, text: str, mode: int) -> None:
+def _require_unchanged(path: Path, old: Optional[str]) -> None:
+    """Raise if the file no longer holds what we read, so an admin's edit made meanwhile is kept."""
+    if (path.read_text(encoding="utf-8", errors="surrogateescape") if path.exists() else None) != old:
+        raise ValueError("it changed while we were updating it")
+
+
+def _replace_text(path: Path, text: str, mode: int, old: Optional[str]) -> None:
     """Swap in new text through a temp file, so a failed write leaves the old file whole."""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(text)
         os.chmod(tmp, mode)
+        _require_unchanged(path, old)
         os.replace(tmp, path)
     except BaseException:
         if os.path.lexists(tmp):
@@ -1013,7 +1020,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         if not any(path.parent.iterdir()):
             os.chmod(path.parent, 0o755)  # whatever the umask it was made with
         _require_admin_only(path.parent)
-        rest = _strip_grok_hooks_block(path.read_text(encoding="utf-8")).rstrip() if path.exists() else ""
+        old = path.read_text(encoding="utf-8") if path.exists() else None
+        rest = _strip_grok_hooks_block(old or "").rstrip()
         if _holds_our_grok_hooks(rest):
             raise ValueError("it holds hooks of ours outside one marked block")
         new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
@@ -1021,7 +1029,7 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
             _require_admin_only(path)
             if _load_toml(new) is None:
                 raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
-        _replace_text(path, new, 0o644)
+        _replace_text(path, new, 0o644, old)
         print(f"✅ Grok CLI hooks written to {path}")
         return True
     except Exception as e:
@@ -1044,8 +1052,9 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
         if _holds_our_grok_hooks(rest):
             raise ValueError("it holds hooks of ours outside one marked block")
         if rest:
-            _replace_text(path, rest + "\n", path.stat().st_mode & 0o777)
+            _replace_text(path, rest + "\n", path.stat().st_mode & 0o777, old)
         else:
+            _require_unchanged(path, old)
             path.unlink()
         print(f"Cleared Grok CLI hooks from {path}")
         return True
@@ -1056,6 +1065,8 @@ def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
 
 # Every policy check, and the event that sends the turn. A download without them is not our hooks.json.
 REQUIRED_HOOK_EVENTS = ("preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile", "beforeSubmitPrompt", "stop")
+# These wait in the hook for a Slack approval, so a timeout below its APPROVAL_TIMEOUT would let the call through.
+APPROVAL_HOOK_EVENTS, APPROVAL_WAIT_SECONDS = ("preToolUse", "beforeShellExecution", "beforeMCPExecution"), 4 * 60 * 60
 
 
 def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
@@ -1087,8 +1098,12 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     try:  # a bad download must not replace a working file
         cursor_hooks = json.loads(temp_hooks_json.read_text(encoding="utf-8"))["hooks"]
         if (not all(cursor_hooks.get(event) for event in REQUIRED_HOOK_EVENTS)
-                or not all("unbound.py" in entry["command"] for entries in cursor_hooks.values() for entry in entries)):
+                or not all("unbound.py" in entry["command"] for entries in cursor_hooks.values() for entry in entries)
+                or not all(re.fullmatch(r"\w+", event) for event in cursor_hooks)):
             raise ValueError("it doesn't register our script for every event we need")
+        if any(type(entry.get("timeout")) is not int or entry["timeout"] < APPROVAL_WAIT_SECONDS
+               for event in APPROVAL_HOOK_EVENTS for entry in cursor_hooks[event]):
+            raise ValueError("a policy check would time out before a Slack approval can arrive")
     except Exception as e:
         print(f"⚠️  Could not install hooks.json: {e}")
         return False, False

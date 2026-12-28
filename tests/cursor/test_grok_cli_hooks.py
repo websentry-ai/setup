@@ -342,6 +342,27 @@ def test_a_linked_config_is_neither_read_nor_replaced(tmp_path):
     assert link.is_symlink() and secret.read_text() == 'token = "s"\n'
 
 
+@pytest.mark.parametrize("before", ["", 'model = "x"\n'])
+@pytest.mark.parametrize("step", ["write", "clear"])
+def test_an_admins_edit_made_while_we_work_is_kept(tmp_path, monkeypatch, before, step):
+    path = tmp_path / "managed_config.toml"
+    if before or step == "clear":
+        path.write_text(before + (mdm.render_grok_hooks_block(HOOKS, _quoted) if step == "clear" else ""))
+        path.chmod(0o644)
+    strip, edited = mdm._strip_grok_hooks_block, 'model = "new"\n'
+
+    def admin_saves(text):
+        path.write_text(edited)
+        return strip(text)
+    if step == "write" and not before:
+        render = mdm.render_grok_hooks_block
+        monkeypatch.setattr(mdm, "render_grok_hooks_block", lambda *a: (path.write_text(edited), render(*a))[1])
+    else:
+        monkeypatch.setattr(mdm, "_strip_grok_hooks_block", admin_saves)
+    done = mdm.write_grok_managed_hooks(HOOKS, _quoted, path) if step == "write" else mdm.remove_grok_managed_hooks(path)
+    assert done is False and path.read_text() == edited and list(tmp_path.iterdir()) == [path]
+
+
 def test_a_new_file_is_world_readable(tmp_path):
     path = tmp_path / "managed_config.toml"
     mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
@@ -352,6 +373,8 @@ def test_a_new_file_is_world_readable(tmp_path):
                                  '{"hooks": {"stop": [{"command": "./hooks/unbound.py"}]}}',
                                  json.dumps({"hooks": {**HOOKS, "beforeMCPExecution": []}}),
                                  json.dumps({"hooks": {**HOOKS, "beforeMCPExecution": [{"timeout": 1}]}}),
+                                 *(json.dumps({"hooks": {**HOOKS, "beforeMCPExecution": [{"command": "./hooks/unbound.py", "timeout": t}]}}) for t in (1, True, None, "15000")),
+                                 json.dumps({"hooks": {**HOOKS, "a b": HOOKS["stop"]}}),
                                  json.dumps({"hooks": {**HOOKS, "afterFileEdit": [{"command": ""}]}}), '{"hooks": {"stop": "x"}}'])
 def test_mdm_setup_defers_on_a_bad_hooks_json(tmp_path, monkeypatch, bad):
     """A captive portal can answer the download with HTML; setup reports deferred instead of raising."""
