@@ -58,11 +58,10 @@ run_nscurl() {
   run_with_timeout "$1" "$NSCURL" -i --ignore-location --fast-connect-timeout -m "$@" 2>&1
 }
 
-# Prints the report's HTTP status, 000 without one. Fails when curl should send it, never once it may have arrived.
+# Prints the report's HTTP status, or fails for curl to send it: a repeat only updates the Mac's one row.
 # shellcheck disable=SC2329  # invoked from the EXIT trap
 nscurl_report() {
   local url="$1" body="$2" config reply answered='HTTP/[0-9.]+ ([2-5][0-9][0-9])'
-  local never_sent='NSURLErrorDomain Code=-(1003|1004|1006|1009|1022|120[0-6])[^0-9]|_kCFStreamErrorCodeKey=-2106'
   [[ "$url" == https://* ]] && nscurl_usable || return 1
   # A network can drop nscurl's larger handshake without a word, so the report waits for one reply first.
   [[ "$(run_nscurl 12 "${url%"${url#https://*/}"}")" =~ $answered ]] || return 1
@@ -80,13 +79,8 @@ nscurl_report() {
   exec 3<<<"$config" 4<<<"$body" || return 1
   reply="$(run_nscurl 10 -M POST -H 'Content-Type: application/json' -H 'Accept-Encoding: identity' \
     --effective-configuration-read /dev/fd/3 -T /dev/fd/4 "$url")" || true
-  if [[ "$reply" =~ $answered ]]; then
-    [[ "${BASH_REMATCH[1]}" != [34]?? ]] || return 1
-    printf '%s' "${BASH_REMATCH[1]}"
-  else
-    [[ ! "$reply" =~ $never_sent ]] || return 1
-    printf 000
-  fi
+  [[ "$reply" =~ $answered && "${BASH_REMATCH[1]}" == 2?? ]] || return 1
+  printf '%s' "${BASH_REMATCH[1]}"
 }
 
 # Prints the HTTP status of the install report POST.

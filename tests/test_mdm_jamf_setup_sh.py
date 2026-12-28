@@ -294,16 +294,13 @@ def test_the_report_goes_out_over_nscurl_with_the_key_hidden(mac):
     assert json.loads((mac.root / "upload").read_text())["exit_code"] == 0
 
 
-@pytest.mark.parametrize("reply, senders, status", [
-    ("HTTP/1.1 403 Forbidden\r\n\r\n", ["nscurl", "curl"], None), (REFUSED, ["nscurl", "curl"], None),
-    ("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 OK\r\n\r\n", ["nscurl"], None),
-    ("HTTP/1.1 502 Bad Gateway\r\n\r\n", ["nscurl"], "502"),
-    ("Error Domain=NSURLErrorDomain Code=-1005 ", ["nscurl"], "000"), ("", ["nscurl"], "000")])
-def test_curl_never_repeats_a_report_that_may_have_arrived(mac, reply, senders, status):
+@pytest.mark.parametrize("reply, senders", [
+    ("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 OK\r\n\r\n", ["nscurl"]),
+    ("HTTP/1.1 403 Forbidden\r\n\r\n", ["nscurl", "curl"]), ("HTTP/1.1 502 Bad Gateway\r\n\r\n", ["nscurl", "curl"]),
+    (REFUSED, ["nscurl", "curl"]), ("Error Domain=NSURLErrorDomain Code=-1005 ", ["nscurl", "curl"]), ("", ["nscurl", "curl"])])
+def test_curl_sends_the_report_unless_nscurl_got_a_yes(mac, reply, senders):
     (mac.root / "reply").write_text(reply)
-    sent, stderr = mac.senders()
-    assert sent == senders
-    assert (f"HTTP {status}" in stderr) if status else stderr == ""
+    assert mac.senders() == (senders, "")
 
 
 def test_the_report_still_goes_out_when_bash_can_write_no_temporary_file(mac):
