@@ -587,7 +587,7 @@ def _nscurl_reply(result: subprocess.CompletedProcess) -> Optional[Tuple[int, by
         length = re.search(rb"(?im)^content-length:[ \t]*(\d+)", head)
         if length and len(payload) != int(length.group(1)):
             return None
-        if not length:
+        if not length and status.group(1) != b"204":
             json.loads(payload.decode("utf-8"))
     return int(status.group(1)), payload
 

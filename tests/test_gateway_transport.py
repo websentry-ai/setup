@@ -890,9 +890,11 @@ def test_a_mac_nscurl_does_not_suit_gives_curl_the_whole_time(setup, monkeypatch
 
 @MACOS_ONLY
 @pytest.mark.parametrize("setup", UPLOADERS, indirect=True)
-def test_a_chat_upload_uses_nscurl_and_reads_back_its_reply(setup):
-    setup.replies[:] = [nscurl_reply(b"", headers=b"Content-Length: 0\n")]
-    assert setup.module._backfill_http_request(URL, "PUT", {"User-Agent": "Unbound"}, b"chats", 300) == (200, b"")
+@pytest.mark.parametrize("status, reply", [
+    (200, nscurl_reply(b"", headers=b"Content-Length: 0\n")), (204, nscurl_reply(b"", status=b"204 No Content"))])
+def test_a_chat_upload_uses_nscurl_and_reads_back_its_reply(setup, status, reply):
+    setup.replies[:] = [reply]
+    assert setup.module._backfill_http_request(URL, "PUT", {"User-Agent": "Unbound"}, b"chats", 300) == (status, b"")
     assert setup.calls[0].files["-T"] == b"chats"
     assert "User-Agent: Unbound nscurl" in setup.calls[0].argv
 
