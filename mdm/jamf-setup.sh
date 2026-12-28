@@ -154,7 +154,7 @@ clear_with_binary() {
 # Grok keeps running our entries after the binary they call is gone, so take them out without it.
 # Fails when they are still there. Same markers and check as cursor/mdm/setup.py.
 remove_grok_block() {
-  local f="$1" rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^[[:space:]]*command[[:space:]]*=.*(cursor/hooks/unbound\.py|unbound-hook[^[:space:]]*[[:space:]]+hook[[:space:]]+cursor)'
+  local f="$1" rest tmp ours='^# (>>>|<<<) unbound cursor hooks|^([^#]*[{,])?[[:space:]]*command[[:space:]]*=.*(cursor/hooks/unbound\.py|unbound-hook[^[:space:]]*[[:space:]]+hook[[:space:]]+cursor)'
   [[ -f "$f" ]] && grep -qiE "$ours" "$f" || return 0
   [[ ! -L "$f" && ! -L "${f%/*}" ]] || return 1
   # Only when each marker is there exactly once, in order.

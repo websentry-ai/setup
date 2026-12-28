@@ -944,7 +944,7 @@ def _load_toml(text: str) -> Optional[dict]:
 def _holds_our_grok_hooks(text: str) -> bool:
     """True when our markers or commands are there: another tool can drop the marker comments. Same check as in the MDM shell scripts."""
     return bool(re.search(r"(?im)^# (>>>|<<<) unbound cursor hooks"
-                          r"|^\s*command\s*=.*(cursor/hooks/unbound\.py|unbound-hook\S*\s+hook\s+cursor\b)", text))
+                          r"|^([^#\n]*[{,])?\s*command\s*=.*(cursor/hooks/unbound\.py|unbound-hook\S*\s+hook\s+cursor\b)", text))
 
 
 def _strip_grok_hooks_block(text: str) -> str:

@@ -797,9 +797,10 @@ def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
     """A config tool can rewrite the file and drop comments; clear must not call that clean."""
     for command in ('"/opt/unbound/unbound-hook" hook cursor stop', "/etc/cursor/hooks/unbound.py stop"):
         path = tmp_path / "managed_config.toml"
-        path.write_text(f"[[hooks.stop]]\ncommand = {json.dumps(command)}\n")
-        assert mdm.remove_grok_managed_hooks(path) is False
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+        for entry in ("[[hooks.stop]]\ncommand = {}\n", "[hooks]\nstop = [{{ timeout = 5, command = {} }}]\n", "[hooks]\nstop = [\n    {{ command = {} }},\n]\n"):
+            path.write_text(entry.format(json.dumps(command)))
+            assert mdm.remove_grok_managed_hooks(path) is False
+            assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
     path.write_text('# was cursor/hooks/unbound.py\n[[hooks.Stop]]\ncommand = "/etc/claude-code/hooks/unbound.py"\n')
     assert mdm.remove_grok_managed_hooks(path) is True  # another tool's hook, and a mere mention
     path.write_text('[[hooks.Stop]]\ncommand = "/usr/local/bin/audit-hook cursor"\n')
@@ -1341,7 +1342,7 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
     clear = lambda: subprocess.run(["bash", "-c", "set -euo pipefail\n" + function + 'remove_grok_block "$1"', "_", str(path)]).returncode
     ours = mdm.render_grok_hooks_block(HOOKS, lambda ev: f'"/opt/unbound/current/unbound-hook/unbound-hook" hook cursor {ev}')
     assert clear() == 0  # no file
-    for admins in ('# replaced cursor/hooks/unbound.py\nmodel = "x"\n', 'deny = ["Edit(/x/Cursor/hooks/unbound.py)"]\n',
+    for admins in ('# replaced cursor/hooks/unbound.py\nmodel = "x"\n', '# was { command = "/etc/cursor/hooks/unbound.py" }\nmodel = "x"\n', 'deny = ["Edit(/x/Cursor/hooks/unbound.py)"]\n',
                    'command = "/usr/local/bin/unbound-audit --hook cursor"\n'):
         path.write_text(admins)
         assert clear() == 0 and path.read_text() == admins
@@ -1355,7 +1356,8 @@ def test_the_shell_fallback_takes_our_block_out_or_says_it_could_not(tmp_path, s
         path.write_text(mdm.render_grok_hooks_block(HOOKS, command_for))
         assert clear() == 0 and not path.exists()
     loose = '[[hooks.stop]]\ncommand = "python3 /etc/cursor/hooks/unbound.py stop"\n'
-    for text in (ours.replace(mdm.GROK_HOOKS_END, ""), ours + ours, loose, ours + loose):  # an end lost, two blocks, markers dropped
+    inline = '[hooks]\nstop = [\n    { command = "/etc/cursor/hooks/unbound.py stop" },\n]\n'
+    for text in (ours.replace(mdm.GROK_HOOKS_END, ""), ours + ours, loose, ours + loose, inline):  # an end lost, two blocks, markers dropped
         path.write_text(text)
         assert mdm._holds_our_grok_hooks(text) and clear() == 1 and path.read_text() == text
     path.write_text(ours)
