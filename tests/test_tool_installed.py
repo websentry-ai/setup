@@ -71,6 +71,8 @@ FOOTPRINTS = [
     ("cursor", "linux", "machine", "usr/local/bin/grok-build"),
     ("cursor", "linux", "home", ".local/bin/cursor"),
     ("cursor", "linux", "home", ".local/bin/grok-build"),
+    ("cursor", "linux", "home", ".grok/bin/grok"),
+    ("cursor", "darwin", "home", ".grok/bin/grok"),
     ("cursor", "linux", "home", "Applications/Cursor-1.2.3-x86_64.AppImage"),
     ("cursor", "linux", "home", "Applications/cursor-1.2.3-x86_64.AppImage"),
     ("cursor", "windows", "home", "AppData/Local/Programs/cursor"),

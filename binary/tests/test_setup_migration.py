@@ -70,6 +70,8 @@ def env(tmp_path, monkeypatch):
                         lambda: tmp_path / "managed-codex")
     monkeypatch.setattr(modules["cursor"], "get_enterprise_hooks_dir",
                         lambda: tmp_path / "enterprise-cursor")
+    monkeypatch.setattr(modules["cursor"], "get_grok_managed_config",
+                        lambda: tmp_path / "etc-grok" / "managed_config.toml")
     monkeypatch.setattr(modules["augment"], "get_managed_settings_dir",
                         lambda: tmp_path / "managed-augment")
     # NEVER run real launchctl from tests — the dev machine may have live
@@ -2173,3 +2175,58 @@ def test_binary_setup_sends_each_receipt_and_deletes_it_on_a_2xx(env, monkeypatc
                           "copilot": None, "augment_code": receipts["augment_code"], "antigravity": None}
     assert not (removals / "claude-code.json").exists()
     assert (removals / "augment_code.json").exists(), "kept for the next run until the backend takes it"
+
+
+def test_cursor_writes_the_grok_cli_block_with_binary_commands(env):
+    _plant_python_era_artifacts(env["home"], env["tmp"])
+    script = env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py"
+    grok = env["tmp"] / "etc-grok" / "managed_config.toml"
+    grok.parent.mkdir()
+    grok.write_text('model = "x"\n' + env["modules"]["cursor"].render_grok_hooks_block(
+        {"preToolUse": [{}]}, lambda event: f"python3 {script} {event}"))
+    assert setup_cmd.run(["--api-key", "admin-key"]) == 0
+    block = grok.read_text()
+    assert block.startswith('model = "x"\n')
+    assert f'"\\"{BIN}\\" hook cursor preToolUse"' in block
+    assert "hooks/unbound.py" not in block
+    assert not (env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py").exists()
+
+
+def test_a_failed_grok_write_keeps_the_script_a_python_era_grok_block_runs(env, monkeypatch):
+    _plant_python_era_artifacts(env["home"], env["tmp"])
+    monkeypatch.setattr(env["modules"]["cursor"], "write_grok_managed_hooks", lambda *a, **k: False)
+    setup_cmd.run(["--api-key", "admin-key"])
+    assert (env["tmp"] / "enterprise-cursor" / "hooks" / "unbound.py").exists()
+    [report] = [k for a, k in env["notified"] if a[1] == "cursor"]
+    assert (report["status"], report["reason"]) == ("deferred", "grok managed_config.toml write failed")
+
+
+def test_a_deferred_grok_write_still_restarts_cursor_for_a_changed_hooks_json(env, monkeypatch):
+    _plant_python_era_artifacts(env["home"], env["tmp"])
+    cursor, restarts = env["modules"]["cursor"], []
+    monkeypatch.setattr(cursor, "write_grok_managed_hooks", lambda *a, **k: False)
+    monkeypatch.setattr(cursor, "restart_cursor", lambda: restarts.append(1))
+    setup_cmd.run(["--api-key", "admin-key"])
+    assert restarts == [1]
+
+
+def test_clear_fails_when_the_grok_block_cannot_be_removed(env, monkeypatch):
+    """Its entries still run the managed script, so `clear` must not report a clean uninstall."""
+    monkeypatch.setattr(env["modules"]["cursor"], "remove_grok_managed_hooks", lambda *a, **k: False)
+    assert clear_cmd.run([]) == 1
+
+
+def test_clear_ignores_cursor_failures_other_than_the_grok_block(env, monkeypatch, capsys):
+    """Only a registration left in place fails clear; other cursor teardown misses keep the old behaviour."""
+    monkeypatch.setattr(env["modules"]["cursor"], "clear_setup", lambda **k: False)
+    clear_cmd.run([])
+    assert "cursor" not in capsys.readouterr().err
+
+
+def test_clear_fails_while_cursor_hooks_json_is_still_registered(env, monkeypatch, capsys):
+    hooks_json = env["tmp"] / "enterprise-cursor" / "hooks.json"
+    hooks_json.parent.mkdir(parents=True, exist_ok=True)
+    hooks_json.write_text("{}")
+    monkeypatch.setattr(env["modules"]["cursor"], "clear_setup", lambda **k: None)
+    clear_cmd.run([])
+    assert "cursor" in capsys.readouterr().err

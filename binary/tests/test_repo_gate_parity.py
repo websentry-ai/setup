@@ -1325,10 +1325,11 @@ def test_the_report_rides_the_standard_pretool_envelope(hook, repos):
         'conversation_id', 'event_name', 'repo_gate', 'unbound_app_label']
     # The verdict's session_id repeats it; the analytics digest reads that copy.
     assert envelope['conversation_id'] == envelope['repo_gate']['session_id']
-    # The verdict carries only what the analytics row reads.
-    assert sorted(envelope['repo_gate']) == [
+    # The verdict carries only what the analytics row reads; Cursor also names which of its brands ran.
+    brand = ['client_brand'] if hook.tool_name == 'cursor' else []
+    assert sorted(envelope['repo_gate']) == sorted(brand + [
         'agent', 'decision', 'policy_id', 'prompt_text', 'repository',
-        'session_id', 'tool_input', 'tool_name', 'turn']
+        'session_id', 'tool_input', 'tool_name', 'turn'])
 
 
 def test_a_blocked_tool_call_reports_one_incident(hook, repos):

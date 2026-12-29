@@ -4,6 +4,7 @@
 #   /etc/claude-code/managed-settings.json   — Claude Code managed hook settings (highest tier)
 #   /etc/cursor/hooks/unbound.py             — the canonical Cursor hook
 #   /etc/cursor/hooks.json                   — Cursor enterprise-managed hooks config
+#   /etc/grok/managed_config.toml            — the same Cursor hook for the Grok CLI
 #
 # Both hooks are the canonical copies from this repo (claude-code/hooks/unbound.py and
 # cursor/unbound.py + cursor/hooks.json); CI vendors them into this feature dir before
@@ -51,10 +52,21 @@ install -D -m 0644 "$HERE/managed-settings.json" /etc/claude-code/managed-settin
 install -D -m 0755 "$HERE/cursor-unbound.py" /etc/cursor/hooks/unbound.py
 install -D -m 0644 "$HERE/cursor-hooks.json" /etc/cursor/hooks.json
 
+# Grok CLI (Cursor's CLI on its grok channel) doesn't read /etc/cursor. The MDM installer's own writer adds
+# the hook to its config and keeps anything the image already has there.
+python3 -B - "$HERE/cursor-mdm-setup.py" "$HERE/cursor-hooks.json" /etc/grok/managed_config.toml <<'PY' ||
+import json, pathlib, runpy, sys
+setup, hooks, config = sys.argv[1:]
+write = runpy.run_path(setup)["write_grok_managed_hooks"]
+events = json.loads(pathlib.Path(hooks).read_text())["hooks"]
+sys.exit(not write(events, lambda event: "/etc/cursor/hooks/unbound.py " + event, pathlib.Path(config)))
+PY
+  echo "unbound-hooks: WARNING — the Grok CLI is not governed in this container" >&2
+
 # Symlink helper: links a mounted config (/usr/local/share/unbound/config.json) into every
 # user's ~/.unbound/config.json so the hook works as ANY user (incl. after su/sudo). Run at
 # container start via the Feature's postStartCommand (see devcontainer-feature.json).
 install -D -m 0755 "$HERE/link-unbound.sh" /usr/local/share/unbound/link-unbound.sh
 
-echo "unbound-hooks: installed Claude Code + Cursor hooks and managed settings"
+echo "unbound-hooks: installed Claude Code + Cursor hooks (Cursor's also for the Grok CLI) and managed settings"
 echo "unbound-hooks: mount ~/.unbound/config.json (or set UNBOUND_DEVICE_TOKEN) to supply creds"

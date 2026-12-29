@@ -30,7 +30,7 @@ for f in files:
 spec = open("unbound-hook.spec").read()
 hidden = set(re.findall(r'"([a-z0-9_.]+)"', spec.split("HIDDEN = [")[1].split("]")[0]))
 hidden.update({"os", "sys"})  # always present
-missing = {m for m in need if m not in hidden and m not in ("os", "sys", "winreg", "msvcrt")}
+missing = {m for m in need if m not in hidden and m not in ("os", "sys", "winreg", "msvcrt", "pip")}  # pip: only before Python 3.11
 if missing:
     sys.exit(f"ERROR: vendored modules import {sorted(missing)} but unbound-hook.spec "
              f"HIDDEN list doesn't include them — update the spec.")
