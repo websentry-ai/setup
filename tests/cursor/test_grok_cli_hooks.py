@@ -76,16 +76,36 @@ def test_binary_commands_render_as_valid_toml():
 
 # --- write / remove ---------------------------------------------------------
 
+def _write(*args):
+    """Whether it was written. A failure always says why, for the status an admin sees."""
+    ok, why = mdm.write_grok_managed_hooks(*args)
+    assert bool(why) is not ok
+    return ok
+
+
+@pytest.mark.parametrize("admin,mode,why", [
+    ('[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n', 0o644, "would not parse as TOML"),
+    ('api_key = "k"\n', 0o640, "must be readable by all"),
+])
+def test_a_refusal_says_what_to_fix_without_the_files_text(tmp_path, admin, mode, why):
+    path = tmp_path / "managed_config.toml"
+    path.write_text(admin)
+    path.chmod(mode)
+    ok, reason = mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert ok is False and reason.startswith("grok managed_config.toml write failed: ") and why in reason
+    assert "guard.sh" not in reason and "api_key" not in reason
+
+
 def test_write_creates_the_file(tmp_path):
     path = tmp_path / "grok" / "managed_config.toml"
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert _write(HOOKS, _quoted, path)
     assert set(_entries(path.read_text())) == set(HOOKS)
 
 
 def test_write_keeps_an_admins_own_settings(tmp_path):
     path = tmp_path / "managed_config.toml"
     path.write_text('model = "grok-4"\n\n[[hooks.PreToolUse]]\nhooks = [{ type = "command", command = "/opt/guard.sh" }]\n')
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    _write(HOOKS, _quoted, path)
     parsed = tomllib.loads(path.read_text())
     assert parsed["model"] == "grok-4"
     assert parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "/opt/guard.sh"
@@ -94,10 +114,10 @@ def test_write_keeps_an_admins_own_settings(tmp_path):
 
 def test_rewrite_replaces_our_block_instead_of_stacking_it(tmp_path):
     path = tmp_path / "managed_config.toml"
-    mdm.write_grok_managed_hooks(HOOKS, lambda ev: "old", path)
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    _write(HOOKS, lambda ev: "old", path)
+    _write(HOOKS, _quoted, path)
     first = path.read_text()
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    _write(HOOKS, _quoted, path)
     assert path.read_text() == first
     assert first.count(mdm.GROK_HOOKS_BEGIN) == 1
     assert [e["command"] for e in _entries(first)["preToolUse"]] == [shlex.quote(SCRIPT)]
@@ -106,14 +126,14 @@ def test_rewrite_replaces_our_block_instead_of_stacking_it(tmp_path):
 def test_remove_keeps_other_settings(tmp_path):
     path = tmp_path / "managed_config.toml"
     path.write_text('model = "grok-4"\n')
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    _write(HOOKS, _quoted, path)
     assert mdm.remove_grok_managed_hooks(path)
     assert tomllib.loads(path.read_text()) == {"model": "grok-4"}
 
 
 def test_remove_deletes_a_file_that_held_only_our_block(tmp_path):
     path = tmp_path / "managed_config.toml"
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    _write(HOOKS, _quoted, path)
     assert mdm.remove_grok_managed_hooks(path)
     assert not path.exists()
 
@@ -128,7 +148,7 @@ def test_remove_leaves_a_file_without_our_block_untouched(tmp_path):
 def test_a_failed_write_reports_false_without_raising(tmp_path):
     blocker = tmp_path / "file"
     blocker.write_text("")
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, blocker / "managed_config.toml") is False
+    assert _write(HOOKS, _quoted, blocker / "managed_config.toml") is False
 
 
 def test_windows_has_no_root_owned_layer():
@@ -180,9 +200,9 @@ def test_a_strict_umask_does_not_hide_the_script_from_users(tmp_path, monkeypatc
 @pytest.mark.skipif(os.name == "nt", reason="an open file can't be replaced on Windows")
 def test_someone_with_the_old_config_open_cannot_change_the_new_one(tmp_path):
     path = tmp_path / "managed_config.toml"
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert _write(HOOKS, _quoted, path)
     with open(path, "a") as held:
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+        assert _write(HOOKS, _quoted, path)
         held.write("model = 'theirs'\n")
     assert "theirs" not in path.read_text()
 
@@ -270,7 +290,7 @@ def test_a_block_without_its_end_marker_is_never_stripped(tmp_path):
     path.write_text(_BROKEN)
     assert mdm.remove_grok_managed_hooks(path) is False  # so a clear keeps the script its entries still run
     assert path.read_text() == _BROKEN
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     assert path.read_text() == _BROKEN
 
 
@@ -278,7 +298,7 @@ def test_a_file_our_block_would_break_is_left_alone(tmp_path):
     path = tmp_path / "managed_config.toml"
     admin = '[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n'
     path.write_text(admin)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     assert path.read_text() == admin
     assert list(tmp_path.iterdir()) == [path]  # no temp file left behind
 
@@ -287,9 +307,9 @@ def test_our_own_file_is_readable_by_all_and_writable_only_by_root(tmp_path):
     """Grok reads it as each user; a 0600 file would silently drop the hook, a 0666 one let users change it."""
     path = tmp_path / "grok" / "managed_config.toml"
     for left_with in (0o600, 0o666):
-        mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+        _write(HOOKS, _quoted, path)
         os.chmod(path, left_with)
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+        assert _write(HOOKS, _quoted, path)
         assert oct(path.stat().st_mode & 0o777) == oct(0o644)
         assert oct(path.parent.stat().st_mode & 0o777) == oct(0o755)
 
@@ -302,7 +322,7 @@ def test_an_admins_private_settings_are_never_opened_up(tmp_path, folder_mode, f
     path.write_text('api_key = "k"\n')
     os.chmod(path, file_mode)
     os.chmod(path.parent, folder_mode)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     assert (path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777) == (folder_mode, file_mode)
     path.write_text('api_key = "k"\n' + mdm.render_grok_hooks_block(HOOKS, _quoted))
     assert mdm.remove_grok_managed_hooks(path)
@@ -313,14 +333,14 @@ def test_a_private_folder_with_other_files_is_not_opened_up(tmp_path):
     path = tmp_path / "grok" / "managed_config.toml"
     path.parent.mkdir(mode=0o700)
     (path.parent / "secrets.toml").write_text("k = 1")
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     assert path.parent.stat().st_mode & 0o777 == 0o700 and not path.exists()
 
 
 def test_an_empty_private_folder_is_opened(tmp_path):
     path = tmp_path / "grok" / "managed_config.toml"
     path.parent.mkdir(mode=0o700)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) and path.parent.stat().st_mode & 0o777 == 0o755
+    assert _write(HOOKS, _quoted, path) and path.parent.stat().st_mode & 0o777 == 0o755
 
 
 def test_a_refusal_changes_nothing(tmp_path):
@@ -329,7 +349,7 @@ def test_a_refusal_changes_nothing(tmp_path):
         path.parent.mkdir(exist_ok=True)
         path.write_text(text)
         path.parent.chmod(mode)
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+        assert _write(HOOKS, _quoted, path) is False
         assert path.read_text() == text and path.parent.stat().st_mode & 0o777 == mode
 
 
@@ -338,7 +358,7 @@ def test_a_linked_config_is_neither_read_nor_replaced(tmp_path):
     secret.write_text('token = "s"\n')
     link = tmp_path / "managed_config.toml"
     link.symlink_to(secret)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, link) is False
+    assert _write(HOOKS, _quoted, link) is False
     assert link.is_symlink() and secret.read_text() == 'token = "s"\n'
 
 
@@ -359,13 +379,13 @@ def test_an_admins_edit_made_while_we_work_is_kept(tmp_path, monkeypatch, before
         monkeypatch.setattr(mdm, "render_grok_hooks_block", lambda *a: (path.write_text(edited), render(*a))[1])
     else:
         monkeypatch.setattr(mdm, "_strip_grok_hooks_block", admin_saves)
-    done = mdm.write_grok_managed_hooks(HOOKS, _quoted, path) if step == "write" else mdm.remove_grok_managed_hooks(path)
+    done = _write(HOOKS, _quoted, path) if step == "write" else mdm.remove_grok_managed_hooks(path)
     assert done is False and path.read_text() == edited and list(tmp_path.iterdir()) == [path]
 
 
 def test_a_new_file_is_world_readable(tmp_path):
     path = tmp_path / "managed_config.toml"
-    mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    _write(HOOKS, _quoted, path)
     assert oct(path.stat().st_mode & 0o777) == oct(0o644)
 
 
@@ -400,7 +420,7 @@ def test_a_new_grok_folder_is_readable_whatever_the_umask(tmp_path):
     path = tmp_path / "grok" / "managed_config.toml"
     old = os.umask(0o077)
     try:
-        mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+        _write(HOOKS, _quoted, path)
     finally:
         os.umask(old)
     assert oct(path.parent.stat().st_mode & 0o777) == oct(0o755)
@@ -437,7 +457,7 @@ def test_before_python_3_11_pips_parser_is_used_or_admin_files_are_left_alone(tm
     for admin, ok in (("", True), ('deny = [  # hooks\n  "Read(**/.env)",\n]\n', parser), ("[model\n", False),
                       ("a = 1 # = [\nhooks = 1\nb = 2 # ]\n", False)):
         path.write_text(admin)
-        assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is ok
+        assert _write(HOOKS, _quoted, path) is ok
         assert path.read_text().startswith(admin) and (ok or path.read_text() == admin)
 
 
@@ -454,7 +474,7 @@ def test_a_users_own_hooks_never_become_admin_policy(tmp_path, monkeypatch):
     path.write_text(text)  # owned by whoever runs the test, or by root but open to all
     path.chmod(0o666)
     monkeypatch.setattr(mdm.os, "geteuid", lambda: 0)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     assert path.read_text() == text
 
 
@@ -474,7 +494,7 @@ def test_two_begin_markers_before_one_end_leave_the_file_alone(tmp_path):
     text = (mdm.GROK_HOOKS_BEGIN + "\n[features]\nkept = true\n"
             + mdm.render_grok_hooks_block({"stop": [{}]}, _quoted))
     path.write_text(text)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     assert mdm.remove_grok_managed_hooks(path) is False
     assert path.read_text() == text
 
@@ -484,7 +504,7 @@ def test_a_linked_grok_folder_is_refused(tmp_path):
     real = tmp_path / "user-dir"
     real.mkdir()
     (tmp_path / "grok").symlink_to(real)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, tmp_path / "grok" / "managed_config.toml") is False
+    assert _write(HOOKS, _quoted, tmp_path / "grok" / "managed_config.toml") is False
     assert list(real.iterdir()) == []
 
 
@@ -500,7 +520,7 @@ def test_two_complete_blocks_are_left_alone(tmp_path):
     path = tmp_path / "managed_config.toml"
     block = mdm.render_grok_hooks_block({"stop": [{}]}, _quoted)
     path.write_text(block + 'model = "grok-4"\n' + block)
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     assert mdm.remove_grok_managed_hooks(path) is False
 
 
@@ -675,7 +695,7 @@ def test_a_block_missing_its_begin_marker_is_left_alone_and_reported(tmp_path):
     text = mdm.render_grok_hooks_block(HOOKS, _quoted).replace(mdm.GROK_HOOKS_BEGIN + "\n", "")
     path.write_text(text)
     assert mdm.remove_grok_managed_hooks(path) is False
-    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+    assert _write(HOOKS, _quoted, path) is False
     link = tmp_path / "link.toml"
     link.symlink_to(path)
     assert mdm.remove_grok_managed_hooks(link) is False
@@ -823,11 +843,11 @@ def test_our_hooks_without_their_marker_comments_are_still_ours(tmp_path):
         for entry in ("[[hooks.stop]]\ncommand = {}\n", "[hooks]\nstop = [{{ timeout = 5, command = {} }}]\n", "[hooks]\nstop = [\n    {{ command = {} }},\n]\n"):
             path.write_text(entry.format(json.dumps(command)))
             assert mdm.remove_grok_managed_hooks(path) is False
-            assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) is False
+            assert _write(HOOKS, _quoted, path) is False
     path.write_text('# was cursor/hooks/unbound.py\n[[hooks.Stop]]\ncommand = "/etc/claude-code/hooks/unbound.py"\n')
     assert mdm.remove_grok_managed_hooks(path) is True  # another tool's hook, and a mere mention
     path.write_text('[[hooks.Stop]]\ncommand = "/usr/local/bin/audit-hook cursor"\n')
-    assert mdm.remove_grok_managed_hooks(path) is True and mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
+    assert mdm.remove_grok_managed_hooks(path) is True and _write(HOOKS, _quoted, path)
 
 
 @pytest.mark.parametrize("folder,name,text", [

@@ -1790,10 +1790,12 @@ def _setup_cursor(opts):
     if not hooks_ok:
         return report("deferred", "enterprise hooks.json write failed")
     # A python-era Grok block points at the stale script, so it stays until that block is rewritten.
-    if not m.write_grok_managed_hooks(_cursor_hooks_json()["hooks"], lambda ev: hook_command_for_event("cursor", ev)):
+    grok_ok, grok_error = m.write_grok_managed_hooks(
+        _cursor_hooks_json()["hooks"], lambda ev: hook_command_for_event("cursor", ev))
+    if not grok_ok:
         if hooks_changed:  # a later run sees hooks.json unchanged and wouldn't restart
             m.restart_cursor()
-        return report("deferred", "grok managed_config.toml write failed")
+        return report("deferred", grok_error)
     _remove_stale_managed_script(m.get_enterprise_hooks_dir())
 
     if not config_ok:

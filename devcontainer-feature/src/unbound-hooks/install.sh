@@ -59,7 +59,8 @@ import json, pathlib, runpy, sys
 setup, hooks, config = sys.argv[1:]
 write = runpy.run_path(setup)["write_grok_managed_hooks"]
 events = json.loads(pathlib.Path(hooks).read_text())["hooks"]
-sys.exit(not write(events, lambda event: "/etc/cursor/hooks/unbound.py " + event, pathlib.Path(config)))
+ok, _ = write(events, lambda event: "/etc/cursor/hooks/unbound.py " + event, pathlib.Path(config))
+sys.exit(not ok)
 PY
   echo "unbound-hooks: WARNING — the Grok CLI is not governed in this container" >&2
 
