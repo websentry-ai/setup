@@ -85,7 +85,8 @@ def _write(*args):
 
 @pytest.mark.parametrize("admin,mode,why", [
     ('[hooks]\npreToolUse = [{ command = "/opt/guard.sh" }]\n', 0o644, "would not parse as TOML"),
-    ('api_key = "k"\n', 0o640, "must be readable by all"),
+    pytest.param('api_key = "k"\n', 0o640, "must be readable by all",
+                 marks=pytest.mark.skipif(os.name == "nt", reason="POSIX modes")),
 ])
 def test_a_refusal_says_what_to_fix_without_the_files_text(tmp_path, admin, mode, why):
     path = tmp_path / "managed_config.toml"
@@ -94,6 +95,13 @@ def test_a_refusal_says_what_to_fix_without_the_files_text(tmp_path, admin, mode
     ok, reason = mdm.write_grok_managed_hooks(HOOKS, _quoted, path)
     assert ok is False and reason.startswith("grok managed_config.toml write failed: ") and why in reason
     assert "guard.sh" not in reason and "api_key" not in reason
+
+
+def test_a_config_that_is_not_utf8_never_has_its_bytes_reported(tmp_path):
+    path = tmp_path / "managed_config.toml"
+    path.write_bytes(b'api_key = "caf\xe9"\n')
+    assert mdm.write_grok_managed_hooks(HOOKS, _quoted, path) == (
+        False, "grok managed_config.toml write failed: UnicodeDecodeError")
 
 
 def test_the_same_failure_gives_the_same_reason_every_run(tmp_path, monkeypatch):
