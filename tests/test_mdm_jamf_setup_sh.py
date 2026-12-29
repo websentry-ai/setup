@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -301,6 +302,15 @@ def test_the_report_goes_out_over_nscurl_with_the_key_hidden(mac):
 def test_curl_sends_the_report_unless_nscurl_got_a_yes(mac, reply, senders):
     (mac.root / "reply").write_text(reply)
     assert mac.senders() == (senders, "")
+
+
+@pytest.mark.parametrize("minutes, client", [(58, "curl"), (62, "nscurl")])
+def test_the_report_follows_a_pause_for_an_hour(mac, minutes, client):
+    paused, started = mac.home / ".unbound/nscurl/paused", time.time() - minutes * 60
+    paused.parent.mkdir(parents=True)
+    paused.write_text("")
+    os.utime(paused, (started, started))
+    assert mac.senders() == ([client], "")
 
 
 def test_the_report_still_goes_out_when_bash_can_write_no_temporary_file(mac):
