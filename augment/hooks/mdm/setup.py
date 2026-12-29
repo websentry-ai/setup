@@ -614,7 +614,9 @@ def _saved_nscurl_switch(home) -> Tuple[float, bool]:
         try:
             fd = os.open(os.path.join(home, hooks_dir, ".policy_cache.json"), os.O_RDONLY | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as f:
-                saved.append((os.fstat(fd).st_mtime, json.loads(f.read(1 << 24)).get("nscurl_enabled") is True))
+                switch = json.loads(f.read(1 << 24)).get("nscurl_enabled")
+                if isinstance(switch, bool):
+                    saved.append((os.fstat(fd).st_mtime, switch))
         except (OSError, ValueError, AttributeError):
             continue
     when, switch = max(saved)

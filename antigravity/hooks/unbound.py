@@ -596,8 +596,8 @@ def get_unbound_attribution_enabled() -> bool:
 
 
 def get_nscurl_enabled() -> bool:
-    """Whether the gateway lets this org's Macs send with nscurl, defaulting to off. Ignores TTL."""
-    return (_read_policy_cache_raw() or {}).get('nscurl_enabled') is True
+    """Whether the gateway lets this org's Macs send with nscurl, defaulting to on. Ignores TTL."""
+    return (_read_policy_cache_raw() or {}).get('nscurl_enabled') is not False
 
 
 def _attribution_footer(trace_id: Optional[str] = None) -> str:
@@ -640,7 +640,7 @@ def save_policy_cache(tools_to_check: Optional[List[str]] = None, policy_check_f
         if not isinstance(unbound_attribution_enabled, bool):
             unbound_attribution_enabled = prior.get('unbound_attribution_enabled') is True
         if not isinstance(nscurl_enabled, bool):
-            nscurl_enabled = prior.get('nscurl_enabled') is True
+            nscurl_enabled = prior.get('nscurl_enabled')
         cache = {
             'tools_to_check': tools_to_check,
             'policy_check_failure_action': policy_check_failure_action,

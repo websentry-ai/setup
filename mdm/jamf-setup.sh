@@ -45,6 +45,7 @@ nscurl_usable() {
   done
   for file in /Users/*/{.claude/hooks,.codex/hooks,.copilot/hooks,.cursor/hooks,.gemini/antigravity-hooks,.augment/hooks}/.policy_cache.json; do
     [[ -f "$file" && "$file" != /Users/Shared/* ]] || continue
+    run_with_timeout 5 plutil -extract nscurl_enabled raw -expect bool -o - "$file" >/dev/null 2>&1 || continue
     [[ -n "$newest" && ! "$file" -nt "$newest" ]] || newest="$file"
   done
   [[ -z "$newest" || -z "$(find "${newest%/.*/*/*}/.unbound/nscurl/paused" -mmin -60 2>/dev/null)" ]] || return 1

@@ -419,8 +419,8 @@ printf '{head}'; cat '{reply}'
                        input=event, text=True, env=env, check=True, timeout=30, capture_output=True)
         return log.read_text().split()
 
-    assert prompt() == ["curl"]  # a gateway that does not know the switch
-    assert prompt(nscurl_enabled=False) == ["curl"]
+    assert prompt(policy_check_failure_action="allow") == ["nscurl"]  # nothing saved yet
+    assert prompt(nscurl_enabled=False) == ["nscurl"]  # other settings saved, the switch still unknown
     assert prompt(nscurl_enabled=True) == ["curl"]
     assert prompt() == ["nscurl"]  # a reply without the switch keeps the last answer
     assert prompt(nscurl_enabled=False) == ["nscurl"]
@@ -988,6 +988,9 @@ def test_setup_follows_the_switch_the_last_hook_saved(tmp_path):
         cache = tmp_path / folder / ".policy_cache.json"
         cache.write_text(saved)
         os.utime(cache, (1000 - age, 1000 - age))
+    assert read(tmp_path) == (998.0, True)  # a cache without the switch says nothing about it
+    (tmp_path / ".codex/hooks/.policy_cache.json").write_text('{"nscurl_enabled": false}')
+    os.utime(tmp_path / ".codex/hooks/.policy_cache.json", (999, 999))
     assert read(tmp_path) == (999.0, False)
     os.utime(tmp_path / ".claude/hooks/.policy_cache.json", (2000, 2000))
     assert read(tmp_path) == (2000.0, True)
