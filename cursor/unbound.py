@@ -41,11 +41,14 @@ PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
 CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
 # Holds each request body while nscurl reads it, and `paused`, whose age says how long to stay on curl.
 NSCURL_DIR = os.path.expanduser('~/.unbound/nscurl')
-NSCURL_PAUSE_SECONDS = 24 * 3600
+NSCURL_PAUSE_SECONDS = 3600
 # DNS, refused, offline and TLS failures, and --fast-connect-timeout giving up: the request never left.
 NSCURL_NEVER_SENT = re.compile(
     rb'NSURLErrorDomain Code=-(?:1003|1004|1006|1009|1022|120[0-6])\b|_kCFStreamErrorCodeKey=-2106\b')
+# All of nscurl's own output that is logged; the rest can name files and addresses.
+NSCURL_ERROR_CODE = re.compile(rb'\w+ErrorDomain Code=-?\d+|_kCFStreamErrorCodeKey=-?\d+')
 _nscurl_failed = False
+_nscurl_error = 'could not start'  # why it failed, for the log
 
 DISCOVERY_DEBOUNCE_SECONDS = 24 * 3600
 DISCOVERY_STALE_LOCK_SECONDS = 15 * 60
@@ -970,13 +973,14 @@ def _nscurl_paused() -> bool:
 
 
 def _pause_nscurl() -> None:
-    """curl worked where nscurl did not, so this Mac stays on curl for a day instead of paying for it every call."""
+    """curl worked where nscurl did not, so this Mac stays on curl for an hour instead of paying for it every call."""
     global _nscurl_failed
     _nscurl_failed = False
     try:
         os.utime(os.path.join(NSCURL_DIR, 'paused'))
     except OSError:
-        pass
+        return
+    log_error(f"nscurl failed, so curl only for an hour: {_nscurl_error}", 'nscurl')
 
 
 def _check_pause_can_be_saved() -> None:
@@ -1055,6 +1059,7 @@ def _remove_leftover_bodies() -> None:
 def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Optional[subprocess.CompletedProcess]:
     """None when nothing was sent, so curl should take over at once.
     A request that may have arrived comes back with curl's own exit code, so it counts as an attempt."""
+    global _nscurl_error
     try:
         os.makedirs(NSCURL_DIR, mode=0o700, exist_ok=True)
         _check_pause_can_be_saved()
@@ -1068,6 +1073,7 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
         # A private file: nscurl cuts a body on stdin at 64 KB.
         with os.fdopen(fd, 'wb') as body_file:
             body_file.write(body)
+        _nscurl_error = f'no answer in {round(timeout)}s'
         # A redirect counts as a failed attempt: curl follows it, and drops the token when the host changes.
         result = subprocess.run(
             [NSCURL_PATH, "-i", "--ignore-location", "--fast-connect-timeout", "-m", str(max(1, round(timeout))),
@@ -1079,7 +1085,8 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
             capture_output=True,
             timeout=timeout
         )
-    except OSError:
+    except OSError as error:
+        _nscurl_error = f'could not start, errno {error.errno}'
         return None
     finally:
         for path in (key_path, body_path):
@@ -1087,6 +1094,8 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
                 os.unlink(path)
             except OSError:  # never at the cost of the reply; a later send removes it
                 pass
+
+    _nscurl_error = b' '.join(dict.fromkeys(NSCURL_ERROR_CODE.findall(result.stderr))).decode() or 'no error code'
 
     def outcome(code: int, stdout: bytes = b'', stderr: bytes = b'') -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess([NSCURL_PATH], code, stdout, stderr)
@@ -1123,7 +1132,7 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
 def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int) -> subprocess.CompletedProcess:
     """nscurl for the first attempt where usable, curl for every retry and whenever nscurl sent nothing.
     A request that may have arrived is never sent more often than with curl alone."""
-    global _nscurl_failed
+    global _nscurl_failed, _nscurl_error
     deadline = time.monotonic() + timeout
     if attempt == 0 and _nscurl_usable(url):
         _nscurl_failed = True
@@ -1131,6 +1140,8 @@ def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int
         if result is not None:
             # A busy or failing gateway says nothing against nscurl.
             _nscurl_failed = result.returncode != 0 and not re.search(rb' (408|429|5\d\d)\Z', result.stderr)
+            if _nscurl_failed:
+                _nscurl_error = f"{result.stderr.decode()} ({_nscurl_error})"
             return result
         # curl still gets this attempt, within the same time limit.
         timeout = deadline - time.monotonic()

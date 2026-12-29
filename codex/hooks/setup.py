@@ -1285,7 +1285,7 @@ NSCURL_NEVER_SENT = re.compile(
 
 def _saved_nscurl_switch(home) -> Tuple[float, bool]:
     """(when, the org's nscurl switch) as a hook under this home last saved it; setup itself is never told it.
-    On until a hook has, and off for the day after one found that nscurl does not work here."""
+    On until a hook has, and off for the hour after one found that nscurl does not work here."""
     saved = [(0.0, True)]
     for hooks_dir in (".claude/hooks", ".codex/hooks", ".copilot/hooks", ".cursor/hooks",
                       ".gemini/antigravity-hooks", ".augment/hooks"):
@@ -1300,7 +1300,7 @@ def _saved_nscurl_switch(home) -> Tuple[float, bool]:
         paused = os.stat(os.path.join(home, ".unbound/nscurl/paused")).st_mtime
     except OSError:
         paused = 0
-    return when, switch and abs(time.time() - paused) >= 24 * 3600
+    return when, switch and abs(time.time() - paused) >= 3600
 
 
 def _nscurl_switch_on() -> bool:
