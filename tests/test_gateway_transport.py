@@ -129,6 +129,7 @@ KEY_OFF_CHILD = [("""        if _nscurl_usable(curl[-1]):
 """)]
 DIFFERENCES = {(tool, name): pairs for tools, name, pairs in [
     (TOOLS[1:], "_post_with_nscurl", KEY_FILE), (KEY_OFF_ARGV, "_post_in_background", KEY_OFF_CHILD),
+    (KEY_OFF_ARGV, "_pause_nscurl", [("'nscurl')", "'nscurl', report_to_gateway=False)")]),  # they wait for a report
 ] for tool in tools}
 
 
@@ -248,14 +249,30 @@ def test_a_failed_or_cut_off_nscurl_reply_goes_to_curl(hook, first):
     assert hook.clients() == ["nscurl", "curl"]
 
 
-@pytest.mark.parametrize("failure", [
-    TimeoutExpired("nscurl", 20), PermissionError("blocked"), RuntimeError("unexpected"), (0, b""), REFUSED,
-    nscurl_reply(b"", b"403 Forbidden")])
-def test_a_mac_where_nscurl_fails_pays_for_it_once(hook, failure):
+@pytest.mark.parametrize("failure, reason", [
+    (TimeoutExpired("nscurl", 20), "no answer in "), (PermissionError(13, "blocked"), "could not start, errno 13"),
+    (RuntimeError("unexpected"), "no answer in "), ((0, b""), "nscurl: no reply (no error code)"),
+    (REFUSED, "NSURLErrorDomain Code=-1004"), (nscurl_reply(b"", b"403 Forbidden"), "nscurl: HTTP/1.1 403 (no error code)"),
+    (nscurl_reply(b"", error=LOST + b' "https://private.example" ' + LOST), "nscurl: incomplete reply (NSURLErrorDomain Code=-1005)")])
+def test_a_mac_where_nscurl_fails_pays_for_it_once_and_logs_why(hook, failure, reason):
     hook.replies[:] = [failure, (0, DENY), (0, DENY)]
     for _ in range(2):
         assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl", "curl", "curl"]
+    [logged] = [call for call in hook.module.log_error.call_args_list if call.args[1] == "nscurl"]
+    assert logged.args[0].startswith("nscurl failed, so curl only for an hour: " + reason)
+    assert "private.example" not in logged.args[0]
+    assert logged.kwargs == ({"report_to_gateway": False} if hook.checks_once else {})
+
+
+def test_the_logged_reason_is_never_an_earlier_send_s(hook):
+    hook.replies[:] = [nscurl_reply(), (0, DENY)]
+    send = lambda: hook.module.send_to_hook_api({"a": 1}, "key")
+    assert send() == {"decision": "deny"}
+    with mock.patch.object(hook.module, "_check_pause_can_be_saved", side_effect=PermissionError(13, "read-only")):
+        assert send() == {"decision": "deny"}
+    assert hook.clients() == ["nscurl", "curl"]
+    assert hook.module.log_error.call_args.args[0].endswith(": could not start, errno 13")
 
 
 def test_a_gateway_outage_does_not_pause_nscurl(hook):
@@ -276,13 +293,13 @@ def test_a_busy_gateway_does_not_pause_nscurl(hook, status):
     assert hook.clients() == ["nscurl"] + ["curl"] * len(curl) + ["nscurl"]
 
 
-def test_a_pause_lasts_a_day_and_a_new_failure_starts_another(hook):
+def test_a_pause_lasts_an_hour_and_a_new_failure_starts_another(hook):
     hook.replies[:] = [(0, b""), (0, DENY)] * 2 + [(0, DENY)]
-    for hours, clients in ((25, ["nscurl", "curl"]), (23, ["nscurl", "curl"]), (0, ["curl"])):
+    for minutes, clients in ((61, ["nscurl", "curl"]), (59, ["nscurl", "curl"]), (0, ["curl"])):
         hook.calls.clear()
         assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
         assert hook.clients() == clients
-        old = time.time() - hours * 3600
+        old = time.time() - minutes * 60
         os.utime(hook.state / "paused", (old, old))
 
 
@@ -402,8 +419,8 @@ printf '{head}'; cat '{reply}'
                        input=event, text=True, env=env, check=True, timeout=30, capture_output=True)
         return log.read_text().split()
 
-    assert prompt() == ["curl"]  # a gateway that does not know the switch
-    assert prompt(nscurl_enabled=False) == ["curl"]
+    assert prompt(policy_check_failure_action="allow") == ["nscurl"]  # nothing saved yet
+    assert prompt(nscurl_enabled=False) == ["nscurl"]  # other settings saved, the switch still unknown
     assert prompt(nscurl_enabled=True) == ["curl"]
     assert prompt() == ["nscurl"]  # a reply without the switch keeps the last answer
     assert prompt(nscurl_enabled=False) == ["nscurl"]
@@ -889,6 +906,19 @@ def test_a_mac_nscurl_does_not_suit_gives_curl_the_whole_time(setup, monkeypatch
 
 
 @MACOS_ONLY
+@pytest.mark.parametrize("setup", SETUPS, indirect=True)
+@pytest.mark.parametrize("minutes, client", [(59, "curl"), (61, "nscurl")])
+def test_setup_follows_a_pause_for_an_hour(setup, minutes, client):
+    paused, started = setup.home / ".unbound" / "nscurl" / "paused", time.time() - minutes * 60
+    paused.parent.mkdir(parents=True)
+    paused.write_text("")
+    os.utime(paused, (started, started))
+    setup.replies[:] = [ACCEPTED if client == "nscurl" else _curl_reply()]
+    setup.module.notify_setup_complete("secret-key", "tool", backend_url=URL)
+    assert setup.clients() == [client]
+
+
+@MACOS_ONLY
 @pytest.mark.parametrize("setup, homes, client", [
     *[(path, ["new"], "nscurl") for path in SETUPS], *[(path, [], "nscurl") for path in SETUPS if "mdm" in path],
     *[(path, ["new", "off"], "curl") for path in SETUPS if "mdm" in path]], indirect=["setup"])
@@ -958,6 +988,9 @@ def test_setup_follows_the_switch_the_last_hook_saved(tmp_path):
         cache = tmp_path / folder / ".policy_cache.json"
         cache.write_text(saved)
         os.utime(cache, (1000 - age, 1000 - age))
+    assert read(tmp_path) == (998.0, True)  # a cache without the switch says nothing about it
+    (tmp_path / ".codex/hooks/.policy_cache.json").write_text('{"nscurl_enabled": false}')
+    os.utime(tmp_path / ".codex/hooks/.policy_cache.json", (999, 999))
     assert read(tmp_path) == (999.0, False)
     os.utime(tmp_path / ".claude/hooks/.policy_cache.json", (2000, 2000))
     assert read(tmp_path) == (2000.0, True)
