@@ -876,8 +876,8 @@ def get_unbound_attribution_enabled() -> bool:
 
 
 def get_nscurl_enabled() -> bool:
-    """Whether the gateway lets this org's Macs send with nscurl, defaulting to off. Ignores TTL."""
-    return (_read_policy_cache_raw() or {}).get('nscurl_enabled') is True
+    """Whether the gateway lets this org's Macs send with nscurl, defaulting to on. Ignores TTL."""
+    return (_read_policy_cache_raw() or {}).get('nscurl_enabled') is not False
 
 
 def _attribution_footer(trace_id: Optional[str] = None) -> str:
