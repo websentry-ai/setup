@@ -265,6 +265,16 @@ def test_a_mac_where_nscurl_fails_pays_for_it_once_and_logs_why(hook, failure, r
     assert logged.kwargs == ({"report_to_gateway": False} if hook.checks_once else {})
 
 
+def test_the_logged_reason_is_never_an_earlier_send_s(hook):
+    hook.replies[:] = [nscurl_reply(), (0, DENY)]
+    send = lambda: hook.module.send_to_hook_api({"a": 1}, "key")
+    assert send() == {"decision": "deny"}
+    with mock.patch.object(hook.module, "_check_pause_can_be_saved", side_effect=PermissionError(13, "read-only")):
+        assert send() == {"decision": "deny"}
+    assert hook.clients() == ["nscurl", "curl"]
+    assert hook.module.log_error.call_args.args[0].endswith(": could not start, errno 13")
+
+
 def test_a_gateway_outage_does_not_pause_nscurl(hook):
     curls = 1 if hook.checks_once else 2
     hook.replies[:] = [REFUSED] + [(7, b"")] * curls + [nscurl_reply()]
@@ -893,6 +903,19 @@ def test_a_mac_nscurl_does_not_suit_gives_curl_the_whole_time(setup, monkeypatch
     setup.replies[:] = [_curl_reply()]
     module.notify_setup_complete("secret-key", "tool", backend_url=URL)
     assert setup.clients() == ["curl"] and setup.calls[0].timeout in (10, 13)
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("setup", SETUPS, indirect=True)
+@pytest.mark.parametrize("minutes, client", [(59, "curl"), (61, "nscurl")])
+def test_setup_follows_a_pause_for_an_hour(setup, minutes, client):
+    paused, started = setup.home / ".unbound" / "nscurl" / "paused", time.time() - minutes * 60
+    paused.parent.mkdir(parents=True)
+    paused.write_text("")
+    os.utime(paused, (started, started))
+    setup.replies[:] = [ACCEPTED if client == "nscurl" else _curl_reply()]
+    setup.module.notify_setup_complete("secret-key", "tool", backend_url=URL)
+    assert setup.clients() == [client]
 
 
 @MACOS_ONLY

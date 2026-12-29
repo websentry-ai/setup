@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -334,6 +335,15 @@ def test_curl_sends_the_report_where_nscurl_does_not_suit(mac, reason):
         (mac.home / ".codex/hooks/.policy_cache.json").write_text("{}")
         os.utime(cache, (1000, 1000))
     assert mac.senders() == (["curl"], "")
+
+
+@pytest.mark.parametrize("minutes, client", [(58, "curl"), (62, "nscurl")])
+def test_the_report_follows_a_pause_for_an_hour(mac, minutes, client):
+    paused, started = mac.home / ".unbound/nscurl/paused", time.time() - minutes * 60
+    paused.parent.mkdir(parents=True)
+    paused.write_text("")
+    os.utime(paused, (started, started))
+    assert mac.senders() == ([client], "")
 
 
 @pytest.mark.parametrize("cache", ["none", "pipe"])

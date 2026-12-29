@@ -4582,7 +4582,8 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
         os.makedirs(NSCURL_DIR, mode=0o700, exist_ok=True)
         _check_pause_can_be_saved()
         fd, body_path = tempfile.mkstemp(prefix='body-', dir=NSCURL_DIR)
-    except OSError:
+    except OSError as error:
+        _nscurl_error = f'could not start, errno {error.errno}'
         return None
     key_path = body_path + '-key'  # the same prefix, so a killed hook's key is removed with its body
     try:
