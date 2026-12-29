@@ -96,6 +96,15 @@ def test_a_refusal_says_what_to_fix_without_the_files_text(tmp_path, admin, mode
     assert "guard.sh" not in reason and "api_key" not in reason
 
 
+def test_the_same_failure_gives_the_same_reason_every_run(tmp_path, monkeypatch):
+    """The temp file's name is random, and a new reason each run would fill the device's install history."""
+    def locked(src, dst):
+        raise PermissionError(13, "Permission denied", src, None, dst)
+    monkeypatch.setattr(mdm.os, "replace", locked)
+    reasons = {mdm.write_grok_managed_hooks(HOOKS, _quoted, tmp_path / "managed_config.toml")[1] for _ in range(2)}
+    assert reasons == {"grok managed_config.toml write failed: Permission denied"}
+
+
 def test_write_creates_the_file(tmp_path):
     path = tmp_path / "grok" / "managed_config.toml"
     assert _write(HOOKS, _quoted, path)

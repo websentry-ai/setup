@@ -1034,7 +1034,8 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
         return True, ""
     except Exception as e:
         print(f"⚠️  Could not write Grok CLI hooks to {path}: {e}")
-        return False, f"grok managed_config.toml write failed: {e}"
+        # An OSError's full text names our random temp file, and the backend folds only identical repeats.
+        return False, f"grok managed_config.toml write failed: {getattr(e, 'strerror', None) or e}"
 
 
 def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
