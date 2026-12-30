@@ -40,7 +40,7 @@ nscurl_usable() {
   major="$(sw_vers -productVersion | cut -d. -f1)"
   [[ -x "$NSCURL" && "$major" -ge 26 ]] || return 1
   [[ -z "${https_proxy:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]] || return 1
-  [[ -z "${CURL_CA_BUNDLE:-}${SSL_CERT_FILE:-}${SSL_CERT_DIR:-}" ]] || return 1
+  [[ -z "${CURL_CA_BUNDLE:-}${SSL_CERT_DIR:-}" ]] || return 1
   for dir in "${CURL_HOME:-}" "${XDG_CONFIG_HOME:-}" "${HOME:-}" ~root; do
     [[ ! -f "$dir/.curlrc" && ! -f "$dir/curlrc" && ! -f "$dir/.config/curlrc" ]] || return 1
   done

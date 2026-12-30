@@ -106,7 +106,7 @@ PRETOOL_ATTEMPTS = 2
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'
 PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
-CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
+CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_DIR')
 # Holds each request body while nscurl reads it, and `paused`, whose age says how long to stay on curl.
 NSCURL_DIR = os.path.expanduser('~/.unbound/nscurl')
 NSCURL_PAUSE_SECONDS = 3600
@@ -1190,7 +1190,7 @@ def _check_pause_can_be_saved() -> None:
 
 
 def _nscurl_usable(url: str) -> bool:
-    # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
+    # nscurl ignores curl's settings, so a Mac with any stays on curl. SSL_CERT_FILE is fine: it only adds trust.
     try:
         if os.path.isdir(NSCURL_DIR):
             _remove_leftover_bodies()  # here, so a Mac now on curl is cleaned too

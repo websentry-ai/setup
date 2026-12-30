@@ -159,7 +159,8 @@ def test_every_hook_builds_the_same_key_file(tool):
     assert source == inspect.getsource(tool_module(KEY_OFF_ARGV[0])._nscurl_key_config)
 
 
-def test_a_pretool_check_goes_out_once_over_nscurl(hook):
+def test_a_pretool_check_goes_out_once_over_nscurl(hook, monkeypatch):
+    monkeypatch.setenv("SSL_CERT_FILE", "/company-ca.pem")
     hook.replies[:] = [nscurl_reply()]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl"]
@@ -852,7 +853,8 @@ def test_every_setup_script_carries_the_same_sender(path):
 
 @MACOS_ONLY
 @pytest.mark.parametrize("setup", SETUPS, indirect=True)
-def test_setup_messages_go_out_once_over_nscurl_with_the_key_hidden(setup):
+def test_setup_messages_go_out_once_over_nscurl_with_the_key_hidden(setup, monkeypatch):
+    monkeypatch.setenv("SSL_CERT_FILE", "/company-ca.pem")
     module = setup.module
     sends = [lambda: module.notify_setup_complete("secret-key", "tool", backend_url=URL)]
     if setup.managed:

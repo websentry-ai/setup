@@ -300,6 +300,7 @@ def mac(request, tmp_path):
 
 
 def test_the_report_goes_out_over_nscurl_with_the_key_hidden(mac):
+    mac.script.write_text("export SSL_CERT_FILE=/company-ca.pem\n" + mac.script.read_text())
     assert mac.senders() == (["nscurl"], "")
     assert 'K"&1' not in (mac.root / "nscurl.log").read_text()
     assert "<string>K\"&amp;1</string>" in (mac.root / "config").read_text()
