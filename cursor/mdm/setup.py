@@ -1007,12 +1007,12 @@ def _require_admin_only(path: Path) -> None:
         raise ValueError(f"{path} must be readable by all and writable only by root")
 
 
-def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> bool:
+def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> Tuple[bool, str]:
     """Put our block in Grok's managed config, keeping anything else the file holds.
-    A file we can't add to cleanly is left as it is."""
+    A file we can't add to cleanly is left as it is. Returns (ok, why it failed)."""
     path = path or get_grok_managed_config()
     if path is None:
-        return True
+        return True, ""
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("it or its folder is a link")
@@ -1031,10 +1031,13 @@ def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = No
                 raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
         _replace_text(path, new, 0o644, old)
         print(f"✅ Grok CLI hooks written to {path}")
-        return True
+        return True, ""
     except Exception as e:
         print(f"⚠️  Could not write Grok CLI hooks to {path}: {e}")
-        return False
+        # Only our own messages go out whole: others can quote the file, or name our random temp file, and the
+        # backend folds only identical repeats.
+        why = e if type(e) is ValueError else getattr(e, "strerror", None) or type(e).__name__
+        return False, f"grok managed_config.toml write failed: {why}"
 
 
 def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
@@ -1148,10 +1151,12 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool, str
     # Same hook for the Grok CLI; like hooks.json, a failed write defers setup so a re-run retries.
     # The event as an argument (the script ignores it) keeps each command distinct: Grok skips an entry whose
     # command another hook already runs.
-    if not write_grok_managed_hooks(cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {shlex.quote(event)}"):
+    grok_ok, grok_error = write_grok_managed_hooks(
+        cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {shlex.quote(event)}")
+    if not grok_ok:
         if hooks_changed:  # Cursor's hooks are in place; a later run sees hooks.json unchanged and wouldn't restart
             restart_cursor()
-        return False, hooks_changed, "grok managed_config.toml write failed"
+        return False, hooks_changed, grok_error
 
     return True, hooks_changed, ""
 
@@ -1701,7 +1706,7 @@ HOOK_ERROR_LOG = (".cursor/hooks/error.log", "cursor")  # this tool's log under 
 TOOL_FOOTPRINTS = {
     # Cursor ships as Grok Build.app since the rebrand; older installs keep the
     # original bundle, so both names count as installed.
-    # The Grok CLI runs the same hook, and its installer puts it in ~/.grok/bin.
+    # The Grok CLI runs the same hook, and xAI's installer (x.ai/cli/install.sh) puts it in ~/.grok/bin.
     "darwin": (("Applications/Cursor.app", "Applications/Grok Build.app"),
                ("Applications/Cursor.app", "Applications/Grok Build.app", ".grok/bin/grok")),
     # Linux keeps the cursor directories and adds grok-build as the launcher.

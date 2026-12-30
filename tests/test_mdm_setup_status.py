@@ -201,10 +201,10 @@ def test_cursor_reports_when_only_the_grok_config_fails(run):
     source = Path(__file__).resolve().parents[1] / "cursor"
     r.mp.setattr(r.m, "setup_hooks", real)
     r.mp.setattr(r.m, "download_file", lambda url, dest, *a: Path(dest).write_bytes((source / url.rsplit("/", 1)[1]).read_bytes()))
-    r.stub("write_grok_managed_hooks", False)
+    r.stub("write_grok_managed_hooks", (False, "grok managed_config.toml write failed: it or its folder is a link"))
     assert r() is False
     assert (r.managed / "hooks.json").is_file()
-    assert (r.report["status"], r.report["reason"]) == ("deferred", "grok managed_config.toml write failed")
+    assert (r.report["status"], r.report["reason"]) == ("deferred", "grok managed_config.toml write failed: it or its folder is a link")
 
 
 def test_codex_on_windows_reports_the_per_user_hooks_file(run):
