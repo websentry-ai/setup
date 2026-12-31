@@ -15,8 +15,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import runpy
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1828,6 +1830,8 @@ class TestPretoolNetworkBudget(_HomeTmp):
         attempts = 1            # single attempt, no retry
         worst_case_ms = attempts * unbound.PRETOOL_CURL_TIMEOUT * 1000
         self.assertLess(worst_case_ms, self.PRETOOL_HOOK_TIMEOUT_MS)
+        last_moment = runpy.run_path(unbound.__file__)["PRETOOL_LAST_MOMENT"]
+        self.assertLessEqual(last_moment - time.monotonic(), 13)  # 2 seconds are left to start and exit
 
     def test_reduced_budget_does_not_break_fail_open(self):
         """A gateway returning nothing (empty result) still yields {} (allow) —
