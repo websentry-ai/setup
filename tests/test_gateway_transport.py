@@ -41,7 +41,7 @@ LOST = b'Load failed with error: Error Domain=NSURLErrorDomain Code=-1005 "The n
 def hook(request, monkeypatch, tmp_path):
     """The hook on an eligible Mac, its client processes faked from `replies` in order."""
     module = tool_module(request.param)
-    for name in module.PROXY_ENV_NAMES + ("XDG_CONFIG_HOME",):
+    for name in module.PROXY_ENV_NAMES + module.CERT_ENV_NAMES + ("XDG_CONFIG_HOME",):
         monkeypatch.delenv(name, raising=False)
     calls, replies, state = [], [], tmp_path / "state" / "nscurl"
 
@@ -160,8 +160,11 @@ def test_every_hook_builds_the_same_key_file(tool):
 
 
 def test_a_pretool_check_goes_out_once_over_nscurl(hook, monkeypatch):
-    for name in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"):
+    for name in hook.module.CERT_ENV_NAMES:
         monkeypatch.setenv(name, "/company-ca.pem")
+        monkeypatch.setattr("shutil.which", lambda command: "/opt/homebrew/bin/curl")
+        assert not hook.module._nscurl_usable(URL), name
+        monkeypatch.setattr("shutil.which", lambda command: "/usr/bin/curl")
     hook.replies[:] = [nscurl_reply()]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl"]
@@ -857,6 +860,7 @@ def test_every_setup_script_carries_the_same_sender(path):
 def test_setup_messages_go_out_once_over_nscurl_with_the_key_hidden(setup, monkeypatch):
     for name in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"):
         monkeypatch.setenv(name, "/company-ca.pem")
+    monkeypatch.setattr("shutil.which", lambda command: "/usr/bin/curl")
     module = setup.module
     sends = [lambda: module.notify_setup_complete("secret-key", "tool", backend_url=URL)]
     if setup.managed:
@@ -886,7 +890,8 @@ def test_setup_complete_is_never_repeated_once_it_may_have_arrived(setup, failur
 
 @MACOS_ONLY
 @pytest.mark.parametrize("setup", SETUPS, indirect=True)
-@pytest.mark.parametrize("reason", ["silent network", "refused", "proxy", "proxy setting", "curlrc", "old macOS", "paused", "off"])
+@pytest.mark.parametrize("reason", ["silent network", "refused", "proxy", "proxy setting", "curlrc", "old macOS", "paused",
+                                    "off", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"])
 def test_a_mac_nscurl_does_not_suit_gives_curl_the_whole_time(setup, monkeypatch, reason):
     module, paused = setup.module, setup.home / ".unbound" / "nscurl" / "paused"
     if reason in ("silent network", "refused"):
@@ -899,6 +904,9 @@ def test_a_mac_nscurl_does_not_suit_gives_curl_the_whole_time(setup, monkeypatch
         (setup.home / ".curlrc").write_text("")
     elif reason == "old macOS":
         monkeypatch.setattr(module.os, "uname", lambda: SimpleNamespace(release="24.6.0"))
+    elif reason.isupper():
+        monkeypatch.setenv(reason, "/company-ca.pem")
+        monkeypatch.setattr("shutil.which", lambda command: "/opt/homebrew/bin/curl")
     elif reason == "paused":
         paused.parent.mkdir(parents=True)
         paused.write_text("")

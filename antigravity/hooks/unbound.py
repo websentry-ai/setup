@@ -76,6 +76,7 @@ NSCURL_CHECK_PATIENCE = 3
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'
 PROXY_ENV_NAMES = ('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')
+CERT_ENV_NAMES = ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
 # Holds each request body while nscurl reads it, and `paused`, whose age says how long to stay on curl.
 NSCURL_DIR = os.path.expanduser('~/.unbound/nscurl')
 NSCURL_PAUSE_SECONDS = 3600
@@ -962,7 +963,7 @@ def _check_pause_can_be_saved() -> None:
 
 
 def _nscurl_usable(url: str) -> bool:
-    # A proxy variable or curlrc keeps curl: nscurl ignores both. Certificate settings only add trust to Apple's curl.
+    # nscurl ignores curl's settings, so any keeps a Mac on curl, except certificates that Apple's curl would only add.
     try:
         if os.path.isdir(NSCURL_DIR):
             _remove_leftover_bodies()  # here, so a Mac now on curl is cleaned too
@@ -970,6 +971,7 @@ def _nscurl_usable(url: str) -> bool:
                 and get_nscurl_enabled() and url.startswith('https://') and not _nscurl_paused()
                 and os.access(NSCURL_PATH, os.X_OK)
                 and not any(os.environ.get(name) for name in PROXY_ENV_NAMES)
+                and (shutil.which('curl') == '/usr/bin/curl' or not any(map(os.environ.get, CERT_ENV_NAMES)))
                 and _transfer_curlrc({}) is None
                 and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
                 and not _system_proxy_configured())
