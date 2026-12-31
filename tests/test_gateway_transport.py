@@ -642,7 +642,7 @@ def test_a_check_slow_on_nscurl_takes_the_first_answer_of_the_two(hook, monkeypa
         pytest.skip("curl gets the second attempt")
     augment = hasattr(hook.module, "PRETOOL_LAST_MOMENT")
     if augment:
-        monkeypatch.setattr(hook.module, "PRETOOL_LAST_MOMENT", 1014)
+        monkeypatch.setattr(hook.module, "PRETOOL_LAST_MOMENT", 1013)
     monkeypatch.setattr(hook.module, "NSCURL_CHECK_PATIENCE", 0.5)
     now, limits, run = [1000.0], [], hook.module.subprocess.run
     curl_asked, over = threading.Event(), threading.Event()
@@ -671,7 +671,7 @@ def test_a_check_slow_on_nscurl_takes_the_first_answer_of_the_two(hook, monkeypa
         over.set()
         for thread in set(threading.enumerate()) - before:
             thread.join()
-    assert limits == [12, 11 if augment else 12]
+    assert limits == [12, 10 if augment else 12]
     assert hook.module._nscurl_paused() is (nscurl == "hangs")  # a slow gateway says nothing against nscurl
     assert os.listdir(hook.state) == ["paused"]
 
@@ -708,6 +708,37 @@ def test_a_check_nscurl_never_sent_is_not_asked_twice_when_the_gateway_is_slow(h
 
     hook.replies[:] = [REFUSED, (0, DENY)]
     with mock.patch.object(hook.module.subprocess, "run", slow_gateway):
+        assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
+    assert hook.clients() == ["nscurl", "curl"]
+
+
+@pytest.mark.parametrize("moment", ["not started yet", "just failed"])
+def test_curl_is_asked_when_nscurl_was_not_waiting_as_its_patience_ran_out(hook, monkeypatch, moment):
+    if not hook.checks_once:
+        pytest.skip("only these ask curl beside a slow nscurl")
+    monkeypatch.setattr(hook.module, "NSCURL_CHECK_PATIENCE", 0.2)
+    run, post, curl_asked = hook.module.subprocess.run, hook.module._post_with_nscurl, threading.Event()
+
+    def delayed(*args):
+        if moment == "just failed":
+            result = post(*args)
+            threading.Event().wait(0.3)
+            return result
+        threading.Event().wait(0.3)
+        return post(*args)
+
+    def client(argv, **kwargs):
+        reply = run(argv, **kwargs)
+        if argv[0] == "curl":
+            curl_asked.set()
+        elif argv[0] == hook.module.NSCURL_PATH and moment == "not started yet":
+            curl_asked.wait(2)
+            raise TimeoutExpired(argv[0], kwargs["timeout"])
+        return reply
+
+    hook.replies[:] = [(0, b""), (0, DENY)]
+    monkeypatch.setattr(hook.module, "_post_with_nscurl", delayed)
+    with mock.patch.object(hook.module.subprocess, "run", client):
         assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl", "curl"]
 

@@ -82,8 +82,8 @@ APPROVAL_TIMEOUT = 4 * 60 * 60
 PRETOOL_CURL_TIMEOUT = 12
 # curl is asked too when nscurl has not answered by now, early enough to wait out the gateway's ~8s classifier.
 NSCURL_CHECK_PATIENCE = 3
-# When that curl must end: a second before Augment kills the hook.
-PRETOOL_LAST_MOMENT = time.monotonic() + 14
+# When that curl must end: 2 seconds before Augment kills the hook, whose start-up is not counted here.
+PRETOOL_LAST_MOMENT = time.monotonic() + 13
 
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'
@@ -1224,8 +1224,9 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
             result = results.get(timeout=None if curl_asked else NSCURL_CHECK_PATIENCE)
             waiting -= 1
         except queue.Empty:
-            # An nscurl that never sent the check has already left it to curl.
-            curl_asked = not _nscurl_error.startswith('no answer')
+            # nscurl has not started yet, or has already left the check to curl.
+            if not _nscurl_error.startswith('no answer'):
+                continue
         if not waiting:
             for thread in threads:  # a background report forks only when no other thread is left
                 thread.join()
@@ -1237,10 +1238,10 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return {}
         # curl is asked too only when nscurl alone failed or is slow, which would let the call through.
-        timeout = min(PRETOOL_CURL_TIMEOUT, max(deadline, PRETOOL_LAST_MOMENT) - time.monotonic())
-        if (not curl_asked and _nscurl_failed and timeout >= 1
+        if (not curl_asked and _nscurl_failed and deadline - time.monotonic() >= 1
                 and (result is None or result.args[0] == NSCURL_PATH)):
-            threads.append(start(1, timeout))
+            last_moment = max(deadline, PRETOOL_LAST_MOMENT)
+            threads.append(start(1, min(PRETOOL_CURL_TIMEOUT, last_moment - time.monotonic())))
             waiting += 1
         curl_asked = True
 
