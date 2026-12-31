@@ -300,6 +300,10 @@ def mac(request, tmp_path):
 
 
 def test_the_report_goes_out_over_nscurl_with_the_key_hidden(mac):
+    settings = "export SSL_CERT_FILE=/ca.pem CURL_CA_BUNDLE=/ca.pem SSL_CERT_DIR=/certs\n"
+    text = mac.script.read_text()
+    assert text.count("== /usr/bin/curl ") == 1
+    mac.script.write_text(settings + text.replace("== /usr/bin/curl ", f"== {mac.bin}/curl "))
     assert mac.senders() == (["nscurl"], "")
     assert 'K"&1' not in (mac.root / "nscurl.log").read_text()
     assert "<string>K\"&amp;1</string>" in (mac.root / "config").read_text()
@@ -334,7 +338,8 @@ def test_the_report_still_goes_out_when_bash_can_write_no_temporary_file(mac):
     assert (mac.root / "curl-stdin.log").read_text() == 'X-API-KEY: K"&1\n'
 
 
-@pytest.mark.parametrize("reason", ["no reply", "old macOS", "curlrc", "proxy", "paused", "off", "newer hook says off", "newer hook says nothing"])
+@pytest.mark.parametrize("reason", ["no reply", "old macOS", "curlrc", "proxy", "certificates of another curl", "paused",
+                                    "off", "newer hook says off", "newer hook says nothing"])
 def test_curl_sends_the_report_where_nscurl_does_not_suit(mac, reason):
     cache = mac.home / ".claude/hooks/.policy_cache.json"
     if reason == "no reply":
@@ -345,6 +350,8 @@ def test_curl_sends_the_report_where_nscurl_does_not_suit(mac, reason):
         (mac.root / ".curlrc").write_text("")
     elif reason == "proxy":
         (mac.root / "proxies").write_text("  ProxyAutoConfigEnable : 1\n")
+    elif reason == "certificates of another curl":
+        mac.script.write_text("export SSL_CERT_FILE=/ca.pem\n" + mac.script.read_text())
     elif reason == "paused":
         (mac.home / ".unbound/nscurl").mkdir(parents=True)
         (mac.home / ".unbound/nscurl/paused").write_text("")

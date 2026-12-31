@@ -963,14 +963,15 @@ def _check_pause_can_be_saved() -> None:
 
 
 def _nscurl_usable(url: str) -> bool:
-    # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
+    # nscurl ignores curl's settings, so any keeps a Mac on curl, except certificates that Apple's curl would only add.
     try:
         if os.path.isdir(NSCURL_DIR):
             _remove_leftover_bodies()  # here, so a Mac now on curl is cleaned too
         return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
                 and get_nscurl_enabled() and url.startswith('https://') and not _nscurl_paused()
                 and os.access(NSCURL_PATH, os.X_OK)
-                and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
+                and not any(os.environ.get(name) for name in PROXY_ENV_NAMES)
+                and (shutil.which('curl') == '/usr/bin/curl' or not any(map(os.environ.get, CERT_ENV_NAMES)))
                 and _transfer_curlrc({}) is None
                 and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
                 and not _system_proxy_configured())
