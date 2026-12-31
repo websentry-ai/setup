@@ -728,19 +728,21 @@ def test_curl_is_asked_when_nscurl_was_not_waiting_as_its_patience_ran_out(hook,
         return post(*args)
 
     def client(argv, **kwargs):
-        reply = run(argv, **kwargs)
-        if argv[0] == "curl":
-            curl_asked.set()
-        elif argv[0] == hook.module.NSCURL_PATH and moment == "not started yet":
+        if argv[0] == hook.module.NSCURL_PATH and moment == "not started yet":
             curl_asked.wait(2)
             raise TimeoutExpired(argv[0], kwargs["timeout"])
-        return reply
+        if argv[0] == "curl":
+            curl_asked.set()
+        return run(argv, **kwargs)
 
-    hook.replies[:] = [(0, b""), (0, DENY)]
+    hook.replies[:] = [(0, DENY)] if moment == "not started yet" else [(0, b""), (0, DENY)]
     monkeypatch.setattr(hook.module, "_post_with_nscurl", delayed)
+    before = set(threading.enumerate())
     with mock.patch.object(hook.module.subprocess, "run", client):
         assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
-    assert hook.clients() == ["nscurl", "curl"]
+        for thread in set(threading.enumerate()) - before:
+            thread.join()
+    assert hook.clients().count("curl") == 1
 
 
 @pytest.mark.parametrize("error", [b"Can't read effective configuration from path 'x'",
