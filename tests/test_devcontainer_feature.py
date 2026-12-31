@@ -11,7 +11,10 @@ get_enterprise_hooks_dir(). If MDM's Linux path ever moves, this fails and force
 the Feature to track it, instead of the container silently governing nothing.
 """
 
+import json
+import os
 import re
+import subprocess
 
 import pytest
 
@@ -85,3 +88,24 @@ def test_the_description_names_both_tools_it_governs():
     """Truth-in-labelling, now that Cursor is actually configured."""
     desc = __import__("json").loads(FEATURE_JSON)["description"]
     assert "Claude Code" in desc and "Cursor" in desc, desc
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a Linux image build")
+def test_the_grok_cli_gets_the_cursor_hook_too(tmp_path):
+    """Runs install.sh's own step, with only the paths moved."""
+    step = INSTALL_SH[INSTALL_SH.index("python3 -B - "):INSTALL_SH.index("# Symlink helper")]
+    config = tmp_path / "grok" / "managed_config.toml"
+    config.parent.mkdir()
+    for old, new in (("$HERE/cursor-mdm-setup.py", f"{REPO}/cursor/mdm/setup.py"), ("$HERE/cursor-hooks.json", f"{REPO}/cursor/hooks.json"),
+                     ("/etc/grok/managed_config.toml", str(config))):
+        assert old in step
+        step = step.replace(old, new)
+    build = lambda: subprocess.run(["bash", "-c", "set -euo pipefail\n" + step], capture_output=True, text=True)
+    assert build().returncode == 0
+    mdm, text = load_module("cursor/mdm/setup.py"), config.read_text()
+    events = json.loads((REPO / "cursor/hooks.json").read_text())["hooks"]
+    assert text == mdm.render_grok_hooks_block(events, lambda event: f"{_linux_enterprise_dir()}/hooks/unbound.py {event}")
+    config.unlink()
+    config.symlink_to(tmp_path / "elsewhere")  # a failure warns, and the image still builds
+    result = build()
+    assert result.returncode == 0 and "WARNING" in result.stderr

@@ -98,14 +98,14 @@ class TestSetupDoesNotDependOnCursorBeingInstalled(unittest.TestCase):
 
         def fake_download(url, dest, *_):
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text('{"version":1,"hooks":{"preToolUse":[{"command":"./hooks/unbound.py"}]}}')
+            dest.write_text((REPO / "cursor" / "hooks.json").read_text(encoding="utf-8"), encoding="utf-8")
             return True
 
         with patch.object(MDM, "get_enterprise_hooks_dir", return_value=enterprise), \
              patch.object(MDM, "download_file", side_effect=fake_download), \
              patch.object(MDM.platform, "system", return_value="Windows"), \
              patch.object(MDM, "find_cursor_exe", return_value=None):
-            success, _ = MDM.setup_hooks()
+            success, *_ = MDM.setup_hooks()
 
         self.assertTrue(success)
         self.assertTrue((enterprise / "hooks.json").is_file())

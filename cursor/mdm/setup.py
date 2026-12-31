@@ -578,7 +578,7 @@ def remove_user_level_hooks(username: str, home_dir: Path) -> bool:
 
 
 def remove_hook_logs_for_user(username: str, home_dir: Path) -> None:
-    """Remove the hook's own logs (agent-audit.log, error.log) from a user's
+    """Remove the hook's own logs and approval markers from a user's
     ~/.cursor/hooks. They exist only because of us, so a clear/nuke takes them.
     Privilege-drops to the user; unlink() drops the dir entry (a symlink, never
     its target)."""
@@ -587,7 +587,8 @@ def remove_hook_logs_for_user(username: str, home_dir: Path) -> None:
     hooks_dir = home_dir / ".cursor" / "hooks"
 
     def _clear():
-        for _log in ("agent-audit.log", "error.log"):
+        ours = [p.name for pattern in ("agent-audit.log", "agent-audit.log.lock", "agent-audit.log.*.tmp", ".approval_pending*") for p in hooks_dir.glob(pattern)]
+        for _log in ("error.log", *ours):
             try:
                 (hooks_dir / _log).unlink()
                 debug_print(f"Removed {hooks_dir / _log}")
@@ -914,7 +915,166 @@ def rewrite_gateway_url_in_file(path: Path, gateway_url: str) -> None:
         path.write_text(new_text, encoding="utf-8")
 
 
-def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
+GROK_HOOKS_BEGIN = "# >>> unbound cursor hooks (written by Unbound setup; edits here are replaced)"
+GROK_HOOKS_END = "# <<< unbound cursor hooks"
+
+
+def get_grok_managed_config() -> Optional[Path]:
+    """Grok's root-owned admin config, or None where there is none (Windows).
+
+    The Grok CLI is the Cursor CLI on its grok channel. It never reads Cursor's enterprise
+    hooks.json, but always runs Cursor-format entries listed here, and users can't disable them."""
+    if platform.system().lower() in ("darwin", "linux"):
+        return Path("/etc/grok/managed_config.toml")
+    return None
+
+
+def _load_toml(text: str) -> Optional[dict]:
+    """The parsed file, or None when it isn't valid TOML or this Python has no parser."""
+    try:
+        try:
+            import tomllib
+        except ImportError:  # before Python 3.11; pip carries the same parser, on macOS's own Python too
+            from pip._vendor import tomli as tomllib
+        return tomllib.loads(text)
+    except (ImportError, ValueError):
+        return None
+
+
+def _holds_our_grok_hooks(text: str) -> bool:
+    """True when our markers or commands are there: another tool can drop the marker comments. Same check as in the MDM shell scripts."""
+    return bool(re.search(r"(?im)^# (>>>|<<<) unbound cursor hooks"
+                          r"|^([^#\n]*[{,])?\s*command\s*=.*(cursor/hooks/unbound\.py|unbound-hook\S*\s+hook\s+cursor\b)", text))
+
+
+def _strip_grok_hooks_block(text: str) -> str:
+    """The text without our block. Untouched unless each marker is there exactly once, in order."""
+    lines = text.splitlines(keepends=True)
+    marks = [line.strip() for line in lines]
+    if marks.count(GROK_HOOKS_BEGIN) != 1 or marks.count(GROK_HOOKS_END) != 1:  # don't guess which lines are ours
+        return text
+    start, end = marks.index(GROK_HOOKS_BEGIN), marks.index(GROK_HOOKS_END)
+    if end < start:
+        return text
+    return "".join(lines[:start] + lines[end + 1:])
+
+
+def _require_unchanged(path: Path, old: Optional[str]) -> None:
+    """Raise if the file no longer holds what we read, so an admin's edit made meanwhile is kept."""
+    if (path.read_text(encoding="utf-8", errors="surrogateescape") if path.exists() else None) != old:
+        raise ValueError("it changed while we were updating it")
+
+
+def _replace_text(path: Path, text: str, mode: int, old: Optional[str]) -> None:
+    """Swap in new text through a temp file, so a failed write leaves the old file whole."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        _require_unchanged(path, old)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def render_grok_hooks_block(hooks: dict, command_for) -> str:
+    """Cursor's own entries as Grok admin-tier TOML, one per hooks.json entry, same events and timeouts.
+    Commands are absolute: an admin-tier entry runs from its config file's folder."""
+    lines = [GROK_HOOKS_BEGIN]
+    gate_timeout = next((e.get("timeout") for e in hooks.get("preToolUse", [])), None)
+    for event, entries in hooks.items():
+        for entry in entries:
+            lines.append(f"[[hooks.{event}]]")
+            lines.append(f"command = {json.dumps(command_for(event), ensure_ascii=False)}")
+            # Seconds in both, long enough to wait for an approval. Grok gates reads in beforeReadFile.
+            timeout = entry.get("timeout") or (gate_timeout if event == "beforeReadFile" else None)
+            if isinstance(timeout, int):
+                lines.append(f"timeout = {timeout}")
+    lines.append(GROK_HOOKS_END)
+    return "\n".join(lines) + "\n"
+
+
+def _require_admin_only(path: Path) -> None:
+    """Grok reads its admin config as each user, so our hooks go only where all can read and root alone can write.
+    We refuse rather than change that on an admin's own file or folder."""
+    if os.name == "nt":
+        return
+    st, readable = path.stat(), 0o005 if path.is_dir() else 0o004
+    if st.st_mode & 0o022 or st.st_mode & readable != readable or st.st_uid != os.geteuid():
+        raise ValueError(f"{path} must be readable by all and writable only by root")
+
+
+def write_grok_managed_hooks(hooks: dict, command_for, path: Optional[Path] = None) -> Tuple[bool, str]:
+    """Put our block in Grok's managed config, keeping anything else the file holds.
+    A file we can't add to cleanly is left as it is. Returns (ok, why it failed)."""
+    path = path or get_grok_managed_config()
+    if path is None:
+        return True, ""
+    try:
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("it or its folder is a link")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not any(path.parent.iterdir()):
+            os.chmod(path.parent, 0o755)  # whatever the umask it was made with
+        _require_admin_only(path.parent)
+        old = path.read_text(encoding="utf-8") if path.exists() else None
+        rest = _strip_grok_hooks_block(old or "").rstrip()
+        if _holds_our_grok_hooks(rest):
+            raise ValueError("it holds hooks of ours outside one marked block")
+        new = (rest + "\n\n" if rest else "") + render_grok_hooks_block(hooks, command_for)
+        if rest:
+            _require_admin_only(path)
+            if _load_toml(new) is None:
+                raise ValueError("the file would not parse as TOML with our block added, or this Python has no TOML parser")
+        _replace_text(path, new, 0o644, old)
+        print(f"✅ Grok CLI hooks written to {path}")
+        return True, ""
+    except Exception as e:
+        print(f"⚠️  Could not write Grok CLI hooks to {path}: {e}")
+        # Only our own messages go out whole: others can quote the file, or name our random temp file, and the
+        # backend folds only identical repeats.
+        why = e if type(e) is ValueError else getattr(e, "strerror", None) or type(e).__name__
+        return False, f"grok managed_config.toml write failed: {why}"
+
+
+def remove_grok_managed_hooks(path: Optional[Path] = None) -> bool:
+    """Take our block out of Grok's managed config; delete the file if nothing else is left."""
+    path = path or get_grok_managed_config()
+    if path is None or not path.exists():
+        return True
+    try:
+        old = path.read_text(encoding="utf-8", errors="surrogateescape")
+        if not _holds_our_grok_hooks(old):
+            return True
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("it or its folder is a link")
+        rest = _strip_grok_hooks_block(old).rstrip()
+        if _holds_our_grok_hooks(rest):
+            raise ValueError("it holds hooks of ours outside one marked block")
+        if rest:
+            _replace_text(path, rest + "\n", path.stat().st_mode & 0o777, old)
+        else:
+            _require_unchanged(path, old)
+            path.unlink()
+        print(f"Cleared Grok CLI hooks from {path}")
+        return True
+    except Exception as e:
+        print(f"Failed to clear Grok CLI hooks from {path}: {e}")
+        return False
+
+
+# Every policy check, and the event that sends the turn. A download without them is not our hooks.json.
+REQUIRED_HOOK_EVENTS = ("preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile", "beforeSubmitPrompt", "stop")
+# These wait in the hook for a Slack approval, so a timeout below its APPROVAL_TIMEOUT would let the call through.
+APPROVAL_HOOK_EVENTS, APPROVAL_WAIT_SECONDS = ("preToolUse", "beforeShellExecution", "beforeMCPExecution"), 4 * 60 * 60
+
+
+def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool, str]:
+    """Returns (ok, hooks_changed, why it failed)."""
+    failed = "Failed to setup hooks"
     enterprise_dir = get_enterprise_hooks_dir()
     hooks_dir = enterprise_dir / "hooks"
     hooks_json = enterprise_dir / "hooks.json"
@@ -929,6 +1089,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     # Warn rather than abort, so a chmod failure never leaves the hook uninstalled.
     try:
         hooks_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(enterprise_dir, 0o755)  # a strict umask would make it root's alone
         os.chmod(hooks_dir, 0o755)
         debug_print(f"Set hooks directory permissions to 755")
         print("✅ Set hooks directory permissions")
@@ -937,7 +1098,20 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     print("\n📥 Downloading hooks configuration...")
     if not download_file(HOOKS_URL, temp_hooks_json):
-        return False, False
+        return False, False, failed
+
+    try:  # a bad download must not replace a working file
+        cursor_hooks = json.loads(temp_hooks_json.read_text(encoding="utf-8"))["hooks"]
+        if (not all(cursor_hooks.get(event) for event in REQUIRED_HOOK_EVENTS)
+                or not all("unbound.py" in entry["command"] for entries in cursor_hooks.values() for entry in entries)
+                or not all(re.fullmatch(r"\w+", event) for event in cursor_hooks)):
+            raise ValueError("it doesn't register our script for every event we need")
+        if any(type(entry.get("timeout")) is not int or entry["timeout"] < APPROVAL_WAIT_SECONDS
+               for event in APPROVAL_HOOK_EVENTS for entry in cursor_hooks[event]):
+            raise ValueError("a policy check would time out before a Slack approval can arrive")
+    except Exception as e:
+        print(f"⚠️  Could not install hooks.json: {e}")
+        return False, False, failed
 
     # Windows: rewrite bare `.py` commands to an explicit Python launcher call.
     if platform.system().lower() == "windows":
@@ -952,7 +1126,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
         temp_hooks_json.replace(hooks_json)
     except Exception as e:
         debug_print(f"Failed to handle hooks.json: {e}")
-        return False, False
+        return False, False, failed
     print("✅ hooks.json downloaded")
     # The rename above swaps in a new root-owned file, so no old owner or symlink survives here.
     # Always reset its mode: it picks the command every Cursor user runs.
@@ -963,7 +1137,7 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
 
     print("📥 Downloading unbound.py script...")
     if not download_file(SCRIPT_URL, script_path, gateway_url):
-        return False, hooks_changed
+        return False, hooks_changed, failed
     print("✅ unbound.py downloaded")
 
     try:
@@ -974,7 +1148,17 @@ def setup_hooks(gateway_url: str = DEFAULT_GATEWAY_URL) -> Tuple[bool, bool]:
     except Exception as e:
         print(f"⚠️  Could not make script executable: {e}")
 
-    return True, hooks_changed
+    # Same hook for the Grok CLI; like hooks.json, a failed write defers setup so a re-run retries.
+    # The event as an argument (the script ignores it) keeps each command distinct: Grok skips an entry whose
+    # command another hook already runs.
+    grok_ok, grok_error = write_grok_managed_hooks(
+        cursor_hooks, lambda event: f"{shlex.quote(str(script_path))} {shlex.quote(event)}")
+    if not grok_ok:
+        if hooks_changed:  # Cursor's hooks are in place; a later run sees hooks.json unchanged and wouldn't restart
+            restart_cursor()
+        return False, hooks_changed, grok_error
+
+    return True, hooks_changed, ""
 
 
 def find_cursor_exe() -> Optional[str]:
@@ -1133,6 +1317,11 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
     hooks_json = enterprise_dir / "hooks.json"
     hooks_dir = enterprise_dir / "hooks"
 
+    # The Grok block runs the script, so the script stays if the block can't be cleared.
+    grok_cleared = remove_grok_managed_hooks()
+    if not grok_cleared:
+        teardown_failed = True
+
     # Remove hooks.json
     if hooks_json.exists():
         try:
@@ -1143,7 +1332,7 @@ def clear_setup(argv=None, mdm_key=None, mdm_backend=None) -> bool:
             print(f"Failed to clear hooks.json: {e}")
 
     # Remove hooks directory
-    if hooks_dir.exists():
+    if hooks_dir.exists() and grok_cleared:
         try:
             import shutil
             shutil.rmtree(hooks_dir)
@@ -1250,11 +1439,13 @@ def _nscurl_switch_on() -> bool:
 
 
 def _nscurl_usable() -> bool:
-    """nscurl ignores curl's own proxy, certificate and config settings, so a Mac with any of them stays on curl."""
+    """nscurl ignores curl's settings, so any keeps a Mac on curl, except certificates that Apple's curl would only add."""
     if sys.platform != "darwin" or int(os.uname().release.split(".")[0]) < 25 or not os.access(NSCURL_PATH, os.X_OK):
         return False
-    if any(os.environ.get(name) for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
-                                             "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")):
+    if any(os.environ.get(name) for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")):
+        return False
+    if shutil.which("curl") != "/usr/bin/curl" and any(
+            os.environ.get(name) for name in ("CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")):
         return False
     import pwd
     folders = {os.environ.get(name) for name in ("CURL_HOME", "XDG_CONFIG_HOME", "HOME")} - {None, ""}
@@ -1517,13 +1708,14 @@ HOOK_ERROR_LOG = (".cursor/hooks/error.log", "cursor")  # this tool's log under 
 TOOL_FOOTPRINTS = {
     # Cursor ships as Grok Build.app since the rebrand; older installs keep the
     # original bundle, so both names count as installed.
+    # The Grok CLI runs the same hook, and xAI's installer (x.ai/cli/install.sh) puts it in ~/.grok/bin.
     "darwin": (("Applications/Cursor.app", "Applications/Grok Build.app"),
-               ("Applications/Cursor.app", "Applications/Grok Build.app")),
+               ("Applications/Cursor.app", "Applications/Grok Build.app", ".grok/bin/grok")),
     # Linux keeps the cursor directories and adds grok-build as the launcher.
     "linux": (("opt/Cursor", "opt/cursor", "usr/share/cursor", "usr/bin/cursor", "usr/local/bin/cursor",
                "usr/bin/grok-build", "usr/local/bin/grok-build"),
               ("Applications/Cursor*.AppImage", "Applications/cursor*.AppImage", ".local/bin/cursor",
-               ".local/bin/grok-build")),
+               ".local/bin/grok-build", ".grok/bin/grok")),
     "windows": (("Program Files/Cursor",), ("AppData/Local/Programs/cursor",)),
 }
 
@@ -2662,10 +2854,10 @@ def main():
 
     # Setup hooks
     debug_print("Setting up hooks...")
-    hooks_success, hooks_changed = setup_hooks(gateway_url=gateway_url)
+    hooks_success, hooks_changed, hooks_error = setup_hooks(gateway_url=gateway_url)
     if not hooks_success:
-        print("\n❌ Failed to setup hooks")
-        report("deferred", "Failed to setup hooks")
+        print(f"\n❌ {hooks_error}")
+        report("deferred", hooks_error)
         return False
     debug_print("Hooks setup complete")
 

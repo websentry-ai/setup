@@ -132,8 +132,9 @@ class TestApprovalAttribution(AttributionCase):
                 response = run(gateway=APPROVAL_REQUIRED)
                 self.assertEqual(response['user_message'], HOLD + FOOTER)
                 self.assertNotIn('Enforced by Unbound', response['agent_message'])
-                marker = json.loads(unbound._APPROVAL_MARKER_FILE.read_text())
-                self.assertEqual(marker['unboundTraceId'], TRACE_ID)
+                (marker,) = self.tmp.glob('.approval_pending-*')
+                self.assertEqual(json.loads(marker.read_text())['unboundTraceId'], TRACE_ID)
+                marker.unlink()
 
     def test_hold_without_trace_id_is_unchanged(self):
         gateway = dict(APPROVAL_REQUIRED)

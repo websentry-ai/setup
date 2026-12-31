@@ -78,7 +78,7 @@ class Run:
 
     def _cursor(self):
         self.stub("set_env_var", (True, False, "ok"))
-        self.writer("setup_hooks", (True, False))
+        self.writer("setup_hooks", (True, False, ""))
 
     def _codex(self):
         self.writer("setup_managed_hooks")
@@ -166,7 +166,7 @@ DEFERRED = [
     ("claude-code", "setup_managed_hooks", False, "Failed to configure managed hooks"),
     ("claude-code", "write_unbound_config_for_user", False, "Could not write ~/.unbound/config.json for every user"),
     ("cursor", "set_env_var", (False, False, "denied"), "Failed to set UNBOUND_BACKEND_URL: denied"),
-    ("cursor", "setup_hooks", (False, False), "Failed to setup hooks"),
+    ("cursor", "setup_hooks", (False, False, "Failed to setup hooks"), "Failed to setup hooks"),
     ("cursor", "write_unbound_config_for_user", False, "Could not write ~/.unbound/config.json for every user"),
     ("codex", "set_env_var_system_wide", (False, False), "Failed to set UNBOUND_BACKEND_URL"),
     ("codex", "setup_managed_hooks", False, "Failed to set up codex managed hooks"),
@@ -192,6 +192,19 @@ def test_a_failure_after_the_key_is_reported_deferred_with_its_reason(run, tool,
     assert r() is False  # the exit code doesn't change
     report = r.report
     assert (report["status"], report["reason"]) == ("deferred", reason)
+
+
+def test_cursor_reports_when_only_the_grok_config_fails(run):
+    """The real setup_hooks: Cursor's own hooks install, the Grok CLI's config doesn't."""
+    real = load_module(MODULES["cursor"]).setup_hooks  # before run() swaps in its stub
+    r = run("cursor")
+    source = Path(__file__).resolve().parents[1] / "cursor"
+    r.mp.setattr(r.m, "setup_hooks", real)
+    r.mp.setattr(r.m, "download_file", lambda url, dest, *a: Path(dest).write_bytes((source / url.rsplit("/", 1)[1]).read_bytes()))
+    r.stub("write_grok_managed_hooks", (False, "grok managed_config.toml write failed: it or its folder is a link"))
+    assert r() is False
+    assert (r.managed / "hooks.json").is_file()
+    assert (r.report["status"], r.report["reason"]) == ("deferred", "grok managed_config.toml write failed: it or its folder is a link")
 
 
 def test_codex_on_windows_reports_the_per_user_hooks_file(run):

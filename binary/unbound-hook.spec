@@ -39,10 +39,12 @@ VENDORED = [
 # Union of stdlib imports across the vendored modules (mac/linux relevant;
 # winreg/ctypes guarded by platform checks at runtime and excluded on mac).
 HIDDEN = [
-    "base64", "collections", "ctypes", "datetime", "hashlib", "json", "ntpath",
+    "base64", "collections", "contextlib", "ctypes", "datetime", "fcntl", "hashlib", "json", "ntpath",
     "pathlib", "pickle", "platform", "plistlib", "pwd", "queue", "re", "shutil", "socket",
-    "shlex", "sqlite3", "stat", "struct", "subprocess", "tempfile", "threading", "time", "tomllib", "typing", "uuid",
-    "urllib", "urllib.request", "urllib.error", "importlib.util",
+    "shlex", "sqlite3", "stat", "struct", "subprocess", "tempfile", "time", "tomllib", "typing", "uuid",
+    "urllib", "urllib.request", "urllib.error", "importlib", "importlib.util",
+    "bisect", "configparser", "fnmatch", "getpass", "glob", "inspect", "io", "ipaddress", "itertools",
+    "posixpath", "random", "select", "signal", "threading", "types", "unicodedata",
     # json's C parser. Nuitka does not follow json's guarded `from _json import`, and
     # json silently falls back to a pure-Python parser about 8x slower on transcripts.
     "_json",

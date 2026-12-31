@@ -72,6 +72,10 @@ def run(argv) -> int:
             m = load_mdm_setup_module(tool)
             m.DEBUG = True
             m.clear_setup(argv=argv, mdm_key=mdm_key, mdm_backend=mdm_backend)
+            # A registration left in place (a Grok block, or hooks.json) still runs the hook.
+            if tool == "cursor" and (not m.remove_grok_managed_hooks()
+                                     or (m.get_enterprise_hooks_dir() / "hooks.json").exists()):
+                failures.append(tool)
         except SystemExit:
             failures.append(tool)
         except Exception as e:

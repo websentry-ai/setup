@@ -82,6 +82,8 @@ APPROVAL_TIMEOUT = 4 * 60 * 60
 PRETOOL_CURL_TIMEOUT = 12
 # curl is asked too when nscurl has not answered by now, early enough to wait out the gateway's ~8s classifier.
 NSCURL_CHECK_PATIENCE = 3
+# When that curl must end: 2 seconds before Augment kills the hook, whose start-up is not counted here.
+PRETOOL_LAST_MOMENT = time.monotonic() + 13
 
 # Stock nscurl on macOS 26+ negotiates post-quantum key exchange; the system curl does not.
 NSCURL_PATH = '/usr/bin/nscurl'
@@ -978,14 +980,15 @@ def _check_pause_can_be_saved() -> None:
 
 
 def _nscurl_usable(url: str) -> bool:
-    # nscurl ignores curl's own proxy, certificate and config file settings, so a Mac with any of them stays on curl.
+    # nscurl ignores curl's settings, so any keeps a Mac on curl, except certificates that Apple's curl would only add.
     try:
         if os.path.isdir(NSCURL_DIR):
             _remove_leftover_bodies()  # here, so a Mac now on curl is cleaned too
         return (sys.platform == 'darwin' and int(os.uname().release.split('.')[0]) >= 25
                 and get_nscurl_enabled() and url.startswith('https://') and not _nscurl_paused()
                 and os.access(NSCURL_PATH, os.X_OK)
-                and not any(os.environ.get(name) for name in PROXY_ENV_NAMES + CERT_ENV_NAMES)
+                and not any(os.environ.get(name) for name in PROXY_ENV_NAMES)
+                and (shutil.which('curl') == '/usr/bin/curl' or not any(map(os.environ.get, CERT_ENV_NAMES)))
                 and _transfer_curlrc({}) is None
                 and not os.path.isfile(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '/nonexistent', 'curlrc'))
                 and not _system_proxy_configured())
@@ -1110,14 +1113,15 @@ def _post_with_nscurl(url: str, api_key: str, body: bytes, timeout: float) -> Op
     return outcome(0, payload, result.stderr)
 
 
-def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int) -> subprocess.CompletedProcess:
+def _post_json(url: str, api_key: str, body: bytes, timeout: float, attempt: int,
+               nscurl_limit: float = 60) -> subprocess.CompletedProcess:
     """nscurl for the first attempt where usable, curl for every retry and whenever nscurl sent nothing.
     A request that may have arrived is never sent more often than with curl alone."""
     global _nscurl_failed, _nscurl_error
     deadline = time.monotonic() + timeout
     if attempt == 0 and _nscurl_usable(url):
         _nscurl_failed = True
-        result = _post_with_nscurl(url, api_key, body, deadline - time.monotonic())
+        result = _post_with_nscurl(url, api_key, body, min(nscurl_limit, deadline - time.monotonic()))
         if result is not None:
             # A busy or failing gateway says nothing against nscurl.
             _nscurl_failed = result.returncode != 0 and not re.search(rb' (408|429|5\d\d)\Z', result.stderr)
@@ -1220,7 +1224,9 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
             result = results.get(timeout=None if curl_asked else NSCURL_CHECK_PATIENCE)
             waiting -= 1
         except queue.Empty:
-            pass
+            # nscurl has not started yet, or has already left the check to curl.
+            if not _nscurl_error.startswith('no answer'):
+                continue
         if not waiting:
             for thread in threads:  # a background report forks only when no other thread is left
                 thread.join()
@@ -1232,10 +1238,10 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return {}
         # curl is asked too only when nscurl alone failed or is slow, which would let the call through.
-        timeout = deadline - time.monotonic()
-        if (not curl_asked and _nscurl_failed and timeout >= 1
+        if (not curl_asked and _nscurl_failed and deadline - time.monotonic() >= 1
                 and (result is None or result.args[0] == NSCURL_PATH)):
-            threads.append(start(1, timeout))
+            last_moment = max(deadline, PRETOOL_LAST_MOMENT)
+            threads.append(start(1, min(PRETOOL_CURL_TIMEOUT, last_moment - time.monotonic())))
             waiting += 1
         curl_asked = True
 
@@ -10544,8 +10550,7 @@ def send_to_api(exchange: Dict, api_key: str) -> bool:
     for attempt in range(3):
         try:
             # Augment ends a Stop hook at 10 seconds, so nscurl leaves curl half of them.
-            timeout = 5 if attempt == 0 and _nscurl_usable(url) else 10
-            result = _post_json(url, api_key, data.encode(), timeout, attempt)
+            result = _post_json(url, api_key, data.encode(), 10, attempt, nscurl_limit=5)
             if result.returncode == 0:
                 return True
             else:

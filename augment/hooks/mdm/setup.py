@@ -634,11 +634,13 @@ def _nscurl_switch_on() -> bool:
 
 
 def _nscurl_usable() -> bool:
-    """nscurl ignores curl's own proxy, certificate and config settings, so a Mac with any of them stays on curl."""
+    """nscurl ignores curl's settings, so any keeps a Mac on curl, except certificates that Apple's curl would only add."""
     if sys.platform != "darwin" or int(os.uname().release.split(".")[0]) < 25 or not os.access(NSCURL_PATH, os.X_OK):
         return False
-    if any(os.environ.get(name) for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
-                                             "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")):
+    if any(os.environ.get(name) for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")):
+        return False
+    if shutil.which("curl") != "/usr/bin/curl" and any(
+            os.environ.get(name) for name in ("CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")):
         return False
     import pwd
     folders = {os.environ.get(name) for name in ("CURL_HOME", "XDG_CONFIG_HOME", "HOME")} - {None, ""}
