@@ -41,7 +41,7 @@ LOST = b'Load failed with error: Error Domain=NSURLErrorDomain Code=-1005 "The n
 def hook(request, monkeypatch, tmp_path):
     """The hook on an eligible Mac, its client processes faked from `replies` in order."""
     module = tool_module(request.param)
-    for name in module.PROXY_ENV_NAMES + module.CERT_ENV_NAMES + ("XDG_CONFIG_HOME",):
+    for name in module.PROXY_ENV_NAMES + ("XDG_CONFIG_HOME",):
         monkeypatch.delenv(name, raising=False)
     calls, replies, state = [], [], tmp_path / "state" / "nscurl"
 
@@ -160,7 +160,8 @@ def test_every_hook_builds_the_same_key_file(tool):
 
 
 def test_a_pretool_check_goes_out_once_over_nscurl(hook, monkeypatch):
-    monkeypatch.setenv("SSL_CERT_FILE", "/company-ca.pem")
+    for name in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"):
+        monkeypatch.setenv(name, "/company-ca.pem")
     hook.replies[:] = [nscurl_reply()]
     assert hook.module.send_to_hook_api({"a": 1}, "key") == {"decision": "deny"}
     assert hook.clients() == ["nscurl"]
@@ -854,7 +855,8 @@ def test_every_setup_script_carries_the_same_sender(path):
 @MACOS_ONLY
 @pytest.mark.parametrize("setup", SETUPS, indirect=True)
 def test_setup_messages_go_out_once_over_nscurl_with_the_key_hidden(setup, monkeypatch):
-    monkeypatch.setenv("SSL_CERT_FILE", "/company-ca.pem")
+    for name in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"):
+        monkeypatch.setenv(name, "/company-ca.pem")
     module = setup.module
     sends = [lambda: module.notify_setup_complete("secret-key", "tool", backend_url=URL)]
     if setup.managed:

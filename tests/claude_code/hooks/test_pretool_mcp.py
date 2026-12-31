@@ -1715,7 +1715,7 @@ class TestGatewayTransport(unittest.TestCase):
         self.system_proxy = _curl(b"<dictionary> {\n  FTPPassive : 1\n}\n")
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
-        unset = unbound.PROXY_ENV_NAMES + unbound.CERT_ENV_NAMES + ("XDG_CONFIG_HOME",)
+        unset = unbound.PROXY_ENV_NAMES + ("XDG_CONFIG_HOME",)
         env = {k: v for k, v in os.environ.items() if k not in unset}
         release = MagicMock(release="25.0.0")
         for patcher in (patch.dict(os.environ, env, clear=True),
@@ -1855,7 +1855,7 @@ class TestGatewayTransport(unittest.TestCase):
             self.assertFalse(unbound._nscurl_usable(url))
         with patch.object(unbound.os, "uname", return_value=MagicMock(release="24.6.0"), create=True):
             self.assertFalse(unbound._nscurl_usable(url))
-        for name in unbound.PROXY_ENV_NAMES + unbound.CERT_ENV_NAMES:
+        for name in unbound.PROXY_ENV_NAMES:
             with patch.dict(os.environ, {name: "custom"}):
                 self.assertFalse(unbound._nscurl_usable(url), name)
         with tempfile.TemporaryDirectory() as config_home, patch.dict(os.environ, {"XDG_CONFIG_HOME": config_home}):
