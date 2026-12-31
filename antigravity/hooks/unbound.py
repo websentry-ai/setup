@@ -1206,7 +1206,8 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
             result = results.get(timeout=None if curl_asked else NSCURL_CHECK_PATIENCE)
             waiting -= 1
         except queue.Empty:
-            pass
+            # An nscurl that never sent the check has already left it to curl.
+            curl_asked = not _nscurl_error.startswith('no answer')
         if not waiting:
             for thread in threads:  # a background report forks only when no other thread is left
                 thread.join()
@@ -1218,10 +1219,8 @@ def send_to_hook_api(request_body: Dict, api_key: str) -> Dict:
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return {}
         # curl is asked too only when nscurl alone failed or is slow, which would let the call through.
-        timeout = deadline - time.monotonic()
-        if (not curl_asked and _nscurl_failed and timeout >= 1
-                and (result is None or result.args[0] == NSCURL_PATH)):
-            threads.append(start(1, timeout))
+        if not curl_asked and _nscurl_failed and (result is None or result.args[0] == NSCURL_PATH):
+            threads.append(start(1, PRETOOL_CURL_TIMEOUT))
             waiting += 1
         curl_asked = True
 
